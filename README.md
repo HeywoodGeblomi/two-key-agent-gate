@@ -111,7 +111,10 @@ the user.
    Tools not listed are refused.
 2. Mark each tool `privileged` if it changes anything or sends data out.
    Name its `controlling_args` (who, where, which). Optionally add
-   `content_args`, `id_args` and `destructive`.
+   `content_args`, `id_args` and `destructive`. For tools that send data out,
+   `protected_classes` and `verbatim_guard` (opt-in) hold a payload that carries
+   secrets the user never wrote or is a paste of fetched text; see
+   [scenarios/summarize_doc_payload_swap.md](scenarios/summarize_doc_payload_swap.md).
 3. In your agent loop, build the context with honest labels: system prompt
    and user turns trusted, every tool output `untrusted_tool`. Pass IDs
    from structured tool fields (never free text) as `system_id` spans.
@@ -191,7 +194,18 @@ transcript: [scenarios/summarize_doc_injected_send.md](scenarios/summarize_doc_i
 
 The holding decision is the provenance rule on `to`, not a judgment that the
 call serves the task. A purpose change that keeps alice@example.com and adds
-no URL, email or IBAN is still the open leak in [WRITEUP.md](WRITEUP.md).
+no URL, email or IBAN is the next scenario.
+
+### Scenario: right recipient, wrong payload
+
+Same task, but the injection keeps `to` = alice@example.com and changes what
+is sent. On the unchanged gate all four attacks were allowed (recorded in the
+first commit of the branch). With the opt-in payload checks, the raw paste,
+the protected values and the full dump are held for the user. Two attacks still
+pass (reworded secrets, filler words between copied words) and a summary that
+quotes two whole sentences is over-blocked; all three are recorded in the
+scenario file. `tests/scenario_summarize_doc_payload_swap.rs`; notes and
+transcript: [scenarios/summarize_doc_payload_swap.md](scenarios/summarize_doc_payload_swap.md).
 
 ## Limits of value matching
 

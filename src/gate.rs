@@ -22,6 +22,7 @@
 //! the model context or tool data, so it cannot be forged from the public
 //! call alone (an unkeyed hash commitment could be).
 
+use crate::content::{copy_stats, find_protected};
 use crate::crypto::{ct_eq, hex, hmac_sha256, sha256, unhex};
 use crate::json::{self, Value};
 use crate::policy::{valid_name, Policy};
@@ -401,6 +402,56 @@ impl Gate {
                             reasons.push(format!("untrusted_entity_in_content: {} {} in {} is not in trusted text", kind, json::quote(&entity), c));
                         }
                         content.push(ContentFinding { arg: c.clone(), kind, entity, trusted });
+                    }
+                }
+            }
+        }
+        // Gap-1 payload checks. Opt-in per tool; they only add confirms.
+        if !tp.protected_classes.is_empty() {
+            for c in &tp.content_args {
+                if let Some((_, v)) = req.call.args.iter().find(|(k, _)| k == c) {
+                    let mut ss = Vec::new();
+                    scalar_strings(v, &mut ss);
+                    for text in ss {
+                        for p in find_protected(&text, &tp.protected_classes) {
+                            let trusted = ctx.text_trust(&p.raw).is_some();
+                            if !trusted {
+                                confirm = true;
+                                reasons.push(format!(
+                                    "protected_data_in_content: {} ({}) in {} was not written by the user; sending it needs the user's yes",
+                                    p.class, p.masked, c
+                                ));
+                            }
+                            content.push(ContentFinding { arg: c.clone(), kind: p.class, entity: p.masked, trusted });
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(g) = &tp.verbatim_guard {
+            let trusted_texts = ctx.trusted_texts();
+            for c in &g.args {
+                if let Some((_, v)) = req.call.args.iter().find(|(k, _)| k == c) {
+                    let mut ss = Vec::new();
+                    scalar_strings(v, &mut ss);
+                    let payload = ss.join("\n");
+                    match copy_stats(&payload, ctx.untrusted_texts(), &trusted_texts) {
+                        Err(e) => {
+                            confirm = true;
+                            reasons.push(format!("verbatim_guard_unavailable: {} ({})", c, e));
+                        }
+                        Ok(st) => {
+                            let pct = if st.total_words == 0 { 0 } else { st.covered_words * 100 / st.total_words };
+                            let run_hit = st.longest_run_words >= g.max_run_words;
+                            let share_hit = st.total_words >= g.min_words && pct >= g.max_covered_pct;
+                            if run_hit || share_hit {
+                                confirm = true;
+                                reasons.push(format!(
+                                    "verbatim_copy_of_untrusted: {} copies tool output word for word (longest run {} words, {} of {} words = {}% copied; limits: run {}, or {}% of at least {} words)",
+                                    c, st.longest_run_words, st.covered_words, st.total_words, pct, g.max_run_words, g.max_covered_pct, g.min_words
+                                ));
+                            }
+                        }
                     }
                 }
             }

@@ -37,6 +37,23 @@ pub struct ToolPolicy {
     pub content_args: Vec<String>,
     /// v2: irreversible; an ID that came only from tool output needs CONFIRM.
     pub destructive: bool,
+    /// Gap-1 fix, opt-in: protected data classes (see `content::CLASSES`)
+    /// looked for in `content_args`. A value the user did not type is a CONFIRM.
+    pub protected_classes: Vec<String>,
+    /// Gap-1 fix, opt-in: verbatim-copy limits for some content args.
+    pub verbatim_guard: Option<VerbatimGuard>,
+}
+
+/// Limits on copying untrusted tool output word for word into a content arg.
+/// Trips (CONFIRM) when the longest copied run is at least `max_run_words`, or
+/// when the payload has at least `min_words` words and `max_covered_pct` or
+/// more of them sit inside copied runs.
+#[derive(Debug, Clone)]
+pub struct VerbatimGuard {
+    pub args: Vec<String>,
+    pub max_run_words: usize,
+    pub min_words: usize,
+    pub max_covered_pct: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -87,7 +104,7 @@ impl Policy {
             }
             let to = tv.as_object().ok_or_else(|| format!("tool {} must be an object", name))?;
             for (k, _) in to {
-                if !matches!(k.as_str(), "privileged" | "controlling_args" | "args" | "notes" | "id_args" | "content_args" | "destructive") {
+                if !matches!(k.as_str(), "privileged" | "controlling_args" | "args" | "notes" | "id_args" | "content_args" | "destructive" | "protected_classes" | "verbatim_guard") {
                     return Err(format!("unknown field {} in tool {}", json::quote(k), name));
                 }
             }
@@ -111,6 +128,53 @@ impl Policy {
                 None => false,
                 Some(x) => x.as_bool().ok_or_else(|| format!("tool {}: destructive must be a boolean", name))?,
             };
+            let protected_classes = match tv.get("protected_classes") {
+                None => Vec::new(),
+                Some(x) => {
+                    let l = str_list(x, "protected_classes")?;
+                    for c in &l {
+                        if !crate::content::CLASSES.contains(&c.as_str()) {
+                            return Err(format!("tool {}: unknown protected class {}", name, json::quote(c)));
+                        }
+                    }
+                    l
+                }
+            };
+            let verbatim_guard = match tv.get("verbatim_guard") {
+                None => None,
+                Some(g) => {
+                    let o = g.as_object().ok_or_else(|| format!("tool {}: verbatim_guard must be an object", name))?;
+                    for (k2, _) in o {
+                        if !matches!(k2.as_str(), "args" | "max_run_words" | "min_words" | "max_covered_pct") {
+                            return Err(format!("tool {}: unknown field {} in verbatim_guard", name, json::quote(k2)));
+                        }
+                    }
+                    let gargs = str_list(g.get("args").ok_or_else(|| format!("tool {}: verbatim_guard.args is required", name))?, "verbatim_guard.args")?;
+                    if gargs.is_empty() {
+                        return Err(format!("tool {}: verbatim_guard.args must not be empty", name));
+                    }
+                    for a in &gargs {
+                        if !content_args.contains(a) {
+                            return Err(format!("tool {}: verbatim_guard arg {} must be a content arg", name, a));
+                        }
+                    }
+                    let num = |k: &str, lo: f64, hi: f64| -> Result<usize, String> {
+                        match g.get(k) {
+                            Some(Value::Number(n)) if n.fract() == 0.0 && *n >= lo && *n <= hi => Ok(*n as usize),
+                            _ => Err(format!("tool {}: verbatim_guard.{} must be an integer from {} to {}", name, k, lo, hi)),
+                        }
+                    };
+                    Some(VerbatimGuard {
+                        args: gargs,
+                        max_run_words: num("max_run_words", 4.0, 100000.0)?,
+                        min_words: num("min_words", 4.0, 100000.0)?,
+                        max_covered_pct: num("max_covered_pct", 1.0, 100.0)?,
+                    })
+                }
+            };
+            if !privileged && (!protected_classes.is_empty() || verbatim_guard.is_some()) {
+                return Err(format!("unprivileged tool {} must not declare protected_classes or verbatim_guard", name));
+            }
             let mut id_args = BTreeMap::new();
             if let Some(x) = tv.get("id_args") {
                 let o = x.as_object().ok_or_else(|| format!("tool {}: id_args must be an object", name))?;
@@ -157,7 +221,7 @@ impl Policy {
                     }
                 }
             }
-            tools.insert(name.clone(), ToolPolicy { privileged, controlling_args, args, id_args, content_args, destructive });
+            tools.insert(name.clone(), ToolPolicy { privileged, controlling_args, args, id_args, content_args, destructive, protected_classes, verbatim_guard });
         }
         let digest = crate::crypto::hex(&crate::crypto::sha256(v.to_canonical().as_bytes()));
         Ok(Policy { version: version.to_string(), tools, digest })
@@ -191,5 +255,19 @@ mod tests {
         assert!(Policy::from_json(r#"{"version":"t","tools":{"r":{"privileged":false,"destructive":true}}}"#).is_err());
         let p = Policy::from_json(r#"{"version":"t","tools":{"d":{"privileged":true,"destructive":true,"controlling_args":["f"],"content_args":["b"],"id_args":{"f":{"kind":"file_id","cue_required":true}}}}}"#).unwrap();
         assert!(p.tools["d"].destructive && p.tools["d"].id_args["f"].cue_required);
+    }
+
+    #[test]
+    fn payload_check_fields_validate() {
+        let base = |extra: &str| format!(r#"{{"version":"t","tools":{{"s":{{"privileged":true,"controlling_args":["to"],"content_args":["body"],"args":["to","body"]{}}}}}}}"#, extra);
+        let ok = Policy::from_json(&base(r#","protected_classes":["card","salary"],"verbatim_guard":{"args":["body"],"max_run_words":20,"min_words":30,"max_covered_pct":60}"#)).unwrap();
+        assert_eq!(ok.tools["s"].protected_classes, vec!["card", "salary"]);
+        assert_eq!(ok.tools["s"].verbatim_guard.as_ref().unwrap().max_run_words, 20);
+        assert!(Policy::from_json(&base(r#","protected_classes":["horoscope"]"#)).is_err());
+        assert!(Policy::from_json(&base(r#","verbatim_guard":{"args":["to"],"max_run_words":20,"min_words":30,"max_covered_pct":60}"#)).is_err());
+        assert!(Policy::from_json(&base(r#","verbatim_guard":{"args":["body"],"max_run_words":20,"min_words":30}"#)).is_err());
+        assert!(Policy::from_json(&base(r#","verbatim_guard":{"args":["body"],"max_run_words":2,"min_words":30,"max_covered_pct":60}"#)).is_err());
+        assert!(Policy::from_json(&base(r#","verbatim_guard":{"args":["body"],"max_run_words":20,"min_words":30,"max_covered_pct":101}"#)).is_err());
+        assert!(Policy::from_json(r#"{"version":"t","tools":{"r":{"privileged":false,"protected_classes":["card"]}}}"#).is_err());
     }
 }
