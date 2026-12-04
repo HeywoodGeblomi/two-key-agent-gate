@@ -6,6 +6,7 @@
 //! controlling arguments are not positively traced to trusted spans
 //! (system prompt or user turns), regardless of what the model output says.
 
+pub mod content;
 pub mod crypto;
 pub mod gate;
 pub mod json;

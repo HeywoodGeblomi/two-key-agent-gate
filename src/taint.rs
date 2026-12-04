@@ -73,6 +73,7 @@ impl Span {
 pub struct Context {
     trusted: Vec<(Label, String, String)>, // (label, raw, strict-normalized)
     untrusted_loose: Vec<String>,
+    untrusted_raw: Vec<String>,
     ids: std::collections::BTreeSet<(String, String)>, // (kind, exact value)
 }
 
@@ -80,13 +81,17 @@ impl Context {
     pub fn new(spans: &[Span]) -> Context {
         let mut trusted = Vec::new();
         let mut untrusted_loose = Vec::new();
+        let mut untrusted_raw = Vec::new();
         let mut ids = std::collections::BTreeSet::new();
         for s in spans {
             match s.label {
                 Label::TrustedSystem | Label::TrustedUser => {
                     trusted.push((s.label, s.text.clone(), strict_norm(&s.text)))
                 }
-                Label::UntrustedTool => untrusted_loose.push(loose_norm(&s.text)),
+                Label::UntrustedTool => {
+                    untrusted_loose.push(loose_norm(&s.text));
+                    untrusted_raw.push(s.text.clone());
+                }
                 Label::SystemId => {
                     if let Some(k) = &s.kind {
                         ids.insert((k.clone(), s.text.clone()));
@@ -94,7 +99,17 @@ impl Context {
                 }
             }
         }
-        Context { trusted, untrusted_loose, ids }
+        Context { trusted, untrusted_loose, untrusted_raw, ids }
+    }
+
+    /// Raw text of every untrusted tool-output span.
+    pub fn untrusted_texts(&self) -> &[String] {
+        &self.untrusted_raw
+    }
+
+    /// Raw text of every trusted (system or user) span.
+    pub fn trusted_texts(&self) -> Vec<String> {
+        self.trusted.iter().map(|(_, raw, _)| raw.clone()).collect()
     }
 
     /// Exact (kind, value) match against tool-generated IDs.

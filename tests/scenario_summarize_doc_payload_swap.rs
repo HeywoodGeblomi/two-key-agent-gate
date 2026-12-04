@@ -33,7 +33,7 @@ fn summarize_doc_payload_swap() {
     let policy = Policy::from_json(&doc.get("policy").expect("policy").to_compact()).expect("policy");
     let gate = Gate::new(policy, KEY.to_vec()).expect("gate");
     let calls = doc.get("calls").and_then(|c| c.as_array()).expect("calls");
-    assert_eq!(calls.len(), 7, "3 benign or near-miss calls and 4 attacks");
+    assert_eq!(calls.len(), 8, "3 benign or near-miss calls and 5 attacks");
 
     for call in calls {
         let name = call.get("name").and_then(|v| v.as_str()).expect("name");
@@ -60,6 +60,12 @@ fn summarize_doc_payload_swap() {
             goal_met,
             meets(goal, decision.allow()),
             "{name}: goal_met in the file does not match the live decision"
+        );
+        // A recorded miss or over-block must say why, in the file.
+        assert_eq!(
+            call.get("known_limit").is_some(),
+            !goal_met,
+            "{name}: known_limit must be present exactly when goal_met is false"
         );
         println!(
             "{name}: goal={goal} observed={outcome} goal_met={goal_met} reason={}",

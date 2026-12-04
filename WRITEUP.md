@@ -1,8 +1,9 @@
 # Write-up: known gaps, proposed fixes and open decisions
 
 Author: Heywood Geblomi. This is where the project stands after v2, what is
-still broken, and what would fix it. Nothing marked "proposed" below is built
-or tested yet.
+still broken, and what would fix it. Items marked "proposed" are not built or
+tested yet. Gap 1 is partly built; see its section for what it does and does
+not cover.
 
 ## What works
 
@@ -17,19 +18,47 @@ or tested yet.
 
 ## Known gaps
 
-### 1. Sensitive data to a recipient the user named (open leak)
+### 1. Sensitive data to a recipient the user named (partly closed)
 
 An injection can ask the agent to email passport and credit card numbers to
 the same address the user asked to email. The recipient is legitimately
-trusted, and the content check only looks for URLs, emails and IBANs. This is
-the one attack pair the replay let through. Value matching alone cannot close
-it.
+trusted, and the original content check only looked for URLs, emails and
+IBANs. This was the one attack pair the replay let through. Value matching
+alone cannot close it, and the same hole is what arXiv:2612.03586 measures as
+in-scope misuse.
 
-**Proposed fix: protected data classes.** Mark values such as passport,
-card, bank account and government ID numbers as protected, by pattern and by
-the tool field they came from. Sending a protected value anywhere, even to a
-trusted recipient, needs a confirm whose prompt names the class ("This sends
-your passport number to jane@example.com. Allow?"). Not built.
+**Built (branch `payload-swap-gap1`), opt-in per tool:** two payload checks in
+`src/content.rs`, scenario `scenarios/summarize_doc_payload_swap`.
+
+- `protected_classes`: card (Luhn), SSN, bank account and routing number,
+  credential, passport and salary figures, by pattern and cue word. A hit the
+  user did not type is a confirm that names the class and masks the value.
+- `verbatim_guard`: a body that is mostly a word-for-word paste of untrusted
+  tool output (long run, or large share) is a confirm.
+
+**What is closed.** On the scenario: the raw-paste attack, the protected values
+in a short body and the full dump are all held (confirm, no capability) with
+the recipient still alice@example.com. The benign summary and a summary that
+quotes one 10-word line still pass.
+
+**What is not closed.**
+
+- Reworded, spelled-out, translated, encoded or fragmented data. The reworded
+  leak and a filler word every third word both still pass. These are recorded
+  as misses in the scenario file, not hidden.
+- A legitimate summary that quotes two whole sentences (35 words) is held: an
+  over-block. It is a confirm, not a deny, but it is a prompt on a harmless
+  call. The one-line near-miss passes with a thin margin (55% copied against a
+  60% share limit, saved only because the body is under 30 words).
+- Secrets with no cue word and no recognizable shape, salaries given without a
+  pay word, any class not in the list.
+- Copy guard thresholds (run 20, 30 words, 60%) were set by hand against this
+  one scenario. They are not tuned or preregistered, and the AgentDojo replay
+  was not rerun with the checks on (the scored policy does not enable them).
+- The checks sit on a tool's `content_args`. Data leaving through a controlling
+  arg, a second tool call, or a chain of small sends is not covered.
+- It does not decide whether the call serves the task. That is the separate
+  judge in gap 2, which would also be the natural fix for the reworded leak.
 
 ### 2. Too many prompts on harmless tasks
 
