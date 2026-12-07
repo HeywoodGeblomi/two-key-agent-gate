@@ -13,4 +13,5 @@ pub mod json;
 pub mod log;
 pub mod policy;
 pub mod service;
+pub mod signals;
 pub mod taint;

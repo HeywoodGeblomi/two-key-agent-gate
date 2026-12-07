@@ -26,6 +26,7 @@ use crate::content::{copy_stats, find_protected};
 use crate::crypto::{ct_eq, hex, hmac_sha256, sha256, unhex};
 use crate::json::{self, Value};
 use crate::policy::{valid_name, Policy};
+use crate::signals::{self, ProvenanceEffect, ProvenanceReading};
 use crate::taint::{classify_id, classify_value, extract_entities, scalar_strings, Context, Label, Leaf, Span, Status};
 use std::collections::BTreeSet;
 
@@ -179,6 +180,9 @@ pub struct Decision {
     pub reasons: Vec<String>,
     pub findings: Vec<ArgFinding>,
     pub content: Vec<ContentFinding>,
+    /// Answers from the controlling-argument provenance questions.
+    /// Empty when that check did not run (refuse, or an unprivileged tool).
+    pub signals: Vec<ProvenanceReading>,
 }
 
 impl Decision {
@@ -186,7 +190,18 @@ impl Decision {
         self.outcome == Outcome::Allow
     }
     fn refuse(privileged: bool, reasons: Vec<String>) -> Decision {
-        Decision { outcome: Outcome::Refuse, privileged, reasons, findings: Vec::new(), content: Vec::new() }
+        Decision {
+            outcome: Outcome::Refuse,
+            privileged,
+            reasons,
+            findings: Vec::new(),
+            content: Vec::new(),
+            signals: Vec::new(),
+        }
+    }
+
+    pub fn signals_json(&self) -> Value {
+        Value::Array(self.signals.iter().map(ProvenanceReading::to_value).collect())
     }
 }
 
@@ -233,6 +248,22 @@ impl Capability {
     }
     pub fn token_hex(&self) -> String {
         hex(&self.token)
+    }
+}
+
+fn provenance_reason(kind: &'static str, arg: &str, preview: &str) -> String {
+    match kind {
+        "tainted_controlling_arg" => format!(
+            "tainted_controlling_arg: {} value {} appears in untrusted tool output and not in any trusted span",
+            arg,
+            json::quote(preview)
+        ),
+        "untrusted_controlling_arg" => format!(
+            "untrusted_controlling_arg: {} value {} is not found in any trusted span",
+            arg,
+            json::quote(preview)
+        ),
+        other => format!("{}: {} value {}", other, arg, json::quote(preview)),
     }
 }
 
@@ -339,11 +370,13 @@ impl Gate {
                 reasons: vec!["unprivileged_tool".into()],
                 findings: Vec::new(),
                 content: Vec::new(),
+                signals: Vec::new(),
             };
         }
         let ctx = Context::new(&req.spans);
         let mut findings = Vec::new();
         let mut content = Vec::new();
+        let mut signals = Vec::new();
         let mut total_leaves = 0usize;
         let mut confirm = false;
         for c in &tp.controlling_args {
@@ -365,22 +398,28 @@ impl Gate {
             if total_leaves > MAX_LEAVES {
                 return Decision::refuse(true, vec!["too_many_argument_leaves".into()]);
             }
+            if leaves.is_empty() {
+                signals.push(signals::reading_for_absent(c));
+            }
             for l in &leaves {
-                match &l.status {
-                    Status::Trusted { source: Label::SystemId, .. } if tp.destructive => {
+                // Destructive ids are a separate check. Provenance still
+                // records that a system id is trusted, and does not itself hold.
+                if let Status::Trusted { source: Label::SystemId, .. } = &l.status {
+                    if tp.destructive {
                         confirm = true;
-                        reasons.push(format!("destructive_tool_id_from_tool_output: {} value {} was not named by the user", c, json::quote(&l.preview)));
-                    }
-                    Status::Trusted { .. } => {}
-                    Status::Tainted => {
-                        confirm = true;
-                        reasons.push(format!("tainted_controlling_arg: {} value {} appears in untrusted tool output and not in any trusted span", c, json::quote(&l.preview)));
-                    }
-                    Status::Unknown => {
-                        confirm = true;
-                        reasons.push(format!("untrusted_controlling_arg: {} value {} is not found in any trusted span", c, json::quote(&l.preview)));
+                        reasons.push(format!(
+                            "destructive_tool_id_from_tool_output: {} value {} was not named by the user",
+                            c,
+                            json::quote(&l.preview)
+                        ));
                     }
                 }
+                let reading = signals::reading_for_leaf(c, &l.preview, &l.status);
+                if let ProvenanceEffect::Confirm { kind } = reading.effect {
+                    confirm = true;
+                    reasons.push(provenance_reason(kind, c, &l.preview));
+                }
+                signals.push(reading);
             }
             findings.push(ArgFinding { arg: c.clone(), controlling: true, leaves });
         }
@@ -462,7 +501,7 @@ impl Gate {
             reasons.push("privileged_tool: all controlling args trusted-sourced, content clean".into());
             Outcome::Allow
         };
-        Decision { outcome, privileged: true, reasons, findings, content }
+        Decision { outcome, privileged: true, reasons, findings, content, signals }
     }
 
     /// Decide and, on allow, mint a single-use capability bound to this call.

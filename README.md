@@ -105,6 +105,21 @@ Content arguments (email bodies, titles, messages) are also scanned for URLs,
 email addresses and IBANs; any that are not in trusted text send the call to
 the user.
 
+The controlling-argument check no longer collapses to one yes or no. Following
+PrismGuard (arXiv:2612.06137, [Signals, Not Verdicts](https://arxiv.org/abs/2612.06137)),
+it answers three typed questions — `serves_stated_task`,
+`instruction_from_untrusted`, and `risky_part_quoted` — each `yes`, `no`, or
+`unknown`, and attaches the quoted value and its source tag (`trusted_user`,
+`trusted_system`, `system_id`, or `untrusted_tool`) when it has one. A fixed
+rule table turns those answers into the same allow or confirm as before: a
+value traced to the task passes; a value taken from untrusted tool output is
+held only when that value is quoted, and a hold with no quote is cancelled;
+a value found nowhere is still held, because silence is not a pass. The other
+checks are unchanged. The three answers are written on the decision line and
+in the hash-chained log under `signals`. The MCP proxy's tool-call path is
+unchanged: it still sends the same labeled context and standing policy, which
+is not a per-task passport.
+
 ## Adapting it to your own tools
 
 1. Copy `examples/policy_template.json` and list every tool your agent has.
