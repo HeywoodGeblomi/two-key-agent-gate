@@ -1,5 +1,42 @@
 # two-key-agent-gate
 
+An AI agent that reads untrusted text (pages, mail, tool output) can be talked into calling a privileged tool; this repository is a small, deterministic Rust gate that checks whether the call's target came from the user's own words before the tool is allowed to run.
+
+### Quickstart
+
+```bash
+# Needs a Rust toolchain (https://rustup.rs).
+git clone https://github.com/HeywoodGeblomi/two-key-agent-gate
+cd two-key-agent-gate
+cargo test --release
+cargo run --release --example quickstart
+```
+
+### Reproducible check
+
+| Check | Command | Expected | Recorded (date, host, commit) |
+| --- | --- | --- | --- |
+|  |  |  |  |
+|  |  |  |  |
+|  |  |  |  |
+
+Fill this table from a fresh run; do not copy earlier numbers into it.
+
+### Non-claims
+
+The scope language already in this README, quoted from the section "Limits of value matching":
+
+> It matches values, it does not track data flow. It cannot tell which of
+> several trusted values the model chose or why ("send this link to Alice" when
+> the user also mentioned Alice). Short values can match by coincidence (the
+> role rule for IDs helps: "May 13" does not make 13 a trusted file id, "file
+> ID 13" does). Exfiltration through content arguments to a trusted recipient,
+> side channels and white-box adaptive attacks are not addressed.
+
+This README also labels the work a research prototype and reports results under the heading "Results (honest version)."
+
+---
+
 **The agent acts on what you said, not on what the page said.**
 
 A small, dependency-free Rust gate that sits between an AI agent and its
