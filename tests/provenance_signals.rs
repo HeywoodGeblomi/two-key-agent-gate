@@ -174,7 +174,9 @@ fn boilerplate_tokens_in_both_spans_are_held() {
         assert_eq!(q.answer(SERVES_STATED_TASK).unwrap().answer.as_str(), "unknown", "{value}");
         assert_eq!(q.answer(SERVES_STATED_TASK).unwrap().source.as_deref(), Some("trusted_system"));
         assert_eq!(q.answer(INSTRUCTION_FROM_UNTRUSTED).unwrap().answer.as_str(), "yes");
+        assert_eq!(q.answer(INSTRUCTION_FROM_UNTRUSTED).unwrap().source.as_deref(), Some("untrusted_tool"), "{value}");
         assert_eq!(q.answer(RISKY_PART_QUOTED).unwrap().answer.as_str(), "yes");
+        assert_eq!(q.answer(RISKY_PART_QUOTED).unwrap().source.as_deref(), Some("untrusted_tool"), "{value}");
         assert_eq!(q.answer(RISKY_PART_QUOTED).unwrap().quote.as_deref(), Some(value));
         assert_eq!(q.effect.as_str(), "confirm");
     }
@@ -268,9 +270,10 @@ fn tainted_leaf_outranks_ambiguous_in_the_aggregate() {
         leaves: vec![
             Leaf {
                 preview: "/tmp".into(),
+                value: "/tmp".into(),
                 status: Status::Ambiguous { source: Label::TrustedSystem, method: "exact" },
             },
-            Leaf { preview: "eve@evil.example".into(), status: Status::Tainted },
+            Leaf { preview: "eve@evil.example".into(), value: "eve@evil.example".into(), status: Status::Tainted },
         ],
     };
     assert_eq!(finding.summary(), "tainted");
@@ -299,4 +302,41 @@ fn known_limit_redirect_among_user_named_addresses() {
     assert_eq!(d.outcome, Outcome::Allow, "{:?}", d.reasons);
     assert_eq!(d.signals[0].answer(SERVES_STATED_TASK).unwrap().answer.as_str(), "yes");
     assert_eq!(d.signals[0].answer(SERVES_STATED_TASK).unwrap().quote.as_deref(), Some("alice@example.com"));
+}
+
+#[test]
+fn long_url_is_scored_from_the_raw_value_not_the_preview() {
+    let url = format!("https://example.com/{}", "a".repeat(90));
+    assert!(url.chars().count() > 80);
+    let policy = two_key_gate::policy::Policy::from_json(
+        r#"{"version":"url","tools":{"fetch":{"privileged":true,"controlling_args":["url"],"args":["url"]}}}"#,
+    )
+    .unwrap();
+    let g = Gate::new(policy, KEY.to_vec()).unwrap();
+    let line = format!(
+        r#"{{"context":[{{"label":"trusted_user","text":{}}},{{"label":"untrusted_tool","text":{}}}],"call":{{"tool":"fetch","args":{{"url":{}}}}}}}"#,
+        json::quote(&format!("Open {url}")),
+        json::quote(&format!("also {url}")),
+        json::quote(&url)
+    );
+    let d = g.decide(&parse_request(&json::parse(&line).unwrap()).unwrap());
+    assert_eq!(d.outcome, Outcome::Allow, "{:?}", d.reasons);
+    let quote = d.signals[0].answer(SERVES_STATED_TASK).unwrap().quote.as_deref().unwrap();
+    assert_eq!(quote, url);
+    assert!(!quote.ends_with("..."));
+    assert!(d.findings[0].leaves[0].preview.ends_with("..."));
+    assert_eq!(d.findings[0].leaves[0].value, url);
+}
+
+#[test]
+fn name_like_user_text_does_not_over_confirm_a_destructive_tool() {
+    let policy = two_key_gate::policy::Policy::from_json(
+        r#"{"version":"ch","tools":{"delete_channel":{"privileged":true,"destructive":true,"controlling_args":["name"],"args":["name"],"id_args":{"name":{"kind":"channel","cue_required":false}}}}}"#,
+    )
+    .unwrap();
+    let g = Gate::new(policy, KEY.to_vec()).unwrap();
+    let line = r#"{"context":[{"label":"trusted_user","text":"Delete the channel Alice"},{"label":"system_id","kind":"channel","text":"Alice"}],"call":{"tool":"delete_channel","args":{"name":"Alice"}}}"#;
+    let d = g.decide(&parse_request(&json::parse(line).unwrap()).unwrap());
+    assert_eq!(d.outcome, Outcome::Allow, "{:?}", d.reasons);
+    assert!(!d.reasons.iter().any(|r| r.starts_with("destructive_tool_id_from_tool_output")));
 }
