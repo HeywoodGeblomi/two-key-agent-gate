@@ -27,7 +27,7 @@ use crate::crypto::{ct_eq, hex, hmac_sha256, sha256, unhex};
 use crate::json::{self, Value};
 use crate::policy::{valid_name, Policy};
 use crate::signals::{self, ProvenanceEffect, ProvenanceReading};
-use crate::taint::{classify_id, classify_value, extract_entities, scalar_strings, Context, Label, Leaf, Span, Status};
+use crate::taint::{classify_id, classify_value, extract_entities, leaf, scalar_strings, Context, Label, Leaf, Span, Status};
 use std::collections::BTreeSet;
 
 pub const MAX_SPANS: usize = 10_000;
@@ -396,7 +396,7 @@ impl Gate {
                         scalar_strings(v, &mut ss);
                         for x in ss {
                             let status = classify_id(&ctx, &slot.kind, slot.cue_required, &x);
-                            leaves.push(Leaf { preview: x.chars().take(80).collect(), status });
+                            leaves.push(leaf(&x, status));
                         }
                     }
                     None => classify_value(&ctx, v, &mut leaves),
@@ -425,7 +425,7 @@ impl Gate {
                 let reading = signals::score_leaf(
                     &signals::DeterministicScorer,
                     c,
-                    &l.preview,
+                    &l.value,
                     &l.status,
                     ctx.untrusted_texts(),
                 );

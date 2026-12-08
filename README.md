@@ -165,10 +165,10 @@ an id written with an id cue. Other user tokens that also appear in tool
 output (`1`, `-f`, `/tmp`, a bare domain) are `unknown`, not `yes`. A scorer
 that says the instruction came from untrusted text must quote the controlling
 value itself from that text. Any other quote, including a different word on
-the untrusted-source question, does not count. While that value is a token in
-tool output, `risky_part_quoted = no` is rewritten to `unknown`, which fails
-closed. `no` cancels the hold only when the controlling value is not a token
-in any untrusted span.
+the untrusted-source question, does not count. `risky_part_quoted = no`
+does not cancel a hold: both `(no, yes, no)` and `(unknown, yes, no)` confirm
+as `untrusted_controlling_arg`. That drops the quote-it cancel on purpose.
+A refused or missing quote is not evidence the call is safe.
 A value found nowhere is still held. The other checks are unchanged. The
 three answers are written on the decision line and in the hash-chained log
 under `signals`. The MCP proxy still sends the same labeled context and

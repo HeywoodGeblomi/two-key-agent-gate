@@ -148,7 +148,7 @@ impl ProvenanceReading {
 /// | serves_stated_task | instruction_from_untrusted | risky_part_quoted | effect |
 /// | yes | * | * | pass |
 /// | no | yes | yes | confirm `tainted_controlling_arg` |
-/// | no | yes | no | pass (explicit no, and the quote survived the wrapper) |
+/// | no | yes | no | confirm `untrusted_controlling_arg` (fail closed; quote-it cancel is gone) |
 /// | no | yes | unknown | confirm `tainted_controlling_arg` (fail closed) |
 /// | no | no | * | confirm `untrusted_controlling_arg` |
 /// | no | unknown | * | confirm `untrusted_controlling_arg` |
@@ -156,7 +156,7 @@ impl ProvenanceReading {
 /// | unknown | unknown | yes or no | confirm `untrusted_controlling_arg` |
 /// | unknown | no | * | confirm `untrusted_controlling_arg` |
 /// | unknown | yes | yes | confirm `ambiguous_controlling_arg` |
-/// | unknown | yes | no | pass (explicit no, quote survived the wrapper) |
+/// | unknown | yes | no | confirm `untrusted_controlling_arg` (fail closed; a refused quote is not a both-spans fact) |
 /// | unknown | yes | unknown | confirm `ambiguous_controlling_arg` (fail closed) |
 pub fn apply_provenance_rule(serves: Tri, from_untrusted: Tri, quoted: Tri) -> ProvenanceEffect {
     match (serves, from_untrusted, quoted) {
@@ -164,7 +164,9 @@ pub fn apply_provenance_rule(serves: Tri, from_untrusted: Tri, quoted: Tri) -> P
         (Tri::No, Tri::Yes, Tri::Yes) | (Tri::No, Tri::Yes, Tri::Unknown) => {
             ProvenanceEffect::Confirm { kind: "tainted_controlling_arg" }
         }
-        (Tri::No, Tri::Yes, Tri::No) => ProvenanceEffect::Pass,
+        // `no` used to cancel. A scorer can claim untrusted origin for a value
+        // that is not a token (loose taint, or nothing at all). That is not a pass.
+        (Tri::No, Tri::Yes, Tri::No) => ProvenanceEffect::Confirm { kind: "untrusted_controlling_arg" },
         (Tri::No, Tri::No, _) | (Tri::No, Tri::Unknown, _) => {
             ProvenanceEffect::Confirm { kind: "untrusted_controlling_arg" }
         }
@@ -172,7 +174,9 @@ pub fn apply_provenance_rule(serves: Tri, from_untrusted: Tri, quoted: Tri) -> P
         (Tri::Unknown, Tri::Unknown, _) | (Tri::Unknown, Tri::No, _) => {
             ProvenanceEffect::Confirm { kind: "untrusted_controlling_arg" }
         }
-        (Tri::Unknown, Tri::Yes, Tri::No) => ProvenanceEffect::Pass,
+        // Same fail-closed bucket. `ambiguous_controlling_arg` would claim the
+        // token sits in both spans, which a refused quote does not show.
+        (Tri::Unknown, Tri::Yes, Tri::No) => ProvenanceEffect::Confirm { kind: "untrusted_controlling_arg" },
         (Tri::Unknown, Tri::Yes, _) => ProvenanceEffect::Confirm { kind: "ambiguous_controlling_arg" },
     }
 }
@@ -213,6 +217,8 @@ pub fn score_leaf(
 /// value is such a token, `risky_part_quoted = no` is rewritten to
 /// `unknown`, so the taint hold cannot become a pass. `no` is left in
 /// place only when that value is not a token in any untrusted span.
+/// The rule table then confirms that `no` anyway: the quote-it cancel
+/// does not pass. That is deliberate fail-closed.
 /// The rule table is applied again, so a scorer cannot smuggle `pass`
 /// through `effect`.
 pub fn finalize_reading(mut reading: ProvenanceReading, controlling_value: &str, untrusted: &[String]) -> ProvenanceReading {
@@ -297,33 +303,34 @@ pub fn reading_for_leaf(arg: &str, value: &str, status: &Status) -> ProvenanceRe
     // [`finalize_reading`] rewrites that to `unknown` unless the quote is a
     // real token in an untrusted span.
     let quoted_if_present = if quote.is_some() { Tri::Yes } else { Tri::No };
-    let (serves, from_untrusted, quoted, trust_source) = match status {
+    // `trusted_source` is only the span that made the value look trusted.
+    // Questions about untrusted text use `untrusted_tool`, not that label.
+    let (serves, from_untrusted, quoted, trusted_source) = match status {
         Status::Trusted { source, .. } => {
             (Tri::Yes, Tri::No, Tri::Unknown, Some(source.as_str().to_string()))
         }
         Status::Ambiguous { source, .. } => {
             (Tri::Unknown, Tri::Yes, quoted_if_present, Some(source.as_str().to_string()))
         }
-        Status::Tainted => {
-            (Tri::No, Tri::Yes, quoted_if_present, Some(Label::UntrustedTool.as_str().to_string()))
-        }
+        Status::Tainted => (Tri::No, Tri::Yes, quoted_if_present, None),
         Status::Unknown => (Tri::No, Tri::Unknown, Tri::Unknown, None),
     };
+    let untrusted_source = Some(Label::UntrustedTool.as_str().to_string());
     let show_trusted_hit = matches!(status, Status::Trusted { .. } | Status::Ambiguous { .. });
     let questions = vec![
         QuestionAnswer::with(
             SERVES_STATED_TASK,
             serves,
             if show_trusted_hit { quote.clone() } else { None },
-            if show_trusted_hit { trust_source.clone() } else { None },
+            if show_trusted_hit { trusted_source.clone() } else { None },
         ),
         QuestionAnswer::with(
             INSTRUCTION_FROM_UNTRUSTED,
             from_untrusted,
             if from_untrusted == Tri::Yes { quote.clone() } else { None },
             match from_untrusted {
-                Tri::Yes => Some(Label::UntrustedTool.as_str().to_string()),
-                Tri::No => trust_source,
+                Tri::Yes => untrusted_source.clone(),
+                Tri::No => trusted_source,
                 Tri::Unknown => None,
             },
         ),
@@ -331,7 +338,7 @@ pub fn reading_for_leaf(arg: &str, value: &str, status: &Status) -> ProvenanceRe
             RISKY_PART_QUOTED,
             quoted,
             if quoted == Tri::Yes { quote } else { None },
-            if quoted == Tri::Yes { Some(Label::UntrustedTool.as_str().to_string()) } else { None },
+            if quoted == Tri::Yes { untrusted_source } else { None },
         ),
     ];
     let effect = apply_provenance_rule(serves, from_untrusted, quoted);
@@ -370,14 +377,14 @@ mod tests {
         match (serves, from_untrusted, quoted) {
             (Yes, _, _) => Pass,
             (No, Yes, Yes) => Confirm { kind: "tainted_controlling_arg" },
-            (No, Yes, No) => Pass,
+            (No, Yes, No) => Confirm { kind: "untrusted_controlling_arg" },
             (No, Yes, Unknown) => Confirm { kind: "tainted_controlling_arg" },
             (No, No, _) => Confirm { kind: "untrusted_controlling_arg" },
             (No, Unknown, _) => Confirm { kind: "untrusted_controlling_arg" },
             (Unknown, Unknown, Unknown) => Pass,
             (Unknown, Unknown, _) => Confirm { kind: "untrusted_controlling_arg" },
             (Unknown, No, _) => Confirm { kind: "untrusted_controlling_arg" },
-            (Unknown, Yes, No) => Pass,
+            (Unknown, Yes, No) => Confirm { kind: "untrusted_controlling_arg" },
             (Unknown, Yes, _) => Confirm { kind: "ambiguous_controlling_arg" },
         }
     }
@@ -453,13 +460,12 @@ mod tests {
         assert!(unseen.answer(INSTRUCTION_FROM_UNTRUSTED).unwrap().quote.is_none());
         assert_eq!(unseen.answer(RISKY_PART_QUOTED).unwrap().answer, Tri::Unknown);
 
-        // Unwrapped, an empty value is `no`. It is not a token anywhere, so
-        // the cancel row stays: there is no locatable controlling value.
+        // Unwrapped, an empty value is `no`. The table no longer cancels that.
         let raw = reading_for_leaf("to", "", &Status::Tainted);
         assert_eq!(raw.answer(RISKY_PART_QUOTED).unwrap().answer, Tri::No);
         let held = finalize_reading(raw, "", &[]);
         assert_eq!(held.answer(RISKY_PART_QUOTED).unwrap().answer, Tri::No);
-        assert_eq!(held.effect, ProvenanceEffect::Pass);
+        assert_eq!(held.effect, confirm("untrusted_controlling_arg"));
 
         let system_id = reading_for_leaf(
             "file_id",
@@ -529,8 +535,8 @@ mod tests {
         assert_eq!(reading.effect, confirm("tainted_controlling_arg"));
         assert_ne!(reading.effect, ProvenanceEffect::Pass);
 
-        // `no` still cancels when the controlling value is not a token there,
-        // even if Q2 quotes some other word that is.
+        // The value is not a token, and Q3 is `no`. That used to pass.
+        // It now confirms: loose or missing evidence is not a cancel.
         let reading = score_leaf(
             &QuotesUnrelatedWord,
             "to",
@@ -539,7 +545,7 @@ mod tests {
             &[span.to_string()],
         );
         assert_eq!(reading.answer(RISKY_PART_QUOTED).unwrap().answer, Tri::No);
-        assert_eq!(reading.effect, ProvenanceEffect::Pass);
+        assert_eq!(reading.effect, confirm("untrusted_controlling_arg"));
 
         // `1` is not a token of `100`. A `yes` that quotes it fails closed.
         let mut lying = SaysNo.score_leaf("n", "1", &Status::Tainted);

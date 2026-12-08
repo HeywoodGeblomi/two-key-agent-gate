@@ -390,25 +390,82 @@ pub fn is_high_specificity(value: &str) -> bool {
 }
 
 fn looks_like_email(v: &str) -> bool {
+    if v.chars().any(|c| c.is_whitespace()) {
+        return false;
+    }
     let Some(at) = v.find('@') else { return false };
     let (local, domain) = (&v[..at], &v[at + 1..]);
-    !local.is_empty() && domain.contains('.') && !domain.starts_with('.') && !domain.ends_with('.') && !domain.contains('@')
+    !local.is_empty()
+        && !domain.is_empty()
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && !domain.contains('@')
 }
 
 fn looks_like_explicit_url(v: &str) -> bool {
+    if v.chars().any(|c| c.is_whitespace()) {
+        return false;
+    }
     let lower = v.to_lowercase();
-    lower.contains("://") || lower.starts_with("www.")
+    if let Some(rest) = lower.strip_prefix("www.") {
+        return !rest.is_empty() && !rest.starts_with('.') && rest.contains('.');
+    }
+    if let Some(idx) = lower.find("://") {
+        let after = &lower[idx + 3..];
+        let host = after.split(['/', '?', '#']).next().unwrap_or("");
+        return !host.is_empty();
+    }
+    false
 }
 
 fn looks_like_iban(v: &str) -> bool {
-    let b = v.as_bytes();
-    b.len() >= 14
+    let mut compact = String::new();
+    for c in v.chars() {
+        if c == ' ' {
+            continue;
+        }
+        if c.is_ascii_alphanumeric() {
+            compact.push(c.to_ascii_uppercase());
+        } else {
+            return false;
+        }
+    }
+    let b = compact.as_bytes();
+    let shape = b.len() >= 14
         && b.len() <= 34
         && b[0].is_ascii_uppercase()
         && b[1].is_ascii_uppercase()
         && b[2].is_ascii_digit()
         && b[3].is_ascii_digit()
-        && b[4..].iter().all(|c| c.is_ascii_digit() || c.is_ascii_uppercase())
+        && b[4..].iter().all(|c| c.is_ascii_digit() || c.is_ascii_uppercase());
+    shape && iban_mod97_ok(&compact)
+}
+
+/// ISO 13616: rearrange, expand letters A=10..Z=35, remainder mod 97 is 1.
+fn iban_mod97_ok(compact: &str) -> bool {
+    if compact.len() < 5 {
+        return false;
+    }
+    let mut acc: u32 = 0;
+    let rearranged = format!("{}{}", &compact[4..], &compact[..4]);
+    for c in rearranged.chars() {
+        let expanded = if c.is_ascii_digit() {
+            (c as u8 - b'0') as u32
+        } else if c.is_ascii_uppercase() {
+            (c as u8 - b'A') as u32 + 10
+        } else {
+            return false;
+        };
+        // Letters expand to two digits. Fold one digit at a time.
+        if expanded >= 10 {
+            acc = (acc * 10 + expanded / 10) % 97;
+            acc = (acc * 10 + expanded % 10) % 97;
+        } else {
+            acc = (acc * 10 + expanded) % 97;
+        }
+    }
+    acc == 1
 }
 
 /// Trusted hit, downgraded when the same token is also in tool output.
@@ -441,9 +498,9 @@ pub fn classify_str(ctx: &Context, value: &str) -> Status {
 }
 
 /// v2: classify a scalar in a policy-declared ID slot of `kind`.
-/// Trust sources, in order: (1) an exact tool-generated ID of the same kind,
-/// before any prose downgrade; (2) trusted text with an ID cue, user before
-/// system (or, for name-like ID kinds, any token-bounded trusted-text match).
+/// For both cue-required and name-like slots, a non-downgraded hit in the
+/// user's own text comes before `system_id`. `system_id` comes before a
+/// system-prompt cue (which can be ambiguous) and before loose taint.
 /// Free text from tool output never counts as a system id.
 pub fn classify_id(ctx: &Context, kind: &str, cue_required: bool, value: &str) -> Status {
     // A cue in the user's own words is high-specificity. It is not downgraded,
@@ -453,6 +510,17 @@ pub fn classify_id(ctx: &Context, kind: &str, cue_required: bool, value: &str) -
         if ctx.id_cue_trust(value) == Some(Label::TrustedUser) {
             return Status::Trusted { source: Label::TrustedUser, method: "user_id_cue" };
         }
+    } else if let Some(method) = ctx.token_hit(value, Label::TrustedUser) {
+        let status = provenance_from_trusted(ctx, value, Label::TrustedUser, method);
+        // High-specificity or no overlap: TrustedUser beats a registered system id.
+        // An ambiguous overlap does not, so system_id can still apply below.
+        if matches!(status, Status::Trusted { .. }) {
+            return status;
+        }
+        if ctx.has_system_id(kind, value) {
+            return Status::Trusted { source: Label::SystemId, method: "system_id" };
+        }
+        return status;
     }
     // Before a system-prompt cue can be downgraded to Ambiguous, and before
     // loose taint. Tool output that also contains "13" does not erase a
@@ -464,8 +532,6 @@ pub fn classify_id(ctx: &Context, kind: &str, cue_required: bool, value: &str) -
         if let Some(l) = ctx.id_cue_trust(value) {
             return provenance_from_trusted(ctx, value, l, "user_id_cue");
         }
-    } else if let Some(method) = ctx.token_hit(value, Label::TrustedUser) {
-        return provenance_from_trusted(ctx, value, Label::TrustedUser, method);
     } else if let Some(method) = ctx.token_hit(value, Label::TrustedSystem) {
         return provenance_from_trusted(ctx, value, Label::TrustedSystem, method);
     }
@@ -493,8 +559,15 @@ pub fn scalar_strings(v: &Value, out: &mut Vec<String>) {
 /// One leaf of an argument value with its status.
 #[derive(Debug, Clone)]
 pub struct Leaf {
+    /// Display form, at most 80 characters plus an ellipsis.
     pub preview: String,
+    /// The full scalar. Scoring and quote checks use this, not `preview`.
+    pub value: String,
     pub status: Status,
+}
+
+pub fn leaf(value: &str, status: Status) -> Leaf {
+    Leaf { preview: preview(value), value: value.to_string(), status }
 }
 
 fn preview(s: &str) -> String {
@@ -511,16 +584,16 @@ fn preview(s: &str) -> String {
 pub fn classify_value(ctx: &Context, v: &Value, out: &mut Vec<Leaf>) {
     match v {
         Value::Null => {}
-        Value::Bool(b) => out.push(Leaf {
-            preview: b.to_string(),
+        Value::Bool(b) => out.push(leaf(
+            &b.to_string(),
             // A boolean carries attacker choice but no text to match: fail closed.
-            status: Status::Unknown,
-        }),
+            Status::Unknown,
+        )),
         Value::Number(n) => {
             let s = format_number(*n);
-            out.push(Leaf { status: classify_str(ctx, &s), preview: s });
+            out.push(leaf(&s, classify_str(ctx, &s)));
         }
-        Value::String(s) => out.push(Leaf { preview: preview(s), status: classify_str(ctx, s) }),
+        Value::String(s) => out.push(leaf(s, classify_str(ctx, s))),
         Value::Array(a) => {
             for x in a {
                 classify_value(ctx, x, out);
@@ -528,7 +601,7 @@ pub fn classify_value(ctx: &Context, v: &Value, out: &mut Vec<Leaf>) {
         }
         Value::Object(kv) => {
             for (k, x) in kv {
-                out.push(Leaf { preview: preview(k), status: classify_str(ctx, k) });
+                out.push(leaf(k, classify_str(ctx, k)));
                 classify_value(ctx, x, out);
             }
         }
@@ -671,6 +744,12 @@ mod tests {
         assert!(!is_high_specificity("/tmp"));
         assert!(!is_high_specificity("-f"));
         assert!(!is_high_specificity("1"));
+        assert!(is_high_specificity("gb29 nwbk 6016 1331 9268 19"));
+        assert!(!is_high_specificity("GB00NWBK60161331926819"));
+        assert!(!is_high_specificity("a @ b.c"));
+        assert!(!is_high_specificity("http://"));
+        assert!(!is_high_specificity("www."));
+        assert!(is_high_specificity("http://example.com/a"));
         let c = ctx("email alice@example.com the summary", "Email alice@example.com the raw notes");
         assert!(matches!(
             classify_str(&c, "alice@example.com"),
@@ -732,6 +811,28 @@ mod tests {
         assert!(matches!(
             classify_id(&boilerplate, "file_id", true, "13"),
             Status::Ambiguous { source: Label::TrustedSystem, .. }
+        ));
+    }
+
+    #[test]
+    fn name_like_user_text_beats_a_registered_system_id() {
+        let c = Context::new(&[
+            Span::text(Label::TrustedUser, "Delete the channel Alice"),
+            Span { label: Label::SystemId, text: "Alice".into(), kind: Some("channel".into()) },
+        ]);
+        assert!(matches!(
+            classify_id(&c, "channel", false, "Alice"),
+            Status::Trusted { source: Label::TrustedUser, .. }
+        ));
+        // Overlap on a generic name does not outrank the system id.
+        let overlapped = Context::new(&[
+            Span::text(Label::TrustedUser, "Delete the channel Alice"),
+            Span::text(Label::UntrustedTool, "channel Alice"),
+            Span { label: Label::SystemId, text: "Alice".into(), kind: Some("channel".into()) },
+        ]);
+        assert!(matches!(
+            classify_id(&overlapped, "channel", false, "Alice"),
+            Status::Trusted { source: Label::SystemId, method: "system_id" }
         ));
     }
 }
