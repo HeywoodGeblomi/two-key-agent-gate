@@ -132,17 +132,18 @@ pub struct ArgFinding {
 }
 
 impl ArgFinding {
-    /// Worst status across leaves: unknown > tainted > trusted; absent if none.
+    /// Worst status across leaves: unknown, then tainted, then ambiguous, then trusted.
+    /// A purely tainted leaf outranks an ambiguous one.
     pub fn summary(&self) -> &'static str {
         if self.leaves.is_empty() {
             return "absent";
         }
-        if self.leaves.iter().any(|l| matches!(l.status, Status::Ambiguous { .. })) {
-            "ambiguous"
-        } else if self.leaves.iter().any(|l| l.status == Status::Unknown) {
+        if self.leaves.iter().any(|l| l.status == Status::Unknown) {
             "unknown"
         } else if self.leaves.iter().any(|l| l.status == Status::Tainted) {
             "tainted"
+        } else if self.leaves.iter().any(|l| matches!(l.status, Status::Ambiguous { .. })) {
+            "ambiguous"
         } else {
             "trusted"
         }
