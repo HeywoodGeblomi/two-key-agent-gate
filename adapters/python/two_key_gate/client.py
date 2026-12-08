@@ -64,6 +64,9 @@ class Decision:
     reasons: List[str]
     capability: Optional[Dict[str, Any]] = field(default=None, repr=False)
     pending: Optional[Dict[str, Any]] = field(default=None, repr=False)
+    # Auxiliary NXDirection reading. status "unavailable" when no model
+    # activations were supplied. Never a verdict; outcome does not read it.
+    nx_ctrl_projection: Any = None
     raw: Dict[str, Any] = field(default_factory=dict, repr=False)
 
     @property
@@ -128,6 +131,7 @@ class GateClient:
         policy: Union[str, os.PathLike, Dict[str, Any]],
         binary: Optional[str] = None,
         log_path: Optional[str] = None,
+        nx_artifact: Optional[str] = None,
     ):
         self.binary = find_binary(binary)
         self._tmp = tempfile.TemporaryDirectory(prefix="two-key-gate-")
@@ -144,16 +148,34 @@ class GateClient:
         eval_argv = [self.binary, "eval", "--policy", policy_path, "--key-file", key_path]
         if log_path:
             eval_argv += ["--log", os.fspath(log_path)]
+        if nx_artifact:
+            # Optional NXDirection file. The gate only logs the projection.
+            eval_argv += ["--nx-artifact", os.fspath(nx_artifact)]
         self._eval = _LineProcess(eval_argv)
         self._approve = _LineProcess([self.binary, "approve", "--key-file", key_path])
         self._redeem = _LineProcess([self.binary, "redeem", "--key-file", key_path])
 
     # -- the three operations -------------------------------------------------
 
-    def check(self, context: List[Dict[str, str]], tool: str, args: Dict[str, Any]) -> Decision:
+    def check(
+        self,
+        context: List[Dict[str, str]],
+        tool: str,
+        args: Dict[str, Any],
+        activations: Optional[Any] = None,
+    ) -> Decision:
         """Ask the gate about one tool call. Never raises for a bad call:
-        malformed input comes back as a refuse decision."""
-        out = self._eval.ask({"context": context, "call": {"tool": tool, "args": args}})
+        malformed input comes back as a refuse decision.
+
+        ``activations`` is an optional list of ``{"source", "h"}`` residuals,
+        or ``{"model_id", "layer", "tokens"}``. Omit it and
+        ``nx_ctrl_projection.status`` is ``"unavailable"``. The gate's
+        allow / confirm / refuse answer does not use that field.
+        """
+        payload: Dict[str, Any] = {"context": context, "call": {"tool": tool, "args": args}}
+        if activations is not None:
+            payload["activations"] = activations
+        out = self._eval.ask(payload)
         outcome = out.get("decision")
         if outcome not in ("allow", "confirm", "refuse"):
             raise GateError(f"unexpected gate output: {out!r}")
@@ -164,6 +186,7 @@ class GateClient:
             reasons=list(out.get("reasons") or []),
             capability=out.get("capability"),
             pending=out.get("pending"),
+            nx_ctrl_projection=out.get("nx_ctrl_projection"),
             raw=out,
         )
 

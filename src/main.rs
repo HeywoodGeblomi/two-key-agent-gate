@@ -1,6 +1,6 @@
 //! two-key-gate CLI (JSON lines).
 //!
-//!   two-key-gate eval --policy P.json [--key-file K] [--log L.jsonl]
+//!   two-key-gate eval --policy P.json [--key-file K] [--log L.jsonl] [--nx-artifact A.json]
 //!       stdin: one request per line; stdout: one decision per line.
 //!   two-key-gate verify-log --log L.jsonl [--key-file K]
 //!   two-key-gate redeem --key-file K
@@ -19,6 +19,7 @@ use two_key_gate::crypto::{hex, unhex};
 use two_key_gate::gate::{parse_request, ApprovalDesk, Dispatcher, Gate};
 use two_key_gate::json::{self, Value};
 use two_key_gate::log::{verify_reader, DecisionLog};
+use two_key_gate::nx::NxArtifact;
 use two_key_gate::policy::Policy;
 use two_key_gate::service::{process_line, MAX_LINE};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -82,7 +83,13 @@ fn cmd_eval(args: &[String]) {
         Some(p) => DecisionLog::open(&p, key.clone()).unwrap_or_else(|e| die(&format!("log: {}", e))),
         None => DecisionLog::memory(key.clone()),
     };
-    let mut gate = Gate::new(policy, key).unwrap_or_else(|e| die(&e)).with_start_seq(log.count);
+    let mut gate = Gate::new(policy, key).unwrap_or_else(|e| die(&e));
+    if let Some(p) = arg_value(args, "--nx-artifact") {
+        // Operator-supplied direction. A request cannot choose d.
+        let artifact = NxArtifact::load(&p).unwrap_or_else(|e| die(&e));
+        gate = gate.with_nx_artifact(artifact);
+    }
+    let mut gate = gate.with_start_seq(log.count);
     let stdin = std::io::stdin();
     let mut input = BufReader::new(stdin.lock());
     let stdout = std::io::stdout();

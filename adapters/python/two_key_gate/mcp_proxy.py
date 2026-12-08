@@ -201,12 +201,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--system-prompt", help="optional trusted system text")
     ap.add_argument("--log", help="hash-chained decision log path")
     ap.add_argument("--binary", help="path to the two-key-gate binary")
+    ap.add_argument(
+        "--nx-artifact",
+        help="optional NXDirection file (model id, layer, corpus hash, d). Logged only; it does not change decisions.",
+    )
     ap.add_argument("server", nargs=argparse.REMAINDER, help="-- then the MCP server command")
     a = ap.parse_args(argv)
     server = a.server[1:] if a.server[:1] == ["--"] else a.server
     if not server:
         ap.error("give the MCP server command after --")
-    with GateClient(a.policy, binary=a.binary, log_path=a.log) as gate:
+    with GateClient(a.policy, binary=a.binary, log_path=a.log, nx_artifact=a.nx_artifact) as gate:
         return McpGateProxy(gate, server, a.user_request_file, a.confirm_command, a.system_prompt).serve()
 
 

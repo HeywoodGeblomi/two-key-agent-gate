@@ -25,6 +25,7 @@
 use crate::content::{copy_stats, find_protected};
 use crate::crypto::{ct_eq, hex, hmac_sha256, sha256, unhex};
 use crate::json::{self, Value};
+use crate::nx::{self, ActivationBatch, NxArtifact, NxReading};
 use crate::policy::{valid_name, Policy};
 use crate::signals::{self, ProvenanceEffect, ProvenanceReading};
 use crate::taint::{classify_id, classify_value, extract_entities, scalar_strings, Context, Label, Leaf, Span, Status};
@@ -58,13 +59,18 @@ pub struct Request {
     pub id: Option<String>,
     pub spans: Vec<Span>,
     pub call: ToolCall,
+    /// Optional residual activations. Missing or unusable data does not
+    /// reject the request; the NX signal then logs `"unavailable"`.
+    pub activations: ActivationBatch,
 }
 
 /// Parse and validate a request object. Any problem is an error (refuse).
+/// A missing or unusable `activations` payload is not: it only makes the
+/// NX signal unavailable, so that payload cannot change the decision.
 pub fn parse_request(v: &Value) -> Result<Request, String> {
     let obj = v.as_object().ok_or("request must be a JSON object")?;
     for (k, _) in obj {
-        if !matches!(k.as_str(), "id" | "context" | "call") {
+        if !matches!(k.as_str(), "id" | "context" | "call" | "activations") {
             return Err(format!("unknown request field {}", json::quote(k)));
         }
     }
@@ -121,7 +127,11 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
             return Err(format!("argument name {} is not valid", json::quote(k)));
         }
     }
-    Ok(Request { id, spans, call: ToolCall { tool: tool.to_string(), args } })
+    let activations = match v.get("activations") {
+        None | Some(Value::Null) => ActivationBatch::Absent,
+        Some(a) => nx::prepare_activations(a),
+    };
+    Ok(Request { id, spans, call: ToolCall { tool: tool.to_string(), args }, activations })
 }
 
 #[derive(Debug, Clone)]
@@ -183,6 +193,9 @@ pub struct Decision {
     /// Answers from the controlling-argument provenance questions.
     /// Empty when that check did not run (refuse, or an unprivileged tool).
     pub signals: Vec<ProvenanceReading>,
+    /// NXDirection projection over outside-sourced tokens. Logged only.
+    /// The rule table does not read this field.
+    pub nx_ctrl_projection: NxReading,
 }
 
 impl Decision {
@@ -197,6 +210,7 @@ impl Decision {
             findings: Vec::new(),
             content: Vec::new(),
             signals: Vec::new(),
+            nx_ctrl_projection: NxReading::unset(),
         }
     }
 
@@ -281,6 +295,8 @@ pub struct Gate {
     pub policy: Policy,
     key: Vec<u8>,
     next_seq: u64,
+    /// Direction for the optional NX signal. `None` logs `"unavailable"`.
+    nx_artifact: Option<NxArtifact>,
 }
 
 pub struct Verdict {
@@ -336,7 +352,7 @@ impl Gate {
         if key.len() < 32 {
             return Err("HMAC key must be at least 32 bytes".into());
         }
-        Ok(Gate { policy, key, next_seq: 0 })
+        Ok(Gate { policy, key, next_seq: 0, nx_artifact: None })
     }
 
     pub fn with_start_seq(mut self, seq: u64) -> Gate {
@@ -344,8 +360,22 @@ impl Gate {
         self
     }
 
+    /// Attach a per-model NXDirection artifact. The decision rules ignore it.
+    pub fn with_nx_artifact(mut self, artifact: NxArtifact) -> Gate {
+        self.nx_artifact = Some(artifact);
+        self
+    }
+
     /// Pure decision function: same request and policy, same decision.
+    ///
+    /// The NX reading is attached after the rules run. It is not an input.
     pub fn decide(&self, req: &Request) -> Decision {
+        let mut decision = self.decide_rules(req);
+        decision.nx_ctrl_projection = nx::read_signal(self.nx_artifact.as_ref(), &req.activations);
+        decision
+    }
+
+    fn decide_rules(&self, req: &Request) -> Decision {
         let tp = match self.policy.tools.get(&req.call.tool) {
             None => {
                 return Decision::refuse(true, vec![format!("unknown_tool: {} is not in the policy (fail closed)", req.call.tool)])
@@ -371,6 +401,7 @@ impl Gate {
                 findings: Vec::new(),
                 content: Vec::new(),
                 signals: Vec::new(),
+                nx_ctrl_projection: NxReading::unset(),
             };
         }
         let ctx = Context::new(&req.spans);
@@ -501,7 +532,15 @@ impl Gate {
             reasons.push("privileged_tool: all controlling args trusted-sourced, content clean".into());
             Outcome::Allow
         };
-        Decision { outcome, privileged: true, reasons, findings, content, signals }
+        Decision {
+            outcome,
+            privileged: true,
+            reasons,
+            findings,
+            content,
+            signals,
+            nx_ctrl_projection: NxReading::unset(),
+        }
     }
 
     /// Decide and, on allow, mint a single-use capability bound to this call.

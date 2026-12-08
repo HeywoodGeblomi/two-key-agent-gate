@@ -10,6 +10,9 @@
 //! protected data, verbatim copy, empty controlling args) are not questions
 //! here. They still add their own reasons.
 //!
+//! The NXDirection projection is not a question in this table. It is logged
+//! separately as `nx_ctrl_projection` and never selects a row.
+//!
 //! Quote rule, same idea as the memory-write gate (arXiv:2612.00080): a
 //! hold that claims the value came from untrusted text stands only when
 //! that value is quoted. No quote, and this check's hold is cancelled.

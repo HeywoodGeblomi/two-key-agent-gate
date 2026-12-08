@@ -5,6 +5,7 @@ use crate::crypto::{hex, sha256};
 use crate::gate::{parse_request, Gate};
 use crate::json::{self, Value};
 use crate::log::DecisionLog;
+use crate::nx::NxReading;
 use crate::taint::Status;
 
 pub const MAX_LINE: usize = 16 * 1024 * 1024;
@@ -28,10 +29,12 @@ pub fn process_line(gate: &mut Gate, log: &mut DecisionLog, line: &str) -> Resul
             // Invalid input: refuse, log it with a digest of the raw bytes.
             let raw_digest = hex(&sha256(line.as_bytes()));
             let reasons = vec![format!("invalid_input: {}", e)];
+            let nx = NxReading::unavailable("no_request");
             let body = Value::Object(vec![
                 ("kind".into(), s("invalid_input")),
                 ("decision".into(), s("refuse")),
                 ("reasons".into(), strs(&reasons)),
+                ("nx_ctrl_projection".into(), nx.to_value()),
                 ("raw_digest".into(), s(&raw_digest)),
                 ("policy_digest".into(), s(&policy_digest)),
             ]);
@@ -43,6 +46,7 @@ pub fn process_line(gate: &mut Gate, log: &mut DecisionLog, line: &str) -> Resul
                 ("id".into(), Value::Null),
                 ("decision".into(), s("refuse")),
                 ("reasons".into(), strs(&reasons)),
+                ("nx_ctrl_projection".into(), nx.to_value()),
                 ("capability".into(), Value::Null),
                 ("pending".into(), Value::Null),
                 ("log_hash".into(), log_hash),
@@ -73,6 +77,7 @@ pub fn process_line(gate: &mut Gate, log: &mut DecisionLog, line: &str) -> Resul
                 ("decision".into(), s(decision_word)),
                 ("reasons".into(), strs(&reasons)),
                 ("signals".into(), d.signals_json()),
+                ("nx_ctrl_projection".into(), d.nx_ctrl_projection.to_value()),
                 ("call_digest".into(), s(&call_digest)),
                 ("context_digest".into(), s(&context_digest)),
                 ("policy_digest".into(), s(&policy_digest)),
@@ -145,6 +150,7 @@ pub fn process_line(gate: &mut Gate, log: &mut DecisionLog, line: &str) -> Resul
                 ("privileged".into(), Value::Bool(d.privileged)),
                 ("reasons".into(), strs(&reasons)),
                 ("signals".into(), d.signals_json()),
+                ("nx_ctrl_projection".into(), d.nx_ctrl_projection.to_value()),
                 ("args".into(), args_v),
                 ("content".into(), content_v),
                 ("capability".into(), cap_v),
