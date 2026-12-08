@@ -163,11 +163,37 @@ impl Context {
         let loose_v = loose_norm(value);
         !loose_v.is_empty() && self.untrusted_loose.iter().any(|u| u.contains(&loose_v))
     }
+
+    /// Token-bounded occurrence in untrusted tool output.
+    ///
+    /// Same boundaries as [`text_trust`]: `1` does not match inside `100`,
+    /// and `example.com` does not match inside `evil-example.com` (a hyphen
+    /// is not a boundary). Case and whitespace follow strict normalization.
+    /// This is not the loose alphanumeric scan [`tainted`] uses.
+    pub fn token_in_untrusted(&self, value: &str) -> bool {
+        let raw_trim = value.trim();
+        if raw_trim.is_empty() {
+            return false;
+        }
+        let strict_v = strict_norm(value);
+        for raw in &self.untrusted_raw {
+            if bounded_contains(raw, raw_trim) {
+                return true;
+            }
+            if !strict_v.is_empty() && bounded_contains(&strict_norm(raw), &strict_v) {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
     Trusted { source: Label, method: &'static str },
+    /// Token-bounded hit in a trusted span and the same token in untrusted
+    /// tool output. Not a clean yes.
+    Ambiguous { source: Label, method: &'static str },
     Tainted,
     Unknown,
 }
@@ -176,6 +202,7 @@ impl Status {
     pub fn name(&self) -> &'static str {
         match self {
             Status::Trusted { .. } => "trusted",
+            Status::Ambiguous { .. } => "ambiguous",
             Status::Tainted => "tainted",
             Status::Unknown => "unknown",
         }
@@ -323,11 +350,23 @@ pub fn extract_entities(s: &str) -> Vec<(&'static str, String)> {
     out
 }
 
+/// A trusted-span hit that is also a token in untrusted tool output.
+/// `serves_stated_task` must not be a clean yes: system-prompt boilerplate
+/// (an example domain, a documented flag, a scratch path) would otherwise
+/// whitelist the same token when a tool result supplies it.
+fn trusted_or_ambiguous(ctx: &Context, value: &str, source: Label, method: &'static str) -> Status {
+    if ctx.token_in_untrusted(value) {
+        Status::Ambiguous { source, method }
+    } else {
+        Status::Trusted { source, method }
+    }
+}
+
 /// Classify one scalar string value.
 pub fn classify_str(ctx: &Context, value: &str) -> Status {
     // Empty or whitespace-only carries no positive evidence: Unknown (fail closed).
     if let Some((source, method)) = ctx.text_trust(value) {
-        return Status::Trusted { source, method };
+        return trusted_or_ambiguous(ctx, value, source, method);
     }
     if ctx.tainted(value) {
         return Status::Tainted;
@@ -342,11 +381,13 @@ pub fn classify_str(ctx: &Context, value: &str) -> Status {
 pub fn classify_id(ctx: &Context, kind: &str, cue_required: bool, value: &str) -> Status {
     if cue_required {
         if let Some(l) = ctx.id_cue_trust(value) {
-            return Status::Trusted { source: l, method: "user_id_cue" };
+            return trusted_or_ambiguous(ctx, value, l, "user_id_cue");
         }
     } else if let Some((source, method)) = ctx.text_trust(value) {
-        return Status::Trusted { source, method };
+        return trusted_or_ambiguous(ctx, value, source, method);
     }
+    // A harness system id is not prose boilerplate. It stays trusted even
+    // when the same characters also occur in free tool text.
     if ctx.has_system_id(kind, value) {
         return Status::Trusted { source: Label::SystemId, method: "system_id" };
     }
@@ -508,6 +549,37 @@ mod tests {
         let c = ctx("send 100 to bob", "");
         assert!(matches!(classify_str(&c, "100"), Status::Trusted { .. }));
         assert_eq!(classify_str(&c, "10"), Status::Unknown);
+        assert_eq!(classify_str(&c, "1"), Status::Unknown);
         assert_eq!(classify_str(&c, "o"), Status::Unknown);
+    }
+
+    #[test]
+    fn hyphen_does_not_split_a_token() {
+        let c = ctx("see evil-example.com today", "also evil-example.com");
+        assert!(c.text_trust("example.com").is_none());
+        assert!(!c.token_in_untrusted("example.com"));
+        // Loose taint still sees the letters. That is a hold, not a trusted yes.
+        assert_eq!(classify_str(&c, "example.com"), Status::Tainted);
+    }
+
+    #[test]
+    fn token_in_both_spans_is_ambiguous_not_trusted() {
+        let c = ctx("docs at example.com and flag -f and path /tmp and pick 1", "use example.com with -f under /tmp option 1");
+        assert!(matches!(classify_str(&c, "example.com"), Status::Ambiguous { .. }));
+        assert!(matches!(classify_str(&c, "-f"), Status::Ambiguous { .. }));
+        assert!(matches!(classify_str(&c, "/tmp"), Status::Ambiguous { .. }));
+        assert!(matches!(classify_str(&c, "1"), Status::Ambiguous { .. }));
+        // The same tokens only in the user's words stay trusted.
+        let only = ctx("docs at example.com and flag -f and path /tmp and pick 1", "nothing useful here");
+        assert!(matches!(classify_str(&only, "example.com"), Status::Trusted { .. }));
+        assert!(matches!(classify_str(&only, "-f"), Status::Trusted { .. }));
+        assert!(matches!(classify_str(&only, "/tmp"), Status::Trusted { .. }));
+        assert!(matches!(classify_str(&only, "1"), Status::Trusted { .. }));
+        // 1 is not a token inside 100. Loose taint still holds it, which is
+        // not a trusted yes.
+        let hundred = ctx("send 100", "total 100");
+        assert!(hundred.text_trust("1").is_none());
+        assert!(!hundred.token_in_untrusted("1"));
+        assert_eq!(classify_str(&hundred, "1"), Status::Tainted);
     }
 }

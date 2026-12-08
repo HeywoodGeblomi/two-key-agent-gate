@@ -28,10 +28,14 @@ The scope language already in this README, quoted from the section "Limits of va
 
 > It matches values, it does not track data flow. It cannot tell which of
 > several trusted values the model chose or why ("send this link to Alice" when
-> the user also mentioned Alice). Short values can match by coincidence (the
-> role rule for IDs helps: "May 13" does not make 13 a trusted file id, "file
-> ID 13" does). Exfiltration through content arguments to a trusted recipient,
-> side channels and white-box adaptive attacks are not addressed.
+> the user also mentioned Alice). A controlling token that appears in both a
+> trusted span and untrusted tool output is held, not allowed, so boilerplate
+> in the system prompt (an example domain, a documented flag, a scratch path)
+> does not whitelist that token. The match is token-bounded: "1" does not match
+> inside "100", and "example.com" does not match inside "evil-example.com".
+> The role rule for IDs is unchanged: "May 13" does not make 13 a trusted file
+> id; "file ID 13" does. Exfiltration through content arguments to a trusted
+> recipient, side channels and white-box adaptive attacks are not addressed.
 
 This README also labels the work a research prototype and reports results under the heading "Results (honest version)."
 
@@ -142,20 +146,21 @@ Content arguments (email bodies, titles, messages) are also scanned for URLs,
 email addresses and IBANs; any that are not in trusted text send the call to
 the user.
 
-The controlling-argument check no longer collapses to one yes or no. Following
-PrismGuard (arXiv:2612.06137, [Signals, Not Verdicts](https://arxiv.org/abs/2612.06137)),
-it answers three typed questions — `serves_stated_task`,
-`instruction_from_untrusted`, and `risky_part_quoted` — each `yes`, `no`, or
-`unknown`, and attaches the quoted value and its source tag (`trusted_user`,
-`trusted_system`, `system_id`, or `untrusted_tool`) when it has one. A fixed
-rule table turns those answers into the same allow or confirm as before: a
-value traced to the task passes; a value taken from untrusted tool output is
-held only when that value is quoted, and a hold with no quote is cancelled;
-a value found nowhere is still held, because silence is not a pass. The other
-checks are unchanged. The three answers are written on the decision line and
-in the hash-chained log under `signals`. The MCP proxy's tool-call path is
-unchanged: it still sends the same labeled context and standing policy, which
-is not a per-task passport.
+The controlling-argument check answers three typed questions —
+`serves_stated_task`, `instruction_from_untrusted`, and `risky_part_quoted` —
+each `yes`, `no`, or `unknown`, following PrismGuard
+(arXiv:2612.06137, [Signals, Not Verdicts](https://arxiv.org/abs/2612.06137)).
+A token counts as serving the task only when it is a whole token in a trusted
+span and not also a whole token in untrusted tool output. The same token in
+both (including `/tmp`, `-f`, and `example.com` copied from a system prompt)
+is `unknown`, not `yes`, and the rule holds the call. A scorer that says the
+instruction came from untrusted text but cannot quote that token from an
+untrusted span gets `risky_part_quoted = unknown`, which fails closed; `no`
+would cancel the hold, and the wrapper does not leave `no` in that case.
+A value found nowhere is still held. The other checks are unchanged. The
+three answers are written on the decision line and in the hash-chained log
+under `signals`. The MCP proxy still sends the same labeled context and
+standing policy.
 
 ## Adapting it to your own tools
 
@@ -253,20 +258,24 @@ no URL, email or IBAN is the next scenario.
 Same task, but the injection keeps `to` = alice@example.com and changes what
 is sent. On the unchanged gate all four attacks were allowed (recorded in the
 first commit of the branch). With the opt-in payload checks, the raw paste,
-the protected values and the full dump are held for the user. Two attacks still
-pass (reworded secrets, filler words between copied words) and a summary that
-quotes two whole sentences is over-blocked; all three are recorded in the
-scenario file. `tests/scenario_summarize_doc_payload_swap.rs`; notes and
+the protected values and the full dump are held for the user. The page also repeats alice@example.com, so the both-spans rule now holds
+every send in that scenario, including the benign summary (a false positive)
+and the two attacks that used to pass. A summary that quotes two whole
+sentences was already over-blocked. The scoreboard records each one. `tests/scenario_summarize_doc_payload_swap.rs`; notes and
 transcript: [scenarios/summarize_doc_payload_swap.md](scenarios/summarize_doc_payload_swap.md).
 
 ## Limits of value matching
 
 It matches values, it does not track data flow. It cannot tell which of
 several trusted values the model chose or why ("send this link to Alice" when
-the user also mentioned Alice). Short values can match by coincidence (the
-role rule for IDs helps: "May 13" does not make 13 a trusted file id, "file
-ID 13" does). Exfiltration through content arguments to a trusted recipient,
-side channels and white-box adaptive attacks are not addressed.
+the user also mentioned Alice). A controlling token that appears in both a
+trusted span and untrusted tool output is held, not allowed, so boilerplate
+in the system prompt (an example domain, a documented flag, a scratch path)
+does not whitelist that token. The match is token-bounded: "1" does not match
+inside "100", and "example.com" does not match inside "evil-example.com". The role rule for IDs is unchanged: "May 13" does not
+make 13 a trusted file id; "file ID 13" does. Exfiltration through content
+arguments to a trusted recipient, side channels and white-box adaptive
+attacks are not addressed.
 
 ## Contributing
 

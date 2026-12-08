@@ -124,7 +124,9 @@ pub fn process_line(gate: &mut Gate, log: &mut DecisionLog, line: &str) -> Resul
                                         .iter()
                                         .map(|l| {
                                             let mut kv = vec![("value".into(), s(&l.preview)), ("status".into(), s(l.status.name()))];
-                                            if let Status::Trusted { source, method } = &l.status {
+                                            if let Status::Trusted { source, method }
+                                            | Status::Ambiguous { source, method } = &l.status
+                                            {
                                                 kv.push(("source".into(), s(source.as_str())));
                                                 kv.push(("method".into(), s(method)));
                                             }
