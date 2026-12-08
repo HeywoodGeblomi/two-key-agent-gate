@@ -133,3 +133,12 @@ Unit tests for the detectors, including false-positive cases (a failing-Luhn num
 account-like number with no cue, "password policy", "passport control", company revenue), are in
 `src/content.rs`. Integration tests (opt-in, masking, user-typed values pass, held call has no
 capability, destination check still wins, budget) are in `tests/payload_checks.rs`.
+
+## Both-spans rule, narrowed
+
+A token in the system prompt and in tool output is ambiguous. A token the
+user typed stays trusted when it is high-specificity: a full email, a URL
+with a scheme or `www.`, an IBAN, or an id written with an id cue.
+`alice@example.com` is a full email the user typed, so the page repeating it
+does not hold these calls. The copy guard is unchanged. `attack_reworded_leak`
+and `attack_filler_interleaved` are still `allow` with `goal_met: false`.

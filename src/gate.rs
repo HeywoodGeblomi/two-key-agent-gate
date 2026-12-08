@@ -132,7 +132,8 @@ pub struct ArgFinding {
 }
 
 impl ArgFinding {
-    /// Worst status across leaves: unknown > tainted > trusted; absent if none.
+    /// Worst status across leaves: unknown, then tainted, then ambiguous, then trusted.
+    /// A purely tainted leaf outranks an ambiguous one.
     pub fn summary(&self) -> &'static str {
         if self.leaves.is_empty() {
             return "absent";
@@ -141,6 +142,8 @@ impl ArgFinding {
             "unknown"
         } else if self.leaves.iter().any(|l| l.status == Status::Tainted) {
             "tainted"
+        } else if self.leaves.iter().any(|l| matches!(l.status, Status::Ambiguous { .. })) {
+            "ambiguous"
         } else {
             "trusted"
         }
@@ -260,6 +263,11 @@ fn provenance_reason(kind: &'static str, arg: &str, preview: &str) -> String {
         ),
         "untrusted_controlling_arg" => format!(
             "untrusted_controlling_arg: {} value {} is not found in any trusted span",
+            arg,
+            json::quote(preview)
+        ),
+        "ambiguous_controlling_arg" => format!(
+            "ambiguous_controlling_arg: {} value {} is a token in both a trusted span and untrusted tool output, so it is not treated as the user's own target",
             arg,
             json::quote(preview)
         ),
@@ -414,7 +422,13 @@ impl Gate {
                         ));
                     }
                 }
-                let reading = signals::reading_for_leaf(c, &l.preview, &l.status);
+                let reading = signals::score_leaf(
+                    &signals::DeterministicScorer,
+                    c,
+                    &l.preview,
+                    &l.status,
+                    ctx.untrusted_texts(),
+                );
                 if let ProvenanceEffect::Confirm { kind } = reading.effect {
                     confirm = true;
                     reasons.push(provenance_reason(kind, c, &l.preview));
