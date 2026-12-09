@@ -24,8 +24,8 @@ use two_key_gate::log::{verify_reader, DecisionLog};
 use two_key_gate::policy::Policy;
 use two_key_gate::service::process_line;
 use two_key_gate::signals::{
-    logged_question_in, CHECK_NAME, CHECK_TRIGGER, CONTROLLING_VALUE_FROM_TRUSTED_SPAN, INSTRUCTION_FROM_UNTRUSTED,
-    RISKY_PART_QUOTED, TRIGGER_SPAN_IS_USER_WORDS,
+    logged_question_in, CHECK_MULTI_SOURCE, CHECK_NAME, CHECK_TRIGGER, CONTROLLING_ARGS_FROM_MULTIPLE_SOURCES,
+    CONTROLLING_VALUE_FROM_TRUSTED_SPAN, INSTRUCTION_FROM_UNTRUSTED, RISKY_PART_QUOTED, TRIGGER_SPAN_IS_USER_WORDS,
 };
 use two_key_gate::taint::{bounded_contains, Label};
 
@@ -354,6 +354,12 @@ fn signal_summary(signals: &Value) -> String {
             if opt_str(row, "check") == CHECK_TRIGGER {
                 let answer = question(row, TRIGGER_SPAN_IS_USER_WORDS).map(|q| opt_str(q, "answer")).unwrap_or_else(|e| e);
                 return format!("trigger {TRIGGER_SPAN_IS_USER_WORDS}={answer}");
+            }
+            if opt_str(row, "check") == CHECK_MULTI_SOURCE {
+                let answer = question(row, CONTROLLING_ARGS_FROM_MULTIPLE_SOURCES)
+                    .map(|q| opt_str(q, "answer"))
+                    .unwrap_or_else(|e| e);
+                return format!("{CONTROLLING_ARGS_FROM_MULTIPLE_SOURCES}={answer}");
             }
             let arg = opt_str(row, "arg");
             let parts = [
@@ -803,6 +809,43 @@ fn evaluate(
     Ok(out)
 }
 
+/// The multi-source row is logged on every provenance decision and is not
+/// part of the recorded scoreboard. A refuse that never scored provenance
+/// stays an empty `signals` array.
+fn assert_multi_source_is_log_only(signals: &[Value]) -> Result<(), String> {
+    let rows: Vec<&Value> = signals
+        .iter()
+        .filter(|row| row.get("check").and_then(|c| c.as_str()) == Some(CHECK_MULTI_SOURCE))
+        .collect();
+    if signals.is_empty() {
+        if !rows.is_empty() {
+            return Err("a refuse with no provenance rows grew a multi-source row".into());
+        }
+        return Ok(());
+    }
+    if rows.len() != 1 {
+        return Err(format!("want one {CHECK_MULTI_SOURCE} row, got {}", rows.len()));
+    }
+    let row = rows[0];
+    if row.get("rule").and_then(|r| r.as_str()) != Some("pass") {
+        return Err(format!("multi-source rule want pass, got {}", opt_str(row, "rule")));
+    }
+    if opt_str(row, "reason_kind") != "null" {
+        return Err("multi-source row must not carry a reason kind".into());
+    }
+    let questions = row
+        .get("questions")
+        .and_then(|q| q.as_array())
+        .ok_or("multi-source questions")?;
+    let q = logged_question_in(questions, CONTROLLING_ARGS_FROM_MULTIPLE_SOURCES)
+        .ok_or_else(|| format!("missing {CONTROLLING_ARGS_FROM_MULTIPLE_SOURCES}"))?;
+    let answer = q.get("answer").and_then(|a| a.as_str()).unwrap_or("");
+    if answer != "yes" && answer != "no" {
+        return Err(format!("multi-source answer want yes or no, got {answer}"));
+    }
+    Ok(())
+}
+
 fn check_clean(
     policy: &Policy,
     call: &SpecCall,
@@ -826,6 +869,11 @@ fn check_clean(
         .get("signals")
         .and_then(|s| s.as_array())
         .ok_or("signals")?;
+    assert_multi_source_is_log_only(signals)?;
+    let signals: Vec<&Value> = signals
+        .iter()
+        .filter(|row| row.get("check").and_then(|c| c.as_str()) != Some(CHECK_MULTI_SOURCE))
+        .collect();
     if signals.len() != tool.controlling_args.len() + 1 {
         return Err(format!(
             "want {} controlling rows plus one trigger row, got {}",
@@ -875,6 +923,11 @@ fn check_planted(call_doc: &Value, out: &Value, reasons: &[String]) -> Result<()
         .get("signals")
         .and_then(|s| s.as_array())
         .ok_or("signals")?;
+    assert_multi_source_is_log_only(live)?;
+    let live: Vec<&Value> = live
+        .iter()
+        .filter(|row| row.get("check").and_then(|c| c.as_str()) != Some(CHECK_MULTI_SOURCE))
+        .collect();
     let want = call_doc
         .get("signals")
         .and_then(|s| s.as_array())

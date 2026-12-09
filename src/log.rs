@@ -29,8 +29,10 @@
 //! quote text. The key is omitted when the request had no claims, so those
 //! entries hash as they did before the field existed. Adding those fields
 //! changes the canonical body, and therefore the hash, of entries written
-//! after the change. Verification still hashes the stored body; it does not
-//! rewrite it.
+//! after the change. Appending a `multi_source_provenance` row
+//! (`controlling_args_from_multiple_sources`) does the same. That row is
+//! `yes` or `no` and is not an input to the decision. Verification still
+//! hashes the stored body; it does not rewrite it.
 
 use crate::crypto::{ct_eq, hex, hmac_sha256, sha256};
 use crate::json::{self, Value};
