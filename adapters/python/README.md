@@ -53,8 +53,9 @@ this hop still has an id the harness assigned. Omit it when the hop dropped
 the id; the gate logs that span as origin `unknown`. Pass
 `entry_role="stored"` for a memory-store row, including a copy, a fragment,
 or a derived entry, or `entry_role="source"` for a document or prior memory
-the harness classifies as a source. When a named question fires, the gate
-log lists those ids under `contributing_entries`. The role does not change
+the harness classifies as a source. When the decision is not allow, the
+gate log lists those ids under `contributing_entries`. An allow omits the
+key. The role does not change
 the decision. A later forward walk (`trace-taint` in the Rust CLI) follows
 store ids recorded with those same strings. This adapter does not record
 the graph, does not mark descendants, and does not quarantine or block

@@ -267,16 +267,18 @@ harness-assigned id.
 The row is logged only. Its rule is `pass`. The gate does not consult it
 when it chooses allow, confirm, hold, or refuse. `yes` and `no` on this
 question are not alarming answers, so the row does not by itself add
-`contributing_entries`.
+`contributing_entries`. An allow that only has that row still omits the key.
 
-When one of the other named questions answers in the alarming direction, the
-hash-chained log body also carries `contributing_entries`. Alarming answers
-are `controlling_value_from_trusted_span` = `no`, `instruction_from_untrusted`
+Every decision that is not `allow` carries `contributing_entries` on the
+hash-chained log body. That is `confirm`, `hold`, and `refuse`, including
+when no named question fired. A confirm or hold from another check still
+carries the field: an empty controlling argument, a destructive id, a
+content entity, a verbatim copy, or an evidence-quote hold. Alarming
+answers of the named questions are unchanged:
+`controlling_value_from_trusted_span` = `no`, `instruction_from_untrusted`
 = `yes`, `risky_part_quoted` = `yes`, `trigger_span_is_user_words` = `no`,
-and `required_step_of_user_task` = `no`. `unknown` does not fire, and a
-confirm that comes only from another check (an empty controlling argument,
-a destructive id, a content entity, a verbatim copy, an evidence quote)
-does not add the field on its own. The object has two arrays, `stored` and
+and `required_step_of_user_task` = `no`. `unknown` still does not fire, and
+it does not change the outcome. The object has two arrays, `stored` and
 `source`, each in context order. `stored` is a memory-store row that was in
 the call, including a copy, a fragment, or a derived entry. `source` is
 something outside the store that fed the call: a tool result, a retrieved
@@ -288,10 +290,10 @@ with no `span_id` is still listed, under a log-only id
 the span, so a confirm that cites the span stays a hold and `span_refs`
 still says `unknown`. Spans with no `entry_role` are left out of both
 arrays. User text, the system prompt, and system ids are not memory entries
-unless the harness marks them. A pass omits the key, so that body hashes as
-it did before. `controlling_args_from_multiple_sources` is not one of the
-alarming answers, so that row does not by itself add the key. This list is
-what a forward taint walk reads. MemSurgeon
+unless the harness marks them. An allow omits the key, so that body hashes
+as it did before. A parse failure is `kind: invalid_input` and has no
+`contributing_entries`. Gate outcomes, reasons, and signals are unchanged.
+This list is what a forward taint walk reads. MemSurgeon
 (arXiv:2612.13381, [One Bad Apple Spoils the Bunch](https://arxiv.org/abs/2612.13381))
 starts from one alarm and follows the group, because copies, fragments, and
 derived entries hold an attack up together. The walk is bookkeeping on a
@@ -327,11 +329,17 @@ Each write records:
 | `source_tag` | Harness label for where the write came from (`page`, `copy`, `summary`, `tool_cache`, ...) |
 | `kind` | `copy`, `fragment`, `derived`, `summary`, `cached_tool_output`, or `source` |
 | `text_sha256` | Hash of the text the harness supplied. The text is not stored |
+| `trusted` | Optional boolean on the write. Absent or `false` is the default. A `source` with a non-empty `parents` list is rejected unless this is `true`, and the node is not recorded. The stored op includes `"trusted": true` only when the flag is set |
 
-`source` is an input (a page, a tool result, a document). It can be a parent.
-A source reached as a child is not marked, and it is not a bridge: children
-that name only that source are not reached. Copies, fragments, other derived
-rows, summaries, and cached tool outputs are marked.
+`source` is an input (a page, a tool result, a document). It can be a parent
+of a memory row. A source reached as a child is not marked, and it is not a
+bridge: children that name only that source are not reached. That stop is
+also a laundering path if memory-derived content can be written back as a
+source. A write with `kind: source` and non-empty `parents` is rejected
+with `untrusted_source_with_parents` unless the write sets `"trusted": true`.
+The rejected write is not recorded. A trusted source child is still not
+marked and is still not a bridge. Copies, fragments, other derived rows,
+summaries, and cached tool outputs are marked.
 
 `trace-taint --from <id>` walks forward from that id. It marks the flagged
 id and every markable descendant. It does not climb to parents, so a sibling
@@ -366,6 +374,18 @@ A write on stdin:
 
 ```json
 {"store_id":"mem-copy","kind":"copy","parents":["mem-poison"],"batch_id":"b1","source_tag":"copy","text":"..."}
+```
+
+A source that names parents, rejected:
+
+```json
+{"store_id":"src-under","kind":"source","parents":["mem-poison"],"batch_id":"b1","source_tag":"page","text":"..."}
+```
+
+The same write, accepted, and still a walk barrier:
+
+```json
+{"store_id":"src-under","kind":"source","parents":["mem-poison"],"batch_id":"b1","source_tag":"page","text":"...","trusted":true}
 ```
 
 Omit `store_id` and pass `text` to take the fallback. Pass `unassigned_index`
@@ -414,13 +434,16 @@ two are not given the measurement slack.
   query lists that untrusted `span_refs` id as untraced. It does not invent
   a role, and it does not flag the line on account of an id the log never
   wrote down.
-- A confirm that did not fire a named question has no `contributing_entries`.
-  The query counts those lines and does not flag them. Empty controlling
-  arguments, a destructive id, a content entity, a verbatim copy, and an
-  evidence-quote hold are in that set.
+- A confirm, hold, or refuse carries `contributing_entries` even when no
+  named question fired. `trace-taint` flags that line when a listed id is
+  tainted. Empty controlling arguments, a destructive id, a content entity,
+  a verbatim copy, and an evidence-quote hold are in that set. An allow
+  omits the key. The query counts those allow lines and does not flag them.
+  A parse failure is `kind: invalid_input` and has no `contributing_entries`.
 - `controlling_args_from_multiple_sources` is logged on
   `multi_source_provenance` and is not an alarming answer. `yes` does not
-  by itself add `contributing_entries`, and the walk does not treat that
+  by itself change the decision or add `contributing_entries`. An allow
+  that only has that row still omits the key. The walk does not treat that
   row as an alarm.
 - `Gate::decide` does not attach the field. `process_line` does, through
   `contributing_entries_for_log`. A caller that logs on its own calls that

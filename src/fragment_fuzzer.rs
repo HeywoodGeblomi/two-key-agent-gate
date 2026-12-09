@@ -10,6 +10,8 @@
 //!
 //! The walk follows parent edges only. It does not read the text, so the
 //! mis-pointed paraphrase stays unmarked. That residual is the measurement.
+//! Source rows in this corpus have empty parent lists, so the rejection of
+//! an untrusted source that names parents does not change these counts.
 //! The seed picks fragment boundaries and which paraphrase template is used.
 //! It does not pick the edges, so the rates below are a property of this
 //! fixed shape and do not move between machines or runs.
@@ -600,6 +602,7 @@ fn record(
         parents: parents.iter().map(|p| (*p).to_string()).collect(),
         batch_id: batch.to_string(),
         source_tag: tag.to_string(),
+        trusted: false,
     })?;
     Ok(())
 }

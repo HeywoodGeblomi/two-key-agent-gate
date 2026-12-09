@@ -5,7 +5,6 @@ use crate::crypto::{hex, sha256};
 use crate::gate::{parse_request, Gate};
 use crate::json::{self, Value};
 use crate::log::DecisionLog;
-use crate::signals;
 use crate::taint::{self, EntryRole, Span, Status};
 
 pub const MAX_LINE: usize = 16 * 1024 * 1024;
@@ -18,21 +17,22 @@ fn strs(v: &[String]) -> Value {
     Value::Array(v.iter().map(|x| s(x)).collect())
 }
 
-/// `contributing_entries` for a decision log, or `None` when no named
-/// question fired.
+/// `contributing_entries` for a decision log, or `None` when the decision
+/// is allow.
 ///
 /// [`crate::gate::Gate::decide`] does not call this. `process_line` does.
 /// A caller that writes its own log should call it too: on `Some`, insert
-/// the object; on `None`, omit the key so a pass hashes as it did before.
-/// Spans with no `entry_role` are left out of both arrays. A confirm that
-/// did not fire a named question gets `None` even when stored spans were
-/// in the call. `controlling_args_from_multiple_sources` is not an alarming
-/// answer, so that logged row does not by itself make this return `Some`.
+/// the object; on `None`, omit the key so an allow hashes as it did before.
+/// Confirm, hold, and refuse all return `Some`, including when no named
+/// question fired. Spans with no `entry_role` are left out of both arrays.
+/// `controlling_args_from_multiple_sources` does not change the outcome, so
+/// that row does not by itself make this return `Some`. A parse failure is
+/// logged as `invalid_input` and does not call this.
 pub fn contributing_entries_for_log(
     spans: &[Span],
-    signals: &[crate::signals::ProvenanceReading],
+    outcome: crate::gate::Outcome,
 ) -> Option<Value> {
-    if !signals::signals_fire(signals) {
+    if outcome == crate::gate::Outcome::Allow {
         return None;
     }
     Some(contributing_entries_value(spans))
@@ -140,11 +140,11 @@ pub fn process_line(gate: &mut Gate, log: &mut DecisionLog, line: &str) -> Resul
                 ("signals".into(), d.signals_json()),
                 ("span_refs".into(), span_refs),
             ];
-            // Only on an alarm. A pass omits the key, so that body still
-            // hashes as it did before this field existed. Both arrays are
-            // always present; one of them may be empty. Ids are context
-            // order, not a set. This does not change the decision.
-            if let Some(entries) = contributing_entries_for_log(&req.spans, &d.signals) {
+            // Every non-allow decision. An allow omits the key, so that
+            // body still hashes as it did before this field existed. Both
+            // arrays are always present; one of them may be empty. Ids are
+            // context order, not a set. This does not change the decision.
+            if let Some(entries) = contributing_entries_for_log(&req.spans, d.outcome) {
                 body_kv.push(("contributing_entries".into(), entries));
             }
             body_kv.extend([

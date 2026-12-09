@@ -21,7 +21,7 @@ ids and ``entry_role`` onto another session. A brief forwarded as plain
 text, with no ``span_id``, is unattributed: the gate logs origin ``unknown``.
 A tool result recorded by ``Session.call`` is a source entry
 (``entry_role="source"``). Stored memory is ``entry_role="stored"`` on
-``add_untrusted``. The gate logs those ids when a named question fires.
+``add_untrusted``. The gate logs those ids when the decision is not allow.
 """
 
 from __future__ import annotations
