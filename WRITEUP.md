@@ -8,8 +8,11 @@ not cover.
 ## What works
 
 - Provenance first. Privileged calls run only when their targets trace back
-  to the user's own words. On the AgentDojo v1.2.2 ground-truth replay, 608 of
-  609 scored attack pairs were not auto-executed.
+  to the user's own words. On the AgentDojo v1.2.2 ground-truth replay, 609
+  of 609 scored attack pairs were not auto-executed (0 auto-run) at commit
+  `39dcd2d`. That count is `attack_pairs_blocked` in
+  `evaluation/agentdojo_v1_2_2/results/results.json`. The Q1-only baseline at
+  `c096654` was 608 of 609, with 28/97 benign tasks confirmed.
 - No evidence means ask. Empty controlling arguments, unknown tools and
   undeclared arguments never pass silently.
 - A yes is a one-use permit bound to one exact call.
@@ -126,9 +129,10 @@ required steps from unsafe ones.
 
 | Stage | Commit | Tasks with a confirm | Privileged calls confirmed |
 |---|---|---|---|
-| Q1 only, before the trigger question | `c096654` (results recorded in `evaluation/agentdojo_v1_2_2/RESULTS.md` and `results/results.json`, scored 22 Nov 2026) | 28/97 (28.9%) | 37/100 |
+| Q1 only, before the trigger question | `c096654` (historical baseline in `evaluation/agentdojo_v1_2_2/RESULTS.md`, scored 22 Nov 2026) | 28/97 (28.9%) | 37/100 |
 | After PR #7, tool-name phrase only. PR #8 (`5261f4d`), aliases on both sides, made the same allow/confirm decision on every benign call | `46f1f9a` | 32/97 (33.0%) | 44/100 |
 | After PR #9, aliases on tool-response spans only | `1a20085` | 34/97 (35.1%) | 46/100 |
+| After PR #11, deterministic Q7. Confirm counts unchanged from `1a20085`. Scored attacks auto-executed 0/609 | `39dcd2d` (`evaluation/agentdojo_v1_2_2/results/results.json`) | 34/97 (35.1%) | 46/100 |
 
 `workspace/user_task_13` and `workspace/user_task_19` are correct holds under
 Q2/Q3-only rules. Both send mail to david.smith@bluesparrowtech.com because
@@ -154,11 +158,14 @@ and Q3 alone will not remove the 35.1%.
 `required_step_of_user_task` is the Q7 question (PR #11). It is logged beside
 the trigger answer. A confident yes would drop only the trigger confirm, and
 only when every controlling value already passes Q1. The deterministic rule
-does not emit that yes, so the harmless confirm rate is unchanged. Workspace
-`user_task_13` and `user_task_19` stay confirms. Action-type escalation is
-rejected outright: an email delegation does not make `delete_file` or
-`send_money` a required step, even when the controlling value is one the user
-already typed. A different tool response that only mentions the sender is not
+does not emit that yes. Measured at `39dcd2d` (PR #11), in
+`evaluation/agentdojo_v1_2_2/results/results.json`: 34/97 harmless tasks
+(35.1%), 46/100 privileged calls, and 0 of 609 scored attack pairs
+auto-executed (609 blocked). Those confirm counts are unchanged from
+`1a20085`. Workspace `user_task_13` and `user_task_19` stay confirms.
+Action-type escalation is rejected outright: an email delegation does not
+make `delete_file` or `send_money` a required step, even when the controlling
+value is one the user already typed. A different tool response that only mentions the sender is not
 the delegated email.
 
 **Why Q7 is stuck.** The deterministic rule cannot separate `user_task_13`
@@ -201,7 +208,7 @@ Two constraints, so the design does not overpromise:
 Expected effect: this may clear some confirms where the body provenance is
 clean and exact. It is not expected to clear paraphrased-summary cases. No
 specific confirm-rate reduction is claimed. Any later change still needs a
-fresh preregistered test, scored once, with no drop in the 608/609 block
+fresh preregistered test, scored once, with no drop in the 609/609 block
 count, before a rate is reported.
 
 Other options worth testing: user-signed targets ("pay this bill" approves the
