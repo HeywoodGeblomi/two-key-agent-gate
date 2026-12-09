@@ -225,6 +225,37 @@ pub fn logged_question_in<'a>(questions: &'a [Value], name: &str) -> Option<&'a 
     questions.iter().find(|q| q.get("name").and_then(|n| n.as_str()).map(canonical_question_name) == Some(want))
 }
 
+/// Alarming direction of a named question. `unknown` does not fire: it
+/// abstains. A later group trace starts from an alarm, not from an abstention.
+///
+/// | question | alarming answer |
+/// | `controlling_value_from_trusted_span` | `no` |
+/// | `instruction_from_untrusted` | `yes` |
+/// | `risky_part_quoted` | `yes` |
+/// | `trigger_span_is_user_words` | `no` |
+/// | `required_step_of_user_task` | `no` |
+///
+/// `serves_stated_task` is the old name of the trusted-span question.
+/// `controlling_args_from_multiple_sources` is logged only. `yes` and `no`
+/// are not alarming, so that row does not by itself add `contributing_entries`.
+pub fn answer_is_alarming(name: &str, answer: Tri) -> bool {
+    match canonical_question_name(name) {
+        CONTROLLING_VALUE_FROM_TRUSTED_SPAN => answer == Tri::No,
+        INSTRUCTION_FROM_UNTRUSTED | RISKY_PART_QUOTED => answer == Tri::Yes,
+        TRIGGER_SPAN_IS_USER_WORDS | REQUIRED_STEP_OF_USER_TASK => answer == Tri::No,
+        _ => false,
+    }
+}
+
+pub fn reading_fires(reading: &ProvenanceReading) -> bool {
+    reading.questions.iter().any(|q| answer_is_alarming(q.name, q.answer))
+}
+
+/// True when any named question on this decision answered in the alarming direction.
+pub fn signals_fire(signals: &[ProvenanceReading]) -> bool {
+    signals.iter().any(reading_fires)
+}
+
 fn opt_string(v: &Option<String>) -> Value {
     match v {
         Some(s) => Value::String(s.clone()),

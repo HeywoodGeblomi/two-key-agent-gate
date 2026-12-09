@@ -23,10 +23,12 @@ is not part of the tool arguments, and it is not read out of result text.
 
 Results of ``tools/call`` and ``resources/read`` coming back from the server
 are recorded as untrusted context automatically. Each of those spans gets a
-harness span id (``span-1``, ``span-2``, ...). The id is not read out of the
-result text. The system prompt and the user-request file, which this proxy
-attaches itself, are ``system`` and ``user``. A result that is only a brief
-does not inherit span ids a sub-agent names inside that text.
+harness span id (``span-1``, ``span-2``, ...) and ``entry_role`` ``source``,
+so an alarm can list that id with the other source entries that fed the
+call. The id is not read out of the result text. The system prompt and the
+user-request file, which this proxy attaches itself, are ``system`` and
+``user`` and are not memory entries. A result that is only a brief does not
+inherit span ids a sub-agent names inside that text.
 
 Trusted text: MCP does not carry the user's request to tool servers, so the
 host must write what the person typed to ``--user-request-file`` (plain text,
@@ -104,7 +106,14 @@ class McpGateProxy:
                 ctx.append({"label": LABEL_USER, "text": text, "span_id": "user"})
         with self.lock:
             for item in self.untrusted:
-                ctx.append({"label": LABEL_TOOL, "text": item["text"], "span_id": item["span_id"]})
+                ctx.append(
+                    {
+                        "label": LABEL_TOOL,
+                        "text": item["text"],
+                        "span_id": item["span_id"],
+                        "entry_role": "source",
+                    }
+                )
         return ctx
 
     def _confirm(self, tool: str, args: Dict[str, Any], reasons: List[str]) -> bool:

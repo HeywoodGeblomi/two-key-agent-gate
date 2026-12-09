@@ -31,7 +31,15 @@
 //! changes the canonical body, and therefore the hash, of entries written
 //! after the change. Appending a `multi_source_provenance` row
 //! (`controlling_args_from_multiple_sources`) does the same. That row is
-//! `yes` or `no` and is not an input to the decision. Verification still
+//! `yes` or `no` and is not an input to the decision. When a named question
+//! answers in the alarming direction, `body.contributing_entries` lists the
+//! ids of every stored memory entry and every source entry that fed the
+//! call, under `stored` and `source`, in context order. The id is the
+//! harness `span_id`, or a log-only `unassigned.<index>.<sha256 prefix>`
+//! when that span had none. That prefix is not written back as a span id.
+//! `controlling_args_from_multiple_sources` is not an alarming answer, so
+//! that row does not by itself add the key. The key is omitted when no
+//! named question fired, so a pass hashes as before. Verification still
 //! hashes the stored body; it does not rewrite it.
 
 use crate::crypto::{ct_eq, hex, hmac_sha256, sha256};

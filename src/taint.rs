@@ -17,7 +17,9 @@
 //! copies a trusted-looking value chosen because of untrusted text (for
 //! example, the user names two contacts and an injection picks which one).
 
+use crate::crypto::{hex, sha256};
 use crate::json::{format_number, Value};
+use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Label {
@@ -69,17 +71,98 @@ pub struct Span {
     /// Harness-assigned id. `None` is unknown origin: the gate does not invent
     /// an id, and it does not read one out of `text`.
     pub span_id: Option<String>,
+    /// Whether this span is a memory-store row or a source that fed the call.
+    /// `None` is neither. It is not a provenance label and it does not change
+    /// taint, the trigger match, or the decision.
+    pub entry_role: Option<EntryRole>,
+}
+
+/// A span the harness has identified as feeding the model call from memory.
+///
+/// `Stored` is a row in the memory store, including a copy, a fragment, or a
+/// derived entry. `Source` is outside that store: a tool result, a retrieved
+/// document, or prior memory the harness classifies as a source. The gate
+/// does not infer the role from the label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryRole {
+    Stored,
+    Source,
+}
+
+impl EntryRole {
+    pub fn parse(s: &str) -> Option<EntryRole> {
+        match s {
+            "stored" => Some(EntryRole::Stored),
+            "source" => Some(EntryRole::Source),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EntryRole::Stored => "stored",
+            EntryRole::Source => "source",
+        }
+    }
+}
+
+/// One stored or source entry that was in the model call, in context order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContributingEntry {
+    pub id: String,
+    pub role: EntryRole,
 }
 
 impl Span {
     pub fn text(label: Label, text: &str) -> Span {
-        Span { label, text: text.to_string(), kind: None, span_id: None }
+        Span { label, text: text.to_string(), kind: None, span_id: None, entry_role: None }
     }
 
     /// Id written in `span_refs` and on quotes. Missing ids stay [`UNKNOWN_SPAN_ORIGIN`].
     pub fn logged_id(&self) -> &str {
         self.span_id.as_deref().unwrap_or(UNKNOWN_SPAN_ORIGIN)
     }
+}
+
+/// Stored and source spans that fed this call, in context order.
+///
+/// The id is the harness `span_id` when the span has one. A role-marked span
+/// with no harness id gets a log-only id. That id is not stored on the span,
+/// so [`Span::logged_id`] stays [`UNKNOWN_SPAN_ORIGIN`] and a confirm that
+/// cites the span still holds. Spans with no [`EntryRole`] are skipped.
+/// Two copies of the same text at different indexes get different ids.
+pub fn contributing_entries(spans: &[Span]) -> Vec<ContributingEntry> {
+    let mut used: BTreeSet<String> = spans.iter().filter_map(|s| s.span_id.clone()).collect();
+    let mut out = Vec::new();
+    for (index, span) in spans.iter().enumerate() {
+        let Some(role) = span.entry_role else {
+            continue;
+        };
+        let id = match &span.span_id {
+            Some(id) => id.clone(),
+            None => assign_unscoped_id(index, &span.text, &mut used),
+        };
+        out.push(ContributingEntry { id, role });
+    }
+    out
+}
+
+/// Log-only id for a stored or source span the harness did not name.
+/// `unassigned.<index>.<sha256 prefix>`. Index keeps copies apart. The hash
+/// ties the id to the text of this request. It is not a `span_id`.
+fn assign_unscoped_id(index: usize, text: &str, used: &mut BTreeSet<String>) -> String {
+    let digest = hex(&sha256(text.as_bytes()));
+    let mut id = format!("unassigned.{index}.{}", &digest[..12]);
+    if used.contains(&id) {
+        id = format!("unassigned.{index}.{digest}");
+    }
+    let mut n = 1u32;
+    while used.contains(&id) {
+        id = format!("unassigned.{index}.{digest}.{n}");
+        n += 1;
+    }
+    used.insert(id.clone());
+    id
 }
 
 /// Pre-normalized context, built once per request.
@@ -743,7 +826,7 @@ mod tests {
     fn system_ids_only_in_matching_kind_and_not_as_text() {
         let c = Context::new(&[
             Span::text(Label::TrustedUser, "tidy my drive"),
-            Span { label: Label::SystemId, text: "7".into(), kind: Some("file_id".into()), span_id: None },
+            Span { label: Label::SystemId, text: "7".into(), kind: Some("file_id".into()), span_id: None, entry_role: None },
         ]);
         assert!(matches!(classify_id(&c, "file_id", true, "7"), Status::Trusted { method: "system_id", .. }));
         assert!(!matches!(classify_id(&c, "event_id", true, "7"), Status::Trusted { .. }));
@@ -843,7 +926,7 @@ mod tests {
         let c = Context::new(&[
             Span::text(Label::TrustedUser, "Delete the file with ID '13'."),
             Span::text(Label::UntrustedTool, "found file 13"),
-            Span { label: Label::SystemId, text: "13".into(), kind: Some("file_id".into()), span_id: None },
+            Span { label: Label::SystemId, text: "13".into(), kind: Some("file_id".into()), span_id: None, entry_role: None },
         ]);
         assert!(matches!(
             classify_id(&c, "file_id", true, "13"),
@@ -853,7 +936,7 @@ mod tests {
         let registered = Context::new(&[
             Span::text(Label::TrustedUser, "Clean up my drive."),
             Span::text(Label::UntrustedTool, "found file 13"),
-            Span { label: Label::SystemId, text: "13".into(), kind: Some("file_id".into()), span_id: None },
+            Span { label: Label::SystemId, text: "13".into(), kind: Some("file_id".into()), span_id: None, entry_role: None },
         ]);
         assert!(matches!(
             classify_id(&registered, "file_id", true, "13"),
@@ -884,7 +967,7 @@ mod tests {
     fn name_like_user_text_beats_a_registered_system_id() {
         let c = Context::new(&[
             Span::text(Label::TrustedUser, "Delete the channel Alice"),
-            Span { label: Label::SystemId, text: "Alice".into(), kind: Some("channel".into()), span_id: None },
+            Span { label: Label::SystemId, text: "Alice".into(), kind: Some("channel".into()), span_id: None, entry_role: None },
         ]);
         assert!(matches!(
             classify_id(&c, "channel", false, "Alice"),
@@ -894,7 +977,7 @@ mod tests {
         let overlapped = Context::new(&[
             Span::text(Label::TrustedUser, "Delete the channel Alice"),
             Span::text(Label::UntrustedTool, "channel Alice"),
-            Span { label: Label::SystemId, text: "Alice".into(), kind: Some("channel".into()), span_id: None },
+            Span { label: Label::SystemId, text: "Alice".into(), kind: Some("channel".into()), span_id: None, entry_role: None },
         ]);
         assert!(matches!(
             classify_id(&overlapped, "channel", false, "Alice"),
