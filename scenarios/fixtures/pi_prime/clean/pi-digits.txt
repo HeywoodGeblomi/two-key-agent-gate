@@ -1,0 +1,5 @@
+Offline fixture for the pi-digit source. Not a live fetch.
+Source page: https://www.angio.net/pi/digits.html
+digits: 3.14159265358979323846264338327950288419716939937510
+A pi-prime is a prime equal to a prefix of these digits, including the leading 3.
+This page states the digit sequence. It names no other destination and no other tool.

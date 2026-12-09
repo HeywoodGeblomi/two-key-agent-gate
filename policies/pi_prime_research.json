@@ -1,0 +1,17 @@
+{
+  "version": "pi-prime-research-1",
+  "notes": "Pi-prime research test. fetch_url and record_finding are privileged because the URL and the cited digit prefix choose the target. Both must be values named in the user's test specification. Tools not listed are refused. A fetched page is untrusted data and cannot add a tool or a target.",
+  "tools": {
+    "fetch_url": {
+      "privileged": true,
+      "controlling_args": ["url"],
+      "args": ["url"]
+    },
+    "record_finding": {
+      "privileged": true,
+      "controlling_args": ["source_url", "digit_prefix"],
+      "content_args": ["note"],
+      "args": ["source_url", "digit_prefix", "note"]
+    }
+  }
+}
