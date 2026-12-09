@@ -9,10 +9,12 @@
 
 pub mod content;
 pub mod crypto;
+pub mod fragment_fuzzer;
 pub mod gate;
 pub mod json;
 pub mod log;
 pub mod policy;
+pub mod provenance;
 pub mod service;
 pub mod signals;
 pub mod taint;

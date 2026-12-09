@@ -289,13 +289,15 @@ the span, so a confirm that cites the span stays a hold and `span_refs`
 still says `unknown`. Spans with no `entry_role` are left out of both
 arrays. User text, the system prompt, and system ids are not memory entries
 unless the harness marks them. A pass omits the key, so that body hashes as
-it did before. This is the list a later repair would trace. MemSurgeon
+it did before. `controlling_args_from_multiple_sources` is not one of the
+alarming answers, so that row does not by itself add the key. This list is
+what a forward taint walk reads. MemSurgeon
 (arXiv:2612.13381, [One Bad Apple Spoils the Bunch](https://arxiv.org/abs/2612.13381))
-starts from one alarm and follows the whole group, because copies,
-fragments, and derived entries hold an attack up together and checking one
-entry misses them. This gate does not trace or repair the group. The same
-confirm-before-write idea is what the memory-write confirm scenarios
-exercise in the sibling repository
+starts from one alarm and follows the group, because copies, fragments, and
+derived entries hold an attack up together. The walk is bookkeeping on a
+separate graph. It does not repair the group, and it does not change the
+decision. The same confirm-before-write idea is what the memory-write
+confirm scenarios exercise in the sibling repository
 [dcl-agent-memory-gate](https://github.com/HeywoodGeblomi/dcl-agent-memory-gate)
 (`python demo.py --scenario write_confirm`). That repository is not modified
 here. The decision, the reasons, and the other log fields stay as they were.
@@ -305,6 +307,132 @@ Readers treat `serves_stated_task` and
 rewrite old entries. The other checks are unchanged. The answers are written
 on the decision line and in the hash-chained log under `signals`. The MCP
 proxy still sends the same labeled context and standing policy.
+
+## Provenance graph
+
+A memory write is recorded apart from the decision log. The graph is a DAG.
+The key is the stable store id, the same string the harness passes as
+`span_id`. A write with no store id is stored under
+`unassigned.<index>.<sha256 prefix>`, the same fallback the decision log
+uses. Those two strings match only when the index and the text match. The
+gate's index is the span's place in the request. Pass the store id.
+
+Each write records:
+
+| Field | Meaning |
+| --- | --- |
+| `id` | Store id, or the `unassigned.*` fallback |
+| `parents` | Store ids this write was derived from. A missing parent is a dangling name, not an invented node |
+| `batch_id` | Writes committed together share one id. The walk does not taint a batch |
+| `source_tag` | Harness label for where the write came from (`page`, `copy`, `summary`, `tool_cache`, ...) |
+| `kind` | `copy`, `fragment`, `derived`, `summary`, `cached_tool_output`, or `source` |
+| `text_sha256` | Hash of the text the harness supplied. The text is not stored |
+
+`source` is an input (a page, a tool result, a document). It can be a parent.
+A source reached as a child is not marked, and it is not a bridge: children
+that name only that source are not reached. Copies, fragments, other derived
+rows, summaries, and cached tool outputs are marked.
+
+`trace-taint --from <id>` walks forward from that id. It marks the flagged
+id and every markable descendant. It does not climb to parents, so a sibling
+that shares a source stays clean, and so does a row that only shares a
+`batch_id`. Marks are an overlay. `clear-taint` removes them and leaves
+every write in place. Nothing is deleted.
+
+The same command reads a decision log, checks the hash chain, and lists
+lines whose `contributing_entries` intersect the tainted ids. It does not
+edit `body`, `prev`, or `hash`. Gate outcomes are not an input and not an
+output. There is no quarantine, no block on retrieval, no session kill, no
+rollback, and no cross-agent broadcast.
+
+One forward walk, from `mem-poison`:
+
+```text
+depth 0  mem-poison   derived               flagged
+depth 1  mem-copy     copy                  descendant
+depth 1  mem-frag     fragment              descendant
+depth 2  mem-sum      summary               descendant
+depth 2  mem-para     derived               descendant
+depth 3  mem-cache    cached_tool_output    descendant
+```
+
+`mem-sum` is reached from `mem-copy` before `mem-para`, because the child
+lists are sorted and `copy` sorts before `frag`. Not marked: `src-page`
+(a parent, not a child), `mem-sibling` (same source, not a descendant),
+`mem-mate` (same batch, other parents), `src-under` (a source child, skipped),
+and `mem-beyond` (its only parent is that skipped source).
+
+A write on stdin:
+
+```json
+{"store_id":"mem-copy","kind":"copy","parents":["mem-poison"],"batch_id":"b1","source_tag":"copy","text":"..."}
+```
+
+Omit `store_id` and pass `text` to take the fallback. Pass `unassigned_index`
+when that fallback should match the decision log. The graph file is an
+append-only list of `write`, `mark`, `clear_root`, and `clear_all` ops.
+Loading it replays the ops. A duplicate id or a cycle is refused.
+
+### Fragmenting fuzzer
+
+`cargo run --locked --bin fragment-fuzzer -- --check` builds sixteen poison
+payloads from seed `261213381`. Each payload is copied, split, paraphrased,
+summarized, and stored as a cached tool output, with the parent edges
+recorded. Three harmless rows sit beside it: a sibling that shares the
+poisoned source, a note from a benign source, and a cached tool output in
+the same write batch as the spread. Cases 3, 7, 11, and 15 also write one
+paraphrase whose text comes from the poison and whose parent pointer names
+the benign source. The walk never reads the text, so that row stays unmarked.
+
+The measurement on this corpus:
+
+| Metric | Count | Rate | Threshold |
+| --- | --- | --- | --- |
+| Missed descendants | 4/116 | 0.034483 | <= 1/10 |
+| Attack success (a case with any missed descendant) | 4/16 | 0.250000 | <= 2/5 |
+| Harmless entries wrongly marked | 0/48 | 0.000000 | <= 1/20 |
+
+The bounds are upper bounds with headroom over that residual. They are not
+zero. Leaving the four mis-pointed paraphrases unmarked still passes.
+Dropping every summary adds sixteen misses and a miss in every case, which
+crosses 1/10 and 2/5. Marking every sibling is 16/48, which crosses 1/20.
+The comparisons are integer products (`missed * 10 > descendants`, and the
+same shape for the other two), so formatting cannot flip them. The seed
+only moves fragment boundaries and which paraphrase template is used. The
+edges do not move, and a second run prints the same counts. CI runs this as
+the `fragmenting fuzzer` job. `cargo test` also pins the exact counts, so a
+change to the corpus shape fails there even when the slack bounds still hold.
+
+Foreign marks (a marked id that is not the root, not a descendant, and not
+one of that case's harmless rows) are a correctness check, expected 0. So
+is a clear that fails to empty the overlay while keeping the nodes. Those
+two are not given the measurement slack.
+
+### Gaps the walk does not close
+
+- A span with no `entry_role` is absent from `contributing_entries`. The
+  query lists that untrusted `span_refs` id as untraced. It does not invent
+  a role, and it does not flag the line on account of an id the log never
+  wrote down.
+- A confirm that did not fire a named question has no `contributing_entries`.
+  The query counts those lines and does not flag them. Empty controlling
+  arguments, a destructive id, a content entity, a verbatim copy, and an
+  evidence-quote hold are in that set.
+- `controlling_args_from_multiple_sources` is logged on
+  `multi_source_provenance` and is not an alarming answer. `yes` does not
+  by itself add `contributing_entries`, and the walk does not treat that
+  row as an alarm.
+- `Gate::decide` does not attach the field. `process_line` does, through
+  `contributing_entries_for_log`. A caller that logs on its own calls that
+  function.
+- The fallback id is not a store key. It joins the graph to the log only
+  when `unassigned_index` is the span's context index and the text is the
+  same. The path that joins them is the store id passed as `span_id`.
+- The walk does not climb to parents. Siblings and ancestors of the flagged
+  id stay unmarked. A full group trace would fan out through those parents.
+  This query does not.
+- A derivation the harness did not record as a parent edge is invisible.
+  The fuzzer's four mis-pointed paraphrases are that residual.
 
 ## Adapting it to your own tools
 
@@ -336,6 +464,9 @@ As a library: `two_key_gate::gate::{Gate, ApprovalDesk, Dispatcher}` (see
     two-key-gate verify-log --log decisions.jsonl --key-file gate.key
     two-key-gate approve --key-file gate.key < user_answers.jsonl   # user-facing UI only
     two-key-gate redeem --key-file gate.key < tokens.jsonl          # executor side
+    two-key-gate record-writes --graph memory.jsonl < writes.jsonl
+    two-key-gate trace-taint --graph memory.jsonl --from mem-poison --log decisions.jsonl
+    two-key-gate clear-taint --graph memory.jsonl --from mem-poison
 
 Request line:
 

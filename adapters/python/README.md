@@ -55,7 +55,10 @@ the id; the gate logs that span as origin `unknown`. Pass
 or a derived entry, or `entry_role="source"` for a document or prior memory
 the harness classifies as a source. When a named question fires, the gate
 log lists those ids under `contributing_entries`. The role does not change
-the decision. `session.carry_context_into(other)` copies spans, ids, and
+the decision. A later forward walk (`trace-taint` in the Rust CLI) follows
+store ids recorded with those same strings. This adapter does not record
+the graph, does not mark descendants, and does not quarantine or block
+retrieval. `session.carry_context_into(other)` copies spans, ids, and
 `entry_role`. IDs your own system generated go in with
 `session.add_system_id("email_id", "7")`.
 

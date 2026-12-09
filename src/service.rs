@@ -18,6 +18,26 @@ fn strs(v: &[String]) -> Value {
     Value::Array(v.iter().map(|x| s(x)).collect())
 }
 
+/// `contributing_entries` for a decision log, or `None` when no named
+/// question fired.
+///
+/// [`crate::gate::Gate::decide`] does not call this. `process_line` does.
+/// A caller that writes its own log should call it too: on `Some`, insert
+/// the object; on `None`, omit the key so a pass hashes as it did before.
+/// Spans with no `entry_role` are left out of both arrays. A confirm that
+/// did not fire a named question gets `None` even when stored spans were
+/// in the call. `controlling_args_from_multiple_sources` is not an alarming
+/// answer, so that logged row does not by itself make this return `Some`.
+pub fn contributing_entries_for_log(
+    spans: &[Span],
+    signals: &[crate::signals::ProvenanceReading],
+) -> Option<Value> {
+    if !signals::signals_fire(signals) {
+        return None;
+    }
+    Some(contributing_entries_value(spans))
+}
+
 /// `stored` and `source` id lists for an alarm. Context order inside each
 /// list. Spans with no entry role are not included. A role with no span
 /// is an empty array, not a missing key.
@@ -124,8 +144,8 @@ pub fn process_line(gate: &mut Gate, log: &mut DecisionLog, line: &str) -> Resul
             // hashes as it did before this field existed. Both arrays are
             // always present; one of them may be empty. Ids are context
             // order, not a set. This does not change the decision.
-            if signals::signals_fire(&d.signals) {
-                body_kv.push(("contributing_entries".into(), contributing_entries_value(&req.spans)));
+            if let Some(entries) = contributing_entries_for_log(&req.spans, &d.signals) {
+                body_kv.push(("contributing_entries".into(), entries));
             }
             body_kv.extend([
                 ("call_digest".into(), s(&call_digest)),

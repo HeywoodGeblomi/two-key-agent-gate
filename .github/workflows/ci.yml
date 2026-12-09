@@ -17,3 +17,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Run the suite and print the pi-prime regression counts
         run: cargo test --locked -- --nocapture
+
+  fragment-fuzzer:
+    name: fragmenting fuzzer
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # Seeded and deterministic. The thresholds sit above the corpus residual
+      # (four paraphrases whose parent pointer names a benign source): <= 1/10
+      # missed descendants, <= 2/5 attack success, <= 1/20 harmless rows marked.
+      # They are not zero, and they do not depend on timing or the network.
+      - name: Measure the forward walk and apply its thresholds
+        run: cargo run --locked --bin fragment-fuzzer -- --check

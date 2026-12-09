@@ -629,6 +629,12 @@ impl Gate {
     }
 
     /// Pure decision function: same request and policy, same decision.
+    ///
+    /// This does not attach `contributing_entries`. The decision's outcome
+    /// and reasons do not depend on entry roles. The log writer adds the
+    /// field when a named question fired; a caller that logs on its own uses
+    /// [`crate::service::contributing_entries_for_log`].
+    /// `controlling_args_from_multiple_sources` is not one of those alarms.
     pub fn decide(&self, req: &Request) -> Decision {
         let tp = match self.policy.tools.get(&req.call.tool) {
             None => {

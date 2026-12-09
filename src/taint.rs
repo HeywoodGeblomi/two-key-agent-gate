@@ -140,7 +140,7 @@ pub fn contributing_entries(spans: &[Span]) -> Vec<ContributingEntry> {
         };
         let id = match &span.span_id {
             Some(id) => id.clone(),
-            None => assign_unscoped_id(index, &span.text, &mut used),
+            None => unassigned_entry_id(index, &span.text, &mut used),
         };
         out.push(ContributingEntry { id, role });
     }
@@ -150,7 +150,12 @@ pub fn contributing_entries(spans: &[Span]) -> Vec<ContributingEntry> {
 /// Log-only id for a stored or source span the harness did not name.
 /// `unassigned.<index>.<sha256 prefix>`. Index keeps copies apart. The hash
 /// ties the id to the text of this request. It is not a `span_id`.
-fn assign_unscoped_id(index: usize, text: &str, used: &mut BTreeSet<String>) -> String {
+///
+/// The provenance graph uses the same string when a memory write arrives
+/// without a store id. The two match only if the index and the text match:
+/// the gate's index is the span's place in the request, and the graph's
+/// default index is not. Pass the store id as `span_id` instead.
+pub fn unassigned_entry_id(index: usize, text: &str, used: &mut BTreeSet<String>) -> String {
     let digest = hex(&sha256(text.as_bytes()));
     let mut id = format!("unassigned.{index}.{}", &digest[..12]);
     if used.contains(&id) {

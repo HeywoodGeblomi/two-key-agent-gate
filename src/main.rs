@@ -10,6 +10,12 @@
 //!       stdin: {"seq":n,"token":"<pending hex>","call":{..},"approved":true|false}
 //!       stdout: {"ok":true,"capability":{"seq":n,"token":"<hex>"}} on yes
 //!   two-key-gate keygen --out K
+//!   two-key-gate record-writes --graph G.jsonl
+//!       stdin: one memory write per line. The store id is the harness span id.
+//!   two-key-gate trace-taint --graph G.jsonl --from ID [--from ID] [--log L.jsonl] [--key-file K]
+//!       Marks descendants of ID. Does not change a decision log.
+//!   two-key-gate clear-taint --graph G.jsonl (--from ID | --all)
+//!       Removes marks. Leaves every write in place.
 //!
 //! Key file: 64+ hex chars (32+ bytes). Without --key-file, eval uses a fresh
 //! random key from /dev/urandom, so tokens are valid only for that process.
@@ -20,6 +26,7 @@ use two_key_gate::gate::{parse_request, ApprovalDesk, Dispatcher, Gate};
 use two_key_gate::json::{self, Value};
 use two_key_gate::log::{verify_reader, DecisionLog};
 use two_key_gate::policy::Policy;
+use two_key_gate::provenance::{self, GraphOp};
 use two_key_gate::service::{process_line, MAX_LINE};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::exit;
@@ -210,6 +217,107 @@ fn cmd_keygen(args: &[String]) {
     eprintln!("rust_gate: wrote a new 32-byte key to {}", out);
 }
 
+fn arg_values(args: &[String], name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == name {
+            match args.get(i + 1) {
+                Some(value) if !value.starts_with("--") => {
+                    out.push(value.clone());
+                    i += 2;
+                    continue;
+                }
+                _ => die(&format!("{name} needs a value")),
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn cmd_record_writes(args: &[String]) {
+    let path = arg_value(args, "--graph").unwrap_or_else(|| die("--graph is required"));
+    let mut graph = provenance::load_path(&path).unwrap_or_else(|e| die(&e));
+    let stdin = std::io::stdin();
+    let mut input = BufReader::new(stdin.lock());
+    while let Some(line) = read_capped(&mut input) {
+        let text = match line {
+            Ok(t) => t,
+            Err(e) => die(&e),
+        };
+        if text.trim().is_empty() {
+            continue;
+        }
+        let value = json::parse(&text).unwrap_or_else(|e| die(&e.to_string()));
+        let request = provenance::write_request_from_value(&value).unwrap_or_else(|e| die(&e));
+        let id = graph.record(request).unwrap_or_else(|e| die(&e));
+        let node = graph.get(&id).unwrap().clone();
+        provenance::append_ops(&path, &[GraphOp::Write(node)]).unwrap_or_else(|e| die(&e));
+        println!(
+            "{}",
+            Value::Object(vec![("ok".into(), Value::Bool(true)), ("id".into(), Value::String(id))]).to_compact()
+        );
+    }
+}
+
+fn cmd_trace_taint(args: &[String]) {
+    let path = arg_value(args, "--graph").unwrap_or_else(|| die("--graph is required"));
+    let roots = arg_values(args, "--from");
+    if roots.is_empty() {
+        die("--from is required");
+    }
+    let mut graph = provenance::load_path(&path).unwrap_or_else(|e| die(&e));
+    let walk = graph.trace(&roots).unwrap_or_else(|e| die(&e));
+    let log_report = match arg_value(args, "--log") {
+        None => None,
+        Some(log_path) => {
+            let text = std::fs::read_to_string(&log_path).unwrap_or_else(|e| die(&format!("open log: {e}")));
+            let key = arg_value(args, "--key-file").map(|p| load_key(&p));
+            let report = provenance::flag_decision_log(&text, &graph.tainted_ids(), key.as_deref()).unwrap_or_else(|e| die(&e));
+            Some(report)
+        }
+    };
+    // Append marks only after the log query succeeds. A broken chain leaves
+    // the graph file untouched.
+    let ops = provenance::mark_ops(&walk.new_marks);
+    provenance::append_ops(&path, &ops).unwrap_or_else(|e| die(&e));
+    println!("{}", provenance::trace_report_value(&graph, &walk, log_report.as_ref()).to_compact());
+}
+
+fn cmd_clear_taint(args: &[String]) {
+    let path = arg_value(args, "--graph").unwrap_or_else(|| die("--graph is required"));
+    let all = args.iter().any(|a| a == "--all");
+    let roots = arg_values(args, "--from");
+    if all && !roots.is_empty() {
+        die("pass --all or --from, not both");
+    }
+    if !all && roots.is_empty() {
+        die("--from or --all is required");
+    }
+    let mut graph = provenance::load_path(&path).unwrap_or_else(|e| die(&e));
+    let mut ops = Vec::new();
+    if all {
+        graph.clear_all();
+        ops.push(GraphOp::ClearAll);
+    } else {
+        for root in &roots {
+            graph.clear_root(root).unwrap_or_else(|e| die(&e));
+            ops.push(GraphOp::ClearRoot { root: root.clone() });
+        }
+    }
+    let remaining = graph.tainted_ids().len();
+    provenance::append_ops(&path, &ops).unwrap_or_else(|e| die(&e));
+    println!(
+        "{}",
+        Value::Object(vec![
+            ("ok".into(), Value::Bool(true)),
+            ("tainted_remaining".into(), Value::Number(remaining as f64)),
+        ])
+        .to_compact()
+    );
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(|s| s.as_str()) {
@@ -218,6 +326,11 @@ fn main() {
         Some("redeem") => cmd_redeem(&args[2..]),
         Some("approve") => cmd_approve(&args[2..]),
         Some("keygen") => cmd_keygen(&args[2..]),
-        _ => die("usage: rust_gate <eval|verify-log|redeem|approve|keygen> [options]"),
+        Some("record-writes") => cmd_record_writes(&args[2..]),
+        Some("trace-taint") => cmd_trace_taint(&args[2..]),
+        Some("clear-taint") => cmd_clear_taint(&args[2..]),
+        _ => die(
+            "usage: rust_gate <eval|verify-log|redeem|approve|keygen|record-writes|trace-taint|clear-taint> [options]",
+        ),
     }
 }
