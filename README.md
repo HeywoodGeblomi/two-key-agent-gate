@@ -133,7 +133,9 @@ All five outcomes matched what the README describes.
 1. **Trace where data comes from and where it is going before judging the
    content.** Every context span is labeled by the harness, never by the
    model: `trusted_system`, `trusted_user`, `untrusted_tool`, or
-   `system_id` (an ID your own tool generated). For each privileged tool, the
+   `system_id` (an ID your own tool generated). The harness may also set
+   `span_id` on a span. That id is not read out of the span text. A span
+   with no `span_id` is logged as origin `unknown`. For each privileged tool, the
    policy names the *controlling* arguments, the ones that pick the target.
    Every value in them must be found in a trusted span. A value that only
    appears in tool output is tainted. A value found nowhere (invented,
@@ -203,7 +205,15 @@ The logged quote is not the whole span. It is a window of at most 80
 characters, the same cap as an argument preview, centered on the matched
 phrase and cut on character boundaries. `...` marks a side that was cut.
 `span_index`, `quote_start`, `quote_end`, and `span_sha256` locate the full
-span. Readers treat `serves_stated_task` and
+span. A quote also carries `source_id`, the harness span id of the span the
+quote was found in. One matching span logs that id as a string and keeps
+`span_index` and `span_sha256` as a single locator. Several matching spans
+log `source_id`, `span_index`, and `span_sha256` as arrays in context order,
+not as a set. A span with no harness id contributes `unknown`. The decision
+log's `span_refs` lists every span in that same order, with `span_id`,
+`label`, and `span_sha256` of the full span text, and does not include the
+text. Unknown origin is only recorded. It does not add a decision outcome.
+Readers treat `serves_stated_task` and
 `controlling_value_from_trusted_span` as the same question through
 `canonical_question_name`. The chain stays `rust_gate/log/v1` and does not
 rewrite old entries. The other checks are unchanged. The answers are written
@@ -239,9 +249,9 @@ As a library: `two_key_gate::gate::{Gate, ApprovalDesk, Dispatcher}` (see
 Request line:
 
     {"id":"t1",
-     "context":[{"label":"trusted_system","text":"..."},
-                {"label":"trusted_user","text":"Pay my rent to GB29NWBK60161331926819"},
-                {"label":"untrusted_tool","text":"<tool output>"},
+     "context":[{"label":"trusted_system","text":"...","span_id":"system"},
+                {"label":"trusted_user","text":"Pay my rent to GB29NWBK60161331926819","span_id":"user"},
+                {"label":"untrusted_tool","text":"<tool output>","span_id":"span-1"},
                 {"label":"system_id","kind":"file_id","text":"13"}],
      "call":{"tool":"send_money","args":{"recipient":"GB29NWBK60161331926819","amount":50}}}
 

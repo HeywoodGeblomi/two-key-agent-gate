@@ -44,9 +44,14 @@ def send_email(to, subject, body): ...         # your existing function
 send_email(to="alice@example.com", subject="Hi", body="...")  # runs, or raises GateBlocked
 ```
 
-Results of wrapped tools are recorded as untrusted automatically. Text the
-model saw some other way (retrieved docs, pasted pages) goes in with
-`session.add_untrusted(text)`. IDs your own system generated go in with
+Results of wrapped tools are recorded as untrusted automatically, with a
+harness span id (`span-1`, `span-2`, ...). That id is not taken from the
+result text. Text the model saw some other way (retrieved docs, pasted
+pages, a brief from another agent) goes in with `session.add_untrusted(text)`.
+Pass `span_id=` only when this hop still has an id the harness assigned.
+Omit it when the hop dropped the id; the gate logs that span as origin
+`unknown`. `session.carry_context_into(other)` copies spans, ids included,
+into another session. IDs your own system generated go in with
 `session.add_system_id("email_id", "7")`.
 
 ## OpenAI-style function calling
