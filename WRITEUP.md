@@ -18,6 +18,13 @@ not cover.
 - A yes is a one-use permit bound to one exact call.
 - Fail closed everywhere: malformed input, a broken log chain or a failed log
   write all refuse.
+- `nx_ctrl_projection` can be logged beside a decision. It is a non-binding
+  signal (NXDirection, arXiv:2612.11013): max, mean, and positive fraction of
+  `h·d` on `untrusted_tool` tokens. It does not change allow, confirm, hold,
+  or refuse. No artifact, no residuals, a metadata mismatch, or a non-finite
+  or oversized payload logs `unavailable` with a distinct reason. The
+  direction file is `eval --nx-artifact`. The MCP proxy does not send
+  residuals, so that path stays unavailable.
 
 ## Provenance questions and SRGuard
 

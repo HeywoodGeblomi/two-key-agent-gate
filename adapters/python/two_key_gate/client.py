@@ -16,6 +16,7 @@ only moves JSON lines.
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -33,6 +34,17 @@ LABEL_SYSTEM_ID = "system_id"
 
 class GateError(RuntimeError):
     """The gate process failed or returned something unexpected (fail closed)."""
+
+
+def _json_finite(value: Any) -> bool:
+    """False when a float is NaN or an infinity. Other types are walked."""
+    if isinstance(value, float):
+        return math.isfinite(value)
+    if isinstance(value, dict):
+        return all(_json_finite(v) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return all(_json_finite(v) for v in value)
+    return True
 
 
 def find_binary(explicit: Optional[str] = None) -> str:
@@ -183,8 +195,11 @@ class GateClient:
         payload: Dict[str, Any] = {"context": context, "call": {"tool": tool, "args": args}}
         if evidence_quotes is not None:
             payload["evidence_quotes"] = evidence_quotes
-        if activations is not None:
+        if activations is not None and _json_finite(activations):
             payload["activations"] = activations
+        # Non-finite residuals are not sent. json.dumps(..., allow_nan=False)
+        # would raise, and a NaN literal would make the Rust parser refuse
+        # the whole line. Dropping them leaves the decision unchanged.
         out = self._eval.ask(payload)
         outcome = out.get("decision")
         if outcome not in ("allow", "confirm", "hold", "refuse"):

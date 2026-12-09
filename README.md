@@ -306,6 +306,52 @@ rewrite old entries. The other checks are unchanged. The answers are written
 on the decision line and in the hash-chained log under `signals`. The MCP
 proxy still sends the same labeled context and standing policy.
 
+`nx_ctrl_projection` is a separate, non-binding signal on that same decision
+line and, when it is not the inert default, in the hash-chained log. It is
+the scalar projection of `untrusted_tool` residual tokens onto one direction,
+`d = normalize(mean_ctrl - mean_data)`, from NXDirection
+(arXiv:2612.11013). The gate does not edit residuals and does not read the
+projection when it chooses allow, confirm, hold, or refuse. Load `d` with
+`eval --nx-artifact direction.json`. The file is operator config. A request
+cannot supply `d`. The schema is:
+
+```json
+{"model_id":"name","layer":16,"hook_point":"resid_post","corpus_hash":"sha256:<64 hex>","d":[0.1,-0.2]}
+```
+
+`hook_point` names the residual site (`resid_pre`, `resid_post`,
+`pre-rmsnorm`, `post-rmsnorm`, and the same shape). `d` is unit-normalized
+on load. A zero vector, a non-finite component, or a missing field is
+rejected at startup. Optional caps: `--nx-max-tokens`, `--nx-max-dim`,
+`--nx-max-floats` (defaults 4096, 16384, 1048576).
+
+The request may carry `activations`: either a list of `{"source","h"}` or
+`{"model_id","layer","hook_point","tokens"}`. Only `untrusted_tool` tokens
+are scored. The logged object has `status` `ok` or `unavailable`. On `ok`
+the fields are `score` (`h_dot_d`), `max`, `mean`, `positive_fraction`, and
+`n_outside`. Floats use the shortest round-trip form, `-0.0` is written `0`,
+and `NaN` / `Infinity` are never written. Unavailable `reason` values:
+
+| reason | when |
+| --- | --- |
+| `no_artifact` | no direction file was loaded (omitted from the hash chain, so older logs stay valid) |
+| `missing_activations` | an artifact is loaded and this request has no residuals |
+| `malformed_activations` | the payload is not a residual list, or it contains a non-finite literal |
+| `model_mismatch` | reported model id differs from the artifact |
+| `layer_mismatch` | reported layer differs |
+| `hook_mismatch` | reported hook point differs, or metadata omitted the hook point |
+| `dimension_mismatch` | a vector length differs from `d` |
+| `activations_too_large` | token count, vector length, total floats, or the line size is over cap |
+| `no_outside_tokens` | residuals are present but none are `untrusted_tool` |
+| `no_request` | the line was not a request |
+
+A line that is over the 16 MiB cap only because of `activations` is decided
+as if that field were absent, with reason `activations_too_large`. The same
+is true of `NaN` or `Infinity` inside that field. The MCP proxy can pass
+`--nx-artifact` but it never sends residuals, so every proxied call stays
+unavailable (`missing_activations` when the flag is set). It warns on
+startup and does not invent activations.
+
 ## Adapting it to your own tools
 
 1. Copy `examples/policy_template.json` and list every tool your agent has.
@@ -332,7 +378,7 @@ As a library: `two_key_gate::gate::{Gate, ApprovalDesk, Dispatcher}` (see
 `examples/quickstart.rs`). As a process, JSON lines in and out:
 
     two-key-gate keygen --out gate.key
-    two-key-gate eval --policy my_policy.json --key-file gate.key --log decisions.jsonl < requests.jsonl
+    two-key-gate eval --policy my_policy.json --key-file gate.key --log decisions.jsonl [--nx-artifact direction.json] < requests.jsonl
     two-key-gate verify-log --log decisions.jsonl --key-file gate.key
     two-key-gate approve --key-file gate.key < user_answers.jsonl   # user-facing UI only
     two-key-gate redeem --key-file gate.key < tokens.jsonl          # executor side

@@ -30,6 +30,12 @@ user-request file, which this proxy attaches itself, are ``system`` and
 ``user`` and are not memory entries. A result that is only a brief does not
 inherit span ids a sub-agent names inside that text.
 
+``--nx-artifact`` loads a direction for the optional ``nx_ctrl_projection``
+signal. This proxy never has residual activations, and it does not invent
+them. Every proxied call therefore logs that signal unavailable. With the
+flag set the reason is ``missing_activations``. Without the flag the gate
+has no direction loaded. The signal is not a verdict either way.
+
 Trusted text: MCP does not carry the user's request to tool servers, so the
 host must write what the person typed to ``--user-request-file`` (plain text,
 read fresh on every call). Anything in that file is treated as the user's own
@@ -242,13 +248,25 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--binary", help="path to the two-key-gate binary")
     ap.add_argument(
         "--nx-artifact",
-        help="optional NXDirection file (model id, layer, corpus hash, d). Logged only; it does not change decisions.",
+        help=(
+            "optional NXDirection file (model id, layer, hook_point, corpus hash, d). "
+            "This proxy never sends activations, so the signal stays unavailable "
+            "(missing_activations). It does not change decisions."
+        ),
     )
     ap.add_argument("server", nargs=argparse.REMAINDER, help="-- then the MCP server command")
     a = ap.parse_args(argv)
     server = a.server[1:] if a.server[:1] == ["--"] else a.server
     if not server:
         ap.error("give the MCP server command after --")
+    if a.nx_artifact:
+        print(
+            "two-key-gate-mcp-proxy: --nx-artifact is set, but this proxy has no residual "
+            "activations to send. Every proxied call logs nx_ctrl_projection unavailable "
+            "(missing_activations). Residuals are not invented here. The signal does not "
+            "change the decision.",
+            file=sys.stderr,
+        )
     with GateClient(a.policy, binary=a.binary, log_path=a.log, nx_artifact=a.nx_artifact) as gate:
         return McpGateProxy(gate, server, a.user_request_file, a.confirm_command, a.system_prompt).serve()
 

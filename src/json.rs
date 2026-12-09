@@ -72,6 +72,13 @@ impl Value {
 }
 
 pub fn format_number(n: f64) -> String {
+    // Non-finite values are not JSON. Callers must not log them; this writes
+    // 0 so a slip cannot emit `NaN` or `Infinity` into the hash chain.
+    if !n.is_finite() {
+        return "0".to_string();
+    }
+    // -0.0 is a different bit pattern. The canonical text is `0`.
+    let n = if n == 0.0 { 0.0 } else { n };
     if n.fract() == 0.0 && n.abs() < 1e15 {
         format!("{}", n as i64)
     } else {

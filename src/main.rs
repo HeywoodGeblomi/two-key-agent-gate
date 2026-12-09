@@ -1,6 +1,7 @@
 //! two-key-gate CLI (JSON lines).
 //!
 //!   two-key-gate eval --policy P.json [--key-file K] [--log L.jsonl] [--nx-artifact A.json]
+//!       [--nx-max-tokens N] [--nx-max-dim N] [--nx-max-floats N]
 //!       stdin: one request per line; stdout: one decision per line.
 //!   two-key-gate verify-log --log L.jsonl [--key-file K]
 //!   two-key-gate redeem --key-file K
@@ -21,7 +22,8 @@ use two_key_gate::json::{self, Value};
 use two_key_gate::log::{verify_reader, DecisionLog};
 use two_key_gate::nx::NxArtifact;
 use two_key_gate::policy::Policy;
-use two_key_gate::service::{process_line, MAX_LINE};
+use two_key_gate::nx::NxLimits;
+use two_key_gate::service::{eval_line_ceiling, process_line, MAX_LINE};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::exit;
 
@@ -53,13 +55,13 @@ fn random_key() -> Vec<u8> {
 
 /// Read one line with a hard size cap. Returns None at EOF.
 /// Ok(Err(..)) means the line was rejected (too long or not UTF-8).
-fn read_capped<R: BufRead>(r: &mut R) -> Option<Result<String, String>> {
+fn read_capped_limit<R: BufRead>(r: &mut R, ceiling: usize) -> Option<Result<String, String>> {
     let mut buf = Vec::new();
-    let n = r.by_ref().take(MAX_LINE as u64 + 1).read_until(b'\n', &mut buf).unwrap_or(0);
+    let n = r.by_ref().take(ceiling as u64 + 1).read_until(b'\n', &mut buf).unwrap_or(0);
     if n == 0 {
         return None;
     }
-    if buf.len() > MAX_LINE && buf.last() != Some(&b'\n') {
+    if buf.len() > ceiling && buf.last() != Some(&b'\n') {
         // Drain the rest of the oversized line.
         let mut sink = Vec::new();
         let _ = r.read_until(b'\n', &mut sink);
@@ -69,6 +71,16 @@ fn read_capped<R: BufRead>(r: &mut R) -> Option<Result<String, String>> {
         buf.pop();
     }
     Some(String::from_utf8(buf).map_err(|_| "line is not valid UTF-8".to_string()))
+}
+
+fn read_capped<R: BufRead>(r: &mut R) -> Option<Result<String, String>> {
+    read_capped_limit(r, MAX_LINE)
+}
+
+/// Eval lines may be longer than [`MAX_LINE`] when the extra bytes are the
+/// activations value. `process_line` drops that value before parsing.
+fn read_eval_line<R: BufRead>(r: &mut R, limits: &NxLimits) -> Option<Result<String, String>> {
+    read_capped_limit(r, eval_line_ceiling(limits))
 }
 
 fn cmd_eval(args: &[String]) {
@@ -89,12 +101,23 @@ fn cmd_eval(args: &[String]) {
         let artifact = NxArtifact::load(&p).unwrap_or_else(|e| die(&e));
         gate = gate.with_nx_artifact(artifact);
     }
+    let mut limits = NxLimits::default();
+    if let Some(n) = arg_value(args, "--nx-max-tokens") {
+        limits.max_tokens = n.parse().unwrap_or_else(|_| die("--nx-max-tokens must be an integer"));
+    }
+    if let Some(n) = arg_value(args, "--nx-max-dim") {
+        limits.max_dim = n.parse().unwrap_or_else(|_| die("--nx-max-dim must be an integer"));
+    }
+    if let Some(n) = arg_value(args, "--nx-max-floats") {
+        limits.max_floats = n.parse().unwrap_or_else(|_| die("--nx-max-floats must be an integer"));
+    }
+    gate = gate.with_nx_limits(limits);
     let mut gate = gate.with_start_seq(log.count);
     let stdin = std::io::stdin();
     let mut input = BufReader::new(stdin.lock());
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
-    while let Some(line) = read_capped(&mut input) {
+    while let Some(line) = read_eval_line(&mut input, gate.nx_limits()) {
         let text = match line {
             Ok(t) => t,
             // Feed a guaranteed-invalid marker so the refusal is logged uniformly.

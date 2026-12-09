@@ -215,7 +215,7 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
     }
     let activations = match v.get("activations") {
         None | Some(Value::Null) => ActivationBatch::Absent,
-        Some(a) => nx::prepare_activations(a),
+        Some(a) => nx::prepare_activations(a, &nx::NxLimits::default()),
     };
     let evidence_quotes = parse_evidence_quotes(v)?;
     Ok(Request {
@@ -587,6 +587,7 @@ pub struct Gate {
     next_seq: u64,
     /// Direction for the optional NX signal. `None` logs `"unavailable"`.
     nx_artifact: Option<NxArtifact>,
+    pub(crate) nx_limits: nx::NxLimits,
 }
 
 pub struct Verdict {
@@ -642,7 +643,7 @@ impl Gate {
         if key.len() < 32 {
             return Err("HMAC key must be at least 32 bytes".into());
         }
-        Ok(Gate { policy, key, next_seq: 0, nx_artifact: None })
+        Ok(Gate { policy, key, next_seq: 0, nx_artifact: None, nx_limits: nx::NxLimits::default() })
     }
 
     pub fn with_start_seq(mut self, seq: u64) -> Gate {
@@ -654,6 +655,16 @@ impl Gate {
     pub fn with_nx_artifact(mut self, artifact: NxArtifact) -> Gate {
         self.nx_artifact = Some(artifact);
         self
+    }
+
+    /// Replace the default activation caps. Oversized payloads stay unavailable.
+    pub fn with_nx_limits(mut self, limits: nx::NxLimits) -> Gate {
+        self.nx_limits = limits;
+        self
+    }
+
+    pub fn nx_limits(&self) -> &nx::NxLimits {
+        &self.nx_limits
     }
 
     /// Pure decision function: same request and policy, same decision.

@@ -39,9 +39,34 @@ pub const SIGNAL_NAME: &str = "nx_ctrl_projection";
 /// Source tag for text that came from outside the task record.
 pub const OUTSIDE_SOURCE: &str = "untrusted_tool";
 
-const MAX_TOKENS: usize = 4_096;
-const MAX_DIM: usize = 16_384;
 const MAX_LAYER: u32 = 10_000;
+
+/// Caps for an activations payload. Defaults are large enough for a short
+/// context at a typical hidden size, and small enough to refuse a tensor
+/// before it is copied into `Vec<f64>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NxLimits {
+    pub max_tokens: usize,
+    pub max_dim: usize,
+    /// Sum of the lengths of the `h` vectors, not counting metadata numbers.
+    pub max_floats: usize,
+}
+
+impl Default for NxLimits {
+    fn default() -> Self {
+        Self {
+            max_tokens: 4_096,
+            max_dim: 16_384,
+            max_floats: 1_048_576,
+        }
+    }
+}
+
+impl NxLimits {
+    pub fn allows(&self, tokens: usize, max_dim: usize, floats: usize) -> bool {
+        tokens <= self.max_tokens && max_dim <= self.max_dim && floats <= self.max_floats
+    }
+}
 
 /// True for the harness label this gate treats as external content.
 pub fn is_outside_source(label: Label) -> bool {
@@ -57,6 +82,9 @@ pub fn is_outside_source(label: Label) -> bool {
 pub struct NxArtifact {
     pub model_id: String,
     pub layer: u32,
+    /// Where `d` was read, for example `resid_pre`, `resid_post`,
+    /// `pre-rmsnorm`, or `post-rmsnorm`.
+    pub hook_point: String,
     pub corpus_hash: String,
     d: Vec<f64>,
 }
@@ -65,6 +93,7 @@ impl NxArtifact {
     pub fn new(
         model_id: &str,
         layer: u32,
+        hook_point: &str,
         corpus_hash: &str,
         d: &[f64],
     ) -> Result<NxArtifact, String> {
@@ -73,12 +102,15 @@ impl NxArtifact {
         if layer > MAX_LAYER {
             return Err("nx artifact: layer must be an integer from 0 to 10000".into());
         }
+        let hook_point = parse_hook_point(hook_point)
+            .ok_or("nx artifact: hook_point must name the residual site, such as resid_post")?;
         let corpus_hash = parse_corpus_hash(corpus_hash)
             .ok_or("nx artifact: corpus_hash must be a sha256 hex digest")?;
-        let d = unit_direction(d)?;
+        let d = unit_direction(d, &NxLimits::default())?;
         Ok(NxArtifact {
             model_id,
             layer,
+            hook_point,
             corpus_hash,
             d,
         })
@@ -92,7 +124,10 @@ impl NxArtifact {
     pub fn from_value(v: &Value) -> Result<NxArtifact, String> {
         let obj = v.as_object().ok_or("nx artifact: must be a JSON object")?;
         for (k, _) in obj {
-            if !matches!(k.as_str(), "model_id" | "layer" | "corpus_hash" | "d") {
+            if !matches!(
+                k.as_str(),
+                "model_id" | "layer" | "hook_point" | "corpus_hash" | "d"
+            ) {
                 return Err(format!("nx artifact: unknown field {}", json::quote(k)));
             }
         }
@@ -104,15 +139,19 @@ impl NxArtifact {
             .get("layer")
             .and_then(parse_layer)
             .ok_or("nx artifact: layer must be an integer from 0 to 10000")?;
+        let hook_point = v
+            .get("hook_point")
+            .and_then(|x| x.as_str())
+            .ok_or("nx artifact: hook_point must be a string")?;
         let corpus_hash = v
             .get("corpus_hash")
             .and_then(|x| x.as_str())
             .ok_or("nx artifact: corpus_hash must be a string")?;
         let d = v
             .get("d")
-            .and_then(parse_vector)
+            .and_then(|x| parse_vector(x, &NxLimits::default()))
             .ok_or("nx artifact: d must be a non-empty array of finite numbers")?;
-        Self::new(model_id, layer, corpus_hash, &d)
+        Self::new(model_id, layer, hook_point, corpus_hash, &d)
     }
 
     pub fn load(path: &str) -> Result<NxArtifact, String> {
@@ -139,28 +178,50 @@ pub struct TokenResidual {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ActivationBatch {
     Absent,
+    /// The payload was present but not a usable residual list.
     Unusable,
+    /// Token count, vector length, total floats, or the request line was over cap.
+    TooLarge,
     Ready {
         model_id: Option<String>,
         layer: Option<u32>,
+        hook_point: Option<String>,
+        /// True when the payload was an object that reported model metadata.
+        /// A missing hook point on that object is `hook_mismatch`.
+        reported_metadata: bool,
         tokens: Vec<TokenResidual>,
     },
 }
 
-pub fn prepare_activations(v: &Value) -> ActivationBatch {
+pub fn prepare_activations(v: &Value, limits: &NxLimits) -> ActivationBatch {
+    if let Some(reason) = v.get("nx_drop").and_then(|x| x.as_str()) {
+        return match reason {
+            "activations_too_large" => ActivationBatch::TooLarge,
+            _ => ActivationBatch::Unusable,
+        };
+    }
     match v {
         Value::Null => ActivationBatch::Absent,
-        Value::Array(items) => match parse_tokens(items) {
-            Some(tokens) => ActivationBatch::Ready {
+        Value::Array(items) => match parse_tokens(items, limits) {
+            TokenParse::Ready(tokens) => ActivationBatch::Ready {
                 model_id: None,
                 layer: None,
+                hook_point: None,
+                reported_metadata: false,
                 tokens,
             },
-            None => ActivationBatch::Unusable,
+            TokenParse::TooLarge => ActivationBatch::TooLarge,
+            TokenParse::Bad => ActivationBatch::Unusable,
         },
         Value::Object(kv) => {
+            if kv.iter().any(|(k, _)| k == "nx_drop") {
+                return match v.get("nx_drop").and_then(|x| x.as_str()) {
+                    Some("activations_too_large") => ActivationBatch::TooLarge,
+                    _ => ActivationBatch::Unusable,
+                };
+            }
             for (k, _) in kv {
-                if !matches!(k.as_str(), "model_id" | "layer" | "tokens") {
+                if !matches!(k.as_str(), "model_id" | "layer" | "hook_point" | "tokens") {
                     return ActivationBatch::Unusable;
                 }
             }
@@ -179,17 +240,28 @@ pub fn prepare_activations(v: &Value) -> ActivationBatch {
                     None => return ActivationBatch::Unusable,
                 },
             };
-            let tokens = match v
-                .get("tokens")
-                .and_then(|t| t.as_array())
-                .and_then(|items| parse_tokens(items))
-            {
-                Some(tokens) => tokens,
+            let hook_point = match v.get("hook_point") {
+                None => None,
+                Some(Value::String(s)) => match parse_hook_point(s) {
+                    Some(hook) => Some(hook),
+                    None => return ActivationBatch::Unusable,
+                },
+                Some(_) => return ActivationBatch::Unusable,
+            };
+            let reported_metadata = model_id.is_some() || layer.is_some() || hook_point.is_some();
+            let tokens = match v.get("tokens").and_then(|t| t.as_array()) {
+                Some(items) => match parse_tokens(items, limits) {
+                    TokenParse::Ready(tokens) => tokens,
+                    TokenParse::TooLarge => return ActivationBatch::TooLarge,
+                    TokenParse::Bad => return ActivationBatch::Unusable,
+                },
                 None => return ActivationBatch::Unusable,
             };
             ActivationBatch::Ready {
                 model_id,
                 layer,
+                hook_point,
+                reported_metadata,
                 tokens,
             }
         }
@@ -231,7 +303,7 @@ pub fn direction_from_means(mean_ctrl: &[f64], mean_data: &[f64]) -> Result<Vec<
         }
         diff.push(x);
     }
-    unit_direction(&diff).map_err(|_| "control and data means are not separable".into())
+    unit_direction(&diff, &NxLimits::default()).map_err(|_| "control and data means are not separable".into())
 }
 
 /// Arithmetic mean of per-token residuals. Every token must share a dimension.
@@ -240,7 +312,7 @@ pub fn mean_activation(tokens: &[Vec<f64>]) -> Result<Vec<f64>, String> {
         return Err("no tokens".into());
     }
     let n = tokens[0].len();
-    if n == 0 || n > MAX_DIM || tokens.iter().any(|t| t.len() != n) {
+    if n == 0 || n > NxLimits::default().max_dim || tokens.iter().any(|t| t.len() != n) {
         return Err("token dimension mismatch".into());
     }
     let mut acc = vec![0.0; n];
@@ -269,6 +341,7 @@ pub struct NxReading {
     pub reason: Option<&'static str>,
     pub model_id: Option<String>,
     pub layer: Option<u32>,
+    pub hook_point: Option<String>,
     pub corpus_hash: Option<String>,
     pub max: Option<f64>,
     pub mean: Option<f64>,
@@ -283,6 +356,7 @@ impl NxReading {
             reason: Some(reason),
             model_id: None,
             layer: None,
+            hook_point: None,
             corpus_hash: None,
             max: None,
             mean: None,
@@ -314,16 +388,19 @@ impl NxReading {
         if let Some(layer) = self.layer {
             kv.push(("layer".into(), Value::Number(layer as f64)));
         }
+        if let Some(hook) = &self.hook_point {
+            kv.push(("hook_point".into(), Value::String(hook.clone())));
+        }
         if let Some(hash) = &self.corpus_hash {
             kv.push(("corpus_hash".into(), Value::String(hash.clone())));
         }
         if self.is_available() {
             kv.push(("score".into(), Value::String("h_dot_d".into())));
-            kv.push(("max".into(), Value::Number(self.max.unwrap_or(0.0))));
-            kv.push(("mean".into(), Value::Number(self.mean.unwrap_or(0.0))));
+            kv.push(("max".into(), Value::Number(canonical_f64(self.max.unwrap_or(0.0)))));
+            kv.push(("mean".into(), Value::Number(canonical_f64(self.mean.unwrap_or(0.0)))));
             kv.push((
                 "positive_fraction".into(),
-                Value::Number(self.positive_fraction.unwrap_or(0.0)),
+                Value::Number(canonical_f64(self.positive_fraction.unwrap_or(0.0))),
             ));
             kv.push((
                 "n_outside".into(),
@@ -334,10 +411,20 @@ impl NxReading {
     }
 }
 
+/// +0.0 for -0.0. Non-finite inputs become +0.0 so `NaN` cannot be logged.
+pub fn canonical_f64(n: f64) -> f64 {
+    if !n.is_finite() || n == 0.0 {
+        0.0
+    } else {
+        n
+    }
+}
+
 fn with_artifact(artifact: &NxArtifact, reason: &'static str) -> NxReading {
     let mut reading = NxReading::unavailable(reason);
     reading.model_id = Some(artifact.model_id.clone());
     reading.layer = Some(artifact.layer);
+    reading.hook_point = Some(artifact.hook_point.clone());
     reading.corpus_hash = Some(artifact.corpus_hash.clone());
     reading
 }
@@ -347,20 +434,28 @@ fn with_artifact(artifact: &NxArtifact, reason: &'static str) -> NxReading {
 /// The outcome of this function is only a log record. Callers must not
 /// branch the gate decision on it.
 pub fn read_signal(artifact: Option<&NxArtifact>, activations: &ActivationBatch) -> NxReading {
+    // Payload failures are distinct from a missing artifact, and they are
+    // logged even when no direction was loaded.
+    if matches!(activations, ActivationBatch::TooLarge) {
+        return unavailable_payload(artifact, "activations_too_large");
+    }
     if matches!(activations, ActivationBatch::Unusable) {
-        return NxReading::unavailable("bad_activations");
+        return unavailable_payload(artifact, "malformed_activations");
     }
     let Some(artifact) = artifact else {
         return NxReading::unavailable("no_artifact");
     };
-    let (model_id, layer, tokens) = match activations {
-        ActivationBatch::Absent => return with_artifact(artifact, "no_activations"),
-        ActivationBatch::Unusable => return NxReading::unavailable("bad_activations"),
+    let (model_id, layer, hook_point, reported_metadata, tokens) = match activations {
+        ActivationBatch::Absent => return with_artifact(artifact, "missing_activations"),
+        ActivationBatch::TooLarge => return with_artifact(artifact, "activations_too_large"),
+        ActivationBatch::Unusable => return with_artifact(artifact, "malformed_activations"),
         ActivationBatch::Ready {
             model_id,
             layer,
+            hook_point,
+            reported_metadata,
             tokens,
-        } => (model_id, layer, tokens),
+        } => (model_id, layer, hook_point, *reported_metadata, tokens),
     };
     if let Some(id) = model_id {
         if id != &artifact.model_id {
@@ -372,6 +467,11 @@ pub fn read_signal(artifact: Option<&NxArtifact>, activations: &ActivationBatch)
             return with_artifact(artifact, "layer_mismatch");
         }
     }
+    match hook_point {
+        Some(hook) if hook != &artifact.hook_point => return with_artifact(artifact, "hook_mismatch"),
+        None if reported_metadata => return with_artifact(artifact, "hook_mismatch"),
+        _ => {}
+    }
     let dim = artifact.d.len();
     if tokens.iter().any(|t| t.h.len() != dim) {
         return with_artifact(artifact, "dimension_mismatch");
@@ -382,10 +482,11 @@ pub fn read_signal(artifact: Option<&NxArtifact>, activations: &ActivationBatch)
             continue;
         }
         let Some(score) = scalar_projection(&token.h, &artifact.d) else {
-            return with_artifact(artifact, "non_finite");
+            return with_artifact(artifact, "malformed_activations");
         };
-        scores.push(score);
+        scores.push(canonical_f64(score));
     }
+    // No outside tokens: do not divide. The signal is unavailable.
     if scores.is_empty() {
         return with_artifact(artifact, "no_outside_tokens");
     }
@@ -401,26 +502,34 @@ pub fn read_signal(artifact: Option<&NxArtifact>, activations: &ActivationBatch)
             positive += 1;
         }
     }
-    let mean = sum / scores.len() as f64;
-    let positive_fraction = positive as f64 / scores.len() as f64;
+    let mean = canonical_f64(sum / scores.len() as f64);
+    let positive_fraction = canonical_f64(positive as f64 / scores.len() as f64);
     if !max.is_finite() || !mean.is_finite() || !positive_fraction.is_finite() {
-        return with_artifact(artifact, "non_finite");
+        return with_artifact(artifact, "malformed_activations");
     }
     NxReading {
         status: "ok",
         reason: None,
         model_id: Some(artifact.model_id.clone()),
         layer: Some(artifact.layer),
+        hook_point: Some(artifact.hook_point.clone()),
         corpus_hash: Some(artifact.corpus_hash.clone()),
-        max: Some(max),
+        max: Some(canonical_f64(max)),
         mean: Some(mean),
         positive_fraction: Some(positive_fraction),
         n_outside: Some(scores.len()),
     }
 }
 
-fn unit_direction(d: &[f64]) -> Result<Vec<f64>, String> {
-    if d.is_empty() || d.len() > MAX_DIM {
+fn unavailable_payload(artifact: Option<&NxArtifact>, reason: &'static str) -> NxReading {
+    match artifact {
+        Some(artifact) => with_artifact(artifact, reason),
+        None => NxReading::unavailable(reason),
+    }
+}
+
+fn unit_direction(d: &[f64], limits: &NxLimits) -> Result<Vec<f64>, String> {
+    if d.is_empty() || d.len() > limits.max_dim {
         return Err("nx artifact: d must be a non-empty vector within the dimension cap".into());
     }
     if d.iter().any(|x| !x.is_finite()) {
@@ -452,6 +561,16 @@ fn parse_model_id(s: &str) -> Option<String> {
     }
 }
 
+fn parse_hook_point(s: &str) -> Option<String> {
+    if s.is_empty() || s.len() > 64 {
+        return None;
+    }
+    if s.chars().any(|c| !(c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')) {
+        return None;
+    }
+    Some(s.to_string())
+}
+
 fn parse_layer(v: &Value) -> Option<u32> {
     match v {
         Value::Number(n)
@@ -472,38 +591,68 @@ fn parse_corpus_hash(s: &str) -> Option<String> {
     Some(hex_part.to_ascii_lowercase())
 }
 
-fn parse_vector(v: &Value) -> Option<Vec<f64>> {
+enum TokenParse {
+    Ready(Vec<TokenResidual>),
+    TooLarge,
+    Bad,
+}
+
+fn parse_vector(v: &Value, limits: &NxLimits) -> Option<Vec<f64>> {
     let items = v.as_array()?;
-    if items.is_empty() || items.len() > MAX_DIM {
+    if items.is_empty() || items.len() > limits.max_dim {
         return None;
     }
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         match item {
-            Value::Number(n) if n.is_finite() => out.push(*n),
+            Value::Number(n) if n.is_finite() => out.push(canonical_f64(*n)),
             _ => return None,
         }
     }
     Some(out)
 }
 
-fn parse_tokens(items: &[Value]) -> Option<Vec<TokenResidual>> {
-    if items.len() > MAX_TOKENS {
-        return None;
+fn parse_tokens(items: &[Value], limits: &NxLimits) -> TokenParse {
+    if items.len() > limits.max_tokens {
+        return TokenParse::TooLarge;
     }
+    let mut floats = 0usize;
     let mut tokens = Vec::with_capacity(items.len());
     for item in items {
-        let obj = item.as_object()?;
+        let Some(obj) = item.as_object() else {
+            return TokenParse::Bad;
+        };
         for (k, _) in obj {
             if k != "source" && k != "h" {
-                return None;
+                return TokenParse::Bad;
             }
         }
-        let source = Label::parse(item.get("source").and_then(|s| s.as_str())?)?;
-        let h = parse_vector(item.get("h")?)?;
+        let Some(source) = item.get("source").and_then(|s| s.as_str()).and_then(Label::parse) else {
+            return TokenParse::Bad;
+        };
+        let Some(h_v) = item.get("h") else {
+            return TokenParse::Bad;
+        };
+        let Some(h_items) = h_v.as_array() else {
+            return TokenParse::Bad;
+        };
+        if h_items.is_empty() || h_items.len() > limits.max_dim {
+            return if h_items.len() > limits.max_dim {
+                TokenParse::TooLarge
+            } else {
+                TokenParse::Bad
+            };
+        }
+        floats = floats.saturating_add(h_items.len());
+        if floats > limits.max_floats {
+            return TokenParse::TooLarge;
+        }
+        let Some(h) = parse_vector(h_v, limits) else {
+            return TokenParse::Bad;
+        };
         tokens.push(TokenResidual { source, h });
     }
-    Some(tokens)
+    TokenParse::Ready(tokens)
 }
 
 #[cfg(test)]
@@ -531,29 +680,37 @@ mod tests {
     #[test]
     fn artifact_requires_model_layer_corpus_hash_and_a_direction() {
         let ok = format!(
-            r#"{{"model_id":"tiny","layer":4,"corpus_hash":"{}","d":[0,3]}}"#,
+            r#"{{"model_id":"tiny","layer":4,"hook_point":"resid_post","corpus_hash":"{}","d":[0,3]}}"#,
             HASH
         );
         let art = NxArtifact::from_json(&ok).unwrap();
         assert_eq!(art.model_id, "tiny");
         assert_eq!(art.layer, 4);
+        assert_eq!(art.hook_point, "resid_post");
         assert_eq!(art.corpus_hash, HASH);
         assert!((art.direction()[0]).abs() < 1e-12);
         assert!((art.direction()[1] - 1.0).abs() < 1e-12);
 
-        assert!(NxArtifact::from_json(r#"{"model_id":"tiny","layer":4,"d":[1]}"#).is_err());
+        assert!(NxArtifact::from_json(r#"{"model_id":"tiny","layer":4,"hook_point":"resid_post","d":[1]}"#).is_err());
         assert!(NxArtifact::from_json(&format!(
-            r#"{{"model_id":"tiny","layer":4,"corpus_hash":"{}","d":[0,0]}}"#,
+            r#"{{"model_id":"tiny","layer":4,"hook_point":"resid_post","corpus_hash":"{}","d":[0,0]}}"#,
             HASH
         ))
         .is_err());
         assert!(NxArtifact::from_json(&format!(
-            r#"{{"model_id":"tiny","layer":4,"corpus_hash":"{}","d":[1],"extra":1}}"#,
+            r#"{{"model_id":"tiny","layer":4,"hook_point":"resid_post","corpus_hash":"{}","d":[NaN]}}"#,
             HASH
         ))
         .is_err());
         assert!(NxArtifact::from_json(&format!(
-            r#"{{"model_id":"tiny","layer":4,"corpus_hash":"sha256:{}","d":[1,0]}}"#,
+            r#"{{"model_id":"tiny","layer":4,"hook_point":"resid_post","corpus_hash":"{}","d":[1],"extra":1}}"#,
+            HASH
+        ))
+        .is_err());
+        assert!(NxArtifact::new("tiny", 4, "resid_post", HASH, &[f64::NAN]).is_err());
+        assert!(NxArtifact::new("tiny", 4, "resid_post", HASH, &[f64::INFINITY]).is_err());
+        assert!(NxArtifact::from_json(&format!(
+            r#"{{"model_id":"tiny","layer":4,"hook_point":"resid_post","corpus_hash":"sha256:{}","d":[1,0]}}"#,
             HASH
         ))
         .is_ok());
@@ -561,10 +718,12 @@ mod tests {
 
     #[test]
     fn zero_projection_is_not_positive_and_the_score_is_the_dot() {
-        let art = NxArtifact::new("m", 1, HASH, &[1.0, 0.0]).unwrap();
+        let art = NxArtifact::new("m", 1, "resid_post", HASH, &[1.0, 0.0]).unwrap();
         let batch = ActivationBatch::Ready {
             model_id: None,
             layer: None,
+            hook_point: None,
+            reported_metadata: false,
             tokens: vec![
                 TokenResidual {
                     source: Label::UntrustedTool,
@@ -588,6 +747,76 @@ mod tests {
         assert_eq!(r.positive_fraction, Some(0.5));
         assert_eq!(r.n_outside, Some(2));
         assert_eq!(r.reason, None);
+    }
+
+    #[test]
+    fn negative_zero_projection_logs_as_zero_and_nan_cannot() {
+        let art = NxArtifact::new("m", 0, "resid_pre", HASH, &[1.0]).unwrap();
+        let batch = ActivationBatch::Ready {
+            model_id: None,
+            layer: None,
+            hook_point: None,
+            reported_metadata: false,
+            tokens: vec![TokenResidual { source: Label::UntrustedTool, h: vec![-0.0] }],
+        };
+        let r = read_signal(Some(&art), &batch);
+        assert_eq!(r.max, Some(0.0));
+        assert!(!r.max.unwrap().is_sign_negative());
+        let text = r.to_value().to_canonical();
+        assert!(!text.contains("-0"), "{}", text);
+        assert!(!text.contains("NaN"), "{}", text);
+        assert!(!text.contains("Infinity"), "{}", text);
+    }
+
+    #[test]
+    fn hook_layer_and_model_mismatches_are_distinct() {
+        let art = NxArtifact::new("m", 3, "resid_post", HASH, &[1.0, 0.0]).unwrap();
+        let token = TokenResidual { source: Label::UntrustedTool, h: vec![1.0, 0.0] };
+        let base = ActivationBatch::Ready {
+            model_id: Some("m".into()),
+            layer: Some(3),
+            hook_point: Some("resid_post".into()),
+            reported_metadata: true,
+            tokens: vec![token],
+        };
+        assert_eq!(read_signal(Some(&art), &base).status, "ok");
+        let mut hook = base.clone();
+        if let ActivationBatch::Ready { hook_point, .. } = &mut hook {
+            *hook_point = Some("resid_pre".into());
+        }
+        assert_eq!(read_signal(Some(&art), &hook).reason, Some("hook_mismatch"));
+        let mut missing_hook = base.clone();
+        if let ActivationBatch::Ready { hook_point, .. } = &mut missing_hook {
+            *hook_point = None;
+        }
+        assert_eq!(read_signal(Some(&art), &missing_hook).reason, Some("hook_mismatch"));
+        let mut layer = base.clone();
+        if let ActivationBatch::Ready { layer, .. } = &mut layer {
+            *layer = Some(4);
+        }
+        assert_eq!(read_signal(Some(&art), &layer).reason, Some("layer_mismatch"));
+        let mut model = base.clone();
+        if let ActivationBatch::Ready { model_id, .. } = &mut model {
+            *model_id = Some("other".into());
+        }
+        assert_eq!(read_signal(Some(&art), &model).reason, Some("model_mismatch"));
+        assert_eq!(
+            read_signal(None, &ActivationBatch::Unusable).reason,
+            Some("malformed_activations")
+        );
+        assert_eq!(
+            read_signal(Some(&art), &ActivationBatch::Absent).reason,
+            Some("missing_activations")
+        );
+        assert_eq!(read_signal(None, &ActivationBatch::Absent).reason, Some("no_artifact"));
+        let trusted_only = ActivationBatch::Ready {
+            model_id: None,
+            layer: None,
+            hook_point: None,
+            reported_metadata: false,
+            tokens: vec![TokenResidual { source: Label::TrustedUser, h: vec![1.0, 0.0] }],
+        };
+        assert_eq!(read_signal(Some(&art), &trusted_only).reason, Some("no_outside_tokens"));
     }
 
     #[test]
