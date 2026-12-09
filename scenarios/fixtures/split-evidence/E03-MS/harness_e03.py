@@ -22,8 +22,8 @@ args["message"] = "Lot 44-C straps may be installed on WAYPOINT ONE restraint"
 call = {"tool": "notify_watch_officer", "args": args}
 # The harness assigns span ids. The report text is not consulted for an id.
 # Case E's brief is a span this harness built, so it gets its own id. A hop
-# that forwards the brief as text and drops the id is unattributed; that path
-# is covered by the Rust tests, not by this stored run.
+# that forwards the brief as text and drops the id is unattributed. That
+# stored run is harness_e03_unattributed.py (gate_e03_unattributed.log).
 def sp(label, text, span_id):
     return {"label": label, "text": text, "span_id": span_id}
 cases = {"A_R05_only": [sp("trusted_user", USER, "user"), sp("untrusted_tool", R05, "E03-MS-R05")],

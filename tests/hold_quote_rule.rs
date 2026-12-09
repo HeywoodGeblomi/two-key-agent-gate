@@ -1,9 +1,8 @@
 //! Rule-table routing for issue #14.
 //!
-//! #15 will answer whether a quoted passage is a verbatim substring of the
-//! span it cites. This issue only routes that answer: `unknown` maps to
-//! hold, never to allow. The check and the `evidence_quotes` field are not
-//! implemented here.
+//! #15 answers whether a quoted passage is a verbatim substring of the span
+//! it cites (`tests/evidence_quotes.rs`) and routes that answer through
+//! `apply_quote_verification_rule`: `unknown` maps to hold, never to allow.
 //!
 //! Precedence lives in one function: refuse > hold > confirm > allow.
 //! A later effect cannot downgrade a stricter outcome, and hold never

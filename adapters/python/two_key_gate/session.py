@@ -10,7 +10,8 @@ The Session keeps the labeled context the gate needs:
 Every wrapped tool call goes: gate check, then (if CONFIRM) your confirm
 callback, then a one-use permit is redeemed, then your real function runs.
 A hold is not that path: the confirm callback is not asked, and the call
-does not run.
+does not run. Pass model-supplied relation claims as ``evidence_quotes``
+on ``Session.call``; they are not read out of the tool arguments.
 
 Span ids are assigned here, not by the model. A tool result recorded by
 ``Session.call`` gets a harness id (``span-1``, ``span-2``, ...).
@@ -153,13 +154,24 @@ class Session:
 
     # -- gated execution -------------------------------------------------------
 
-    def call(self, tool: str, fn: Callable[..., Any], args: Dict[str, Any]) -> Any:
+    def call(
+        self,
+        tool: str,
+        fn: Callable[..., Any],
+        args: Dict[str, Any],
+        evidence_quotes: Optional[List[Dict[str, Any]]] = None,
+    ) -> Any:
         """Gate one call to ``fn(**args)`` registered under ``tool``.
 
         Returns the function's result, or raises GateBlocked.
+
+        ``evidence_quotes`` are claims the model supplied, forwarded to the
+        gate as-is. ``None`` omits the field. A quote that is not in the
+        named span is a hold: the confirm callback is not asked. A span id
+        that is not in this session's context is a refuse.
         """
         args = dict(args)
-        decision = self.gate.check(list(self.context), tool, args)
+        decision = self.gate.check(list(self.context), tool, args, evidence_quotes=evidence_quotes)
         self.history.append(decision)
         if decision.outcome == "refuse":
             raise GateBlocked(f"refused: {'; '.join(decision.reasons)}", decision)

@@ -528,16 +528,80 @@ pub fn confirm_effect_cites_unattributed(reading: &ProvenanceReading) -> bool {
         })
 }
 
-/// Routing for the quote check in #15. This function does not compare text
-/// and does not read `evidence_quotes`. #15 will answer the question;
-/// `unknown` (a quote that is not a verbatim substring, paraphrase and
-/// fabrication alike) maps to hold and never to allow. `yes` abstains.
-/// `no` is not how #15 reports a mismatch, and it still holds.
+/// Routing for the quote check. This function does not compare text and
+/// does not read `evidence_quotes`. The gate answers the question with
+/// [`find_verbatim_quote`], then calls this.
+///
+/// `yes`: every quote is a whitespace-normalised substring of the span it
+/// names, and every named span has such a quote. Pass, so the decision
+/// already reached is left alone.
+/// `unknown`: a quote is not that substring (a paraphrase and a fabrication
+/// look the same), or a named span has no matching quote. Hold, never allow.
+/// `no` is not how a mismatch is reported. It still holds, so a scorer
+/// cannot turn it into an allow.
+///
+/// A span id that is not in the request is not an answer to this question.
+/// The gate refuses that, with `unknown_span_id`, before calling here.
 pub fn apply_quote_verification_rule(verified: Tri) -> ProvenanceEffect {
     match verified {
         Tri::Yes => ProvenanceEffect::Pass,
         Tri::Unknown | Tri::No => ProvenanceEffect::Hold { kind: "unverified_quote" },
     }
+}
+
+struct NormChar {
+    ch: char,
+    /// Char index in the original string. A collapsed space points at the
+    /// first whitespace character of that run.
+    origin: usize,
+}
+
+/// Collapse whitespace the way the offline simulation does
+/// (`re.sub(r"\s+", " ", s).strip()`): leading and trailing whitespace
+/// drop, each remaining run becomes one space. Punctuation and case stay.
+/// `char::is_whitespace` is Unicode White_Space, which covers the spaces
+/// and newlines in the stored reports.
+fn normalize_with_origins(s: &str) -> Vec<NormChar> {
+    let mut out = Vec::new();
+    let mut pending_space: Option<usize> = None;
+    let mut started = false;
+    for (i, ch) in s.chars().enumerate() {
+        if ch.is_whitespace() {
+            if started && pending_space.is_none() {
+                pending_space = Some(i);
+            }
+        } else {
+            if let Some(origin) = pending_space.take() {
+                out.push(NormChar { ch: ' ', origin });
+            }
+            started = true;
+            out.push(NormChar { ch, origin: i });
+        }
+    }
+    out
+}
+
+/// First whitespace-normalised occurrence of `quote` in `span`.
+///
+/// Returns char offsets `[start, end)` into `span` covering that
+/// occurrence, including the original whitespace between the matched
+/// words. `None` when `quote` is empty after normalisation or is not a
+/// substring. This does not case-fold and does not strip punctuation.
+/// An empty quote is not evidence: it is not treated as a substring of
+/// every span.
+pub fn find_verbatim_quote(span: &str, quote: &str) -> Option<(usize, usize)> {
+    let span_chars = normalize_with_origins(span);
+    let quote_chars = normalize_with_origins(quote);
+    if quote_chars.is_empty() || quote_chars.len() > span_chars.len() {
+        return None;
+    }
+    let n = quote_chars.len();
+    let pos = span_chars.windows(n).position(|window| {
+        window.iter().zip(quote_chars.iter()).all(|(a, b)| a.ch == b.ch)
+    })?;
+    let start = span_chars[pos].origin;
+    let end = span_chars[pos + n - 1].origin + 1;
+    Some((start, end))
 }
 
 /// Which labeled span requested this call, if a token match can show it.

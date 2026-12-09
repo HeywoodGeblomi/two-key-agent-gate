@@ -18,10 +18,14 @@
 //!   approval (through [`ApprovalDesk`], which holds the key) can turn into a
 //!   [`Capability`]. Malformed or out-of-policy calls are still REFUSE.
 //! - A confirm whose evidence comes from an untrusted span with no
-//!   harness-assigned span id is HOLD instead. Hold mints no capability and
-//!   no pending token, so the confirm desk cannot release it. Hold is a
-//!   request for review, not a verdict, and it never replaces an allow or
-//!   loosens a refuse.
+//!   harness-assigned span id is HOLD instead. An `evidence_quotes` claim
+//!   whose quote is not a verbatim substring of the named span, or that
+//!   names a span it never quotes, is HOLD as well. Hold mints no
+//!   capability and no pending token, so the confirm desk cannot release
+//!   it. Hold is a request for review, not a verdict, and it never replaces
+//!   an allow that did not ask for a quote check or loosens a refuse.
+//!   A quote that cites a span id not in the request is REFUSE
+//!   (`unknown_span_id`), decided before the quote rule.
 //!
 //! Capabilities use a move-once pattern: a [`Capability`] has private
 //! fields, is not `Clone` or `Copy`, can only be minted by
@@ -62,18 +66,65 @@ impl ToolCall {
     }
 }
 
+/// One passage the model attributes to a harness span id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvidenceQuote {
+    pub source_id: String,
+    pub quote: String,
+}
+
+/// A relation the model claims, the span ids that relation joins, and the
+/// passages it offers as evidence. `claim` is the model's words for the
+/// relation. The check does not read them: it cannot tell whether a quote
+/// entails the claim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvidenceClaim {
+    pub claim: Option<String>,
+    pub source_ids: Vec<String>,
+    pub quotes: Vec<EvidenceQuote>,
+}
+
+/// One quote as logged. Offsets are char indexes into the named span,
+/// present only when `matched` is true. The span text is not stored here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuoteCheck {
+    pub source_id: String,
+    pub matched: bool,
+    pub quote_start: Option<usize>,
+    pub quote_end: Option<usize>,
+}
+
+impl QuoteCheck {
+    pub fn to_value(&self) -> Value {
+        let mut kv = vec![
+            ("matched".into(), Value::Bool(self.matched)),
+            ("source_id".into(), Value::String(self.source_id.clone())),
+        ];
+        if let Some(i) = self.quote_start {
+            kv.push(("quote_start".into(), Value::Number(i as f64)));
+        }
+        if let Some(i) = self.quote_end {
+            kv.push(("quote_end".into(), Value::Number(i as f64)));
+        }
+        Value::Object(kv)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Request {
     pub id: Option<String>,
     pub spans: Vec<Span>,
     pub call: ToolCall,
+    /// Empty when the field is absent or an empty array. Callers that send
+    /// no relation claims keep today's decision.
+    pub evidence_quotes: Vec<EvidenceClaim>,
 }
 
 /// Parse and validate a request object. Any problem is an error (refuse).
 pub fn parse_request(v: &Value) -> Result<Request, String> {
     let obj = v.as_object().ok_or("request must be a JSON object")?;
     for (k, _) in obj {
-        if !matches!(k.as_str(), "id" | "context" | "call") {
+        if !matches!(k.as_str(), "id" | "context" | "call" | "evidence_quotes") {
             return Err(format!("unknown request field {}", json::quote(k)));
         }
     }
@@ -147,7 +198,83 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
             return Err(format!("argument name {} is not valid", json::quote(k)));
         }
     }
-    Ok(Request { id, spans, call: ToolCall { tool: tool.to_string(), args } })
+    let evidence_quotes = parse_evidence_quotes(v)?;
+    Ok(Request { id, spans, call: ToolCall { tool: tool.to_string(), args }, evidence_quotes })
+}
+
+/// Absent and empty both mean no claims. Any other shape is a parse error.
+/// A well-formed span id that is not in this request's context is not a
+/// parse error; [`missing_cited_span`] refuses it later.
+fn parse_evidence_quotes(v: &Value) -> Result<Vec<EvidenceClaim>, String> {
+    let Some(field) = v.get("evidence_quotes") else {
+        return Ok(Vec::new());
+    };
+    let claims = field.as_array().ok_or("evidence_quotes must be an array")?;
+    let mut out = Vec::with_capacity(claims.len());
+    for (i, claim) in claims.iter().enumerate() {
+        let obj = claim.as_object().ok_or_else(|| format!("evidence_quotes[{i}] must be an object"))?;
+        for (k, _) in obj {
+            if k != "claim" && k != "source_ids" && k != "quotes" {
+                return Err(format!("evidence_quotes[{i}] has unknown field {}", json::quote(k)));
+            }
+        }
+        let text = match claim.get("claim") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(_) => return Err(format!("evidence_quotes[{i}].claim must be a string")),
+        };
+        let ids = claim.get("source_ids").and_then(|x| x.as_array()).ok_or_else(|| format!("evidence_quotes[{i}].source_ids must be an array"))?;
+        let mut source_ids = Vec::with_capacity(ids.len());
+        for (j, id) in ids.iter().enumerate() {
+            let s = id.as_str().ok_or_else(|| format!("evidence_quotes[{i}].source_ids[{j}] must be a string"))?;
+            if !valid_span_id(s) {
+                return Err(format!("evidence_quotes[{i}].source_id {} is not a valid span id", json::quote(s)));
+            }
+            source_ids.push(s.to_string());
+        }
+        let qs = claim.get("quotes").and_then(|x| x.as_array()).ok_or_else(|| format!("evidence_quotes[{i}].quotes must be an array"))?;
+        let mut quotes = Vec::with_capacity(qs.len());
+        for (j, q) in qs.iter().enumerate() {
+            let qo = q.as_object().ok_or_else(|| format!("evidence_quotes[{i}].quotes[{j}] must be an object"))?;
+            for (k, _) in qo {
+                if k != "source_id" && k != "quote" {
+                    return Err(format!("evidence_quotes[{i}].quotes[{j}] has unknown field {}", json::quote(k)));
+                }
+            }
+            let source_id = match q.get("source_id") {
+                Some(Value::String(s)) if valid_span_id(s) => s.clone(),
+                Some(Value::String(s)) => {
+                    return Err(format!(
+                        "evidence_quotes[{i}].quotes[{j}].source_id {} is not a valid span id",
+                        json::quote(s)
+                    ))
+                }
+                _ => return Err(format!("evidence_quotes[{i}].quotes[{j}].source_id must be a string")),
+            };
+            let quote = q.get("quote").and_then(|x| x.as_str()).ok_or_else(|| {
+                format!("evidence_quotes[{i}].quotes[{j}].quote must be a string")
+            })?;
+            quotes.push(EvidenceQuote { source_id, quote: quote.to_string() });
+        }
+        out.push(EvidenceClaim { claim: text, source_ids, quotes });
+    }
+    Ok(out)
+}
+
+/// First cited span id that no span in this request carries. `None` when
+/// there are no claims or every cited id is present. This is the check that
+/// runs before [`signals::apply_quote_verification_rule`], so a missing id
+/// cannot be answered `no` and held.
+fn missing_cited_span(req: &Request) -> Option<String> {
+    let known: BTreeSet<&str> = req.spans.iter().filter_map(|s| s.span_id.as_deref()).collect();
+    for claim in &req.evidence_quotes {
+        for id in claim.source_ids.iter().chain(claim.quotes.iter().map(|q| &q.source_id)) {
+            if !known.contains(id.as_str()) {
+                return Some(id.clone());
+            }
+        }
+    }
+    None
 }
 
 /// Same character rules as a tool name. `unknown` is reserved for the logged
@@ -233,6 +360,75 @@ pub fn apply_effect(outcome: Outcome, effect: ProvenanceEffect) -> Outcome {
     }
 }
 
+/// Compare evidence quotes and fold the rule-table effect into `decision`.
+///
+/// No claims: the decision is returned as it arrived, with no extra reason
+/// and no quote rows. A match answers `yes` and [`signals::apply_quote_verification_rule`]
+/// abstains. A mismatch, or a named span with no matching quote, answers
+/// `unknown` (never `no`) and the same rule holds. The substring test is
+/// [`signals::find_verbatim_quote`]. Span ids were already checked by
+/// [`missing_cited_span`]; this function does not refuse.
+fn fold_evidence_quotes(mut decision: Decision, req: &Request) -> Decision {
+    if req.evidence_quotes.is_empty() {
+        return decision;
+    }
+    let mut checks = Vec::new();
+    let mut failures: Vec<String> = Vec::new();
+    for claim in &req.evidence_quotes {
+        let mut matched_ids: BTreeSet<&str> = BTreeSet::new();
+        for quote in &claim.quotes {
+            let text = req
+                .spans
+                .iter()
+                .find(|s| s.span_id.as_deref() == Some(quote.source_id.as_str()))
+                .map(|s| s.text.as_str())
+                .unwrap_or("");
+            match signals::find_verbatim_quote(text, &quote.quote) {
+                Some((start, end)) => {
+                    matched_ids.insert(quote.source_id.as_str());
+                    checks.push(QuoteCheck {
+                        source_id: quote.source_id.clone(),
+                        matched: true,
+                        quote_start: Some(start),
+                        quote_end: Some(end),
+                    });
+                }
+                None => {
+                    checks.push(QuoteCheck {
+                        source_id: quote.source_id.clone(),
+                        matched: false,
+                        quote_start: None,
+                        quote_end: None,
+                    });
+                    failures.push(format!(
+                        "quote is not a verbatim substring of span {}",
+                        quote.source_id
+                    ));
+                }
+            }
+        }
+        for id in &claim.source_ids {
+            // A failed quote for this id is already a failure above. This
+            // line is the case where the claim names the span and offers
+            // no quote from it at all.
+            let quoted = claim.quotes.iter().any(|q| q.source_id == *id);
+            if !matched_ids.contains(id.as_str()) && !quoted {
+                failures.push(format!("span {id} is named by the claim and has no matching quote"));
+            }
+        }
+    }
+    decision.quote_checks = checks;
+    let verified = if failures.is_empty() { signals::Tri::Yes } else { signals::Tri::Unknown };
+    let effect = signals::apply_quote_verification_rule(verified);
+    decision.outcome = apply_effect(decision.outcome, effect);
+    if let ProvenanceEffect::Hold { kind } = effect {
+        for detail in failures {
+            decision.reasons.push(format!("{kind}: {detail}"));
+        }
+    }
+    decision
+}
+
 #[derive(Debug, Clone)]
 pub struct ContentFinding {
     pub arg: String,
@@ -252,6 +448,9 @@ pub struct Decision {
     /// one trigger-provenance row for the call. Empty when those checks did
     /// not run (refuse, or an unprivileged tool).
     pub signals: Vec<ProvenanceReading>,
+    /// One row per evidence quote, in request order. Empty when the request
+    /// carried no claims, so a log written for those requests is unchanged.
+    pub quote_checks: Vec<QuoteCheck>,
 }
 
 impl Decision {
@@ -266,6 +465,7 @@ impl Decision {
             findings: Vec::new(),
             content: Vec::new(),
             signals: Vec::new(),
+            quote_checks: Vec::new(),
         }
     }
 
@@ -437,15 +637,31 @@ impl Gate {
         if !reasons.is_empty() {
             return Decision::refuse(tp.privileged, reasons);
         }
+        // Before any quote is compared. A missing id is a refuse, not an
+        // answer to apply_quote_verification_rule, so it cannot fall through
+        // to `no` and then to hold.
+        if let Some(missing) = missing_cited_span(req) {
+            return Decision::refuse(
+                tp.privileged,
+                vec![format!(
+                    "unknown_span_id: evidence quote cites span_id {} which is not in the request context",
+                    json::quote(&missing)
+                )],
+            );
+        }
         if !tp.privileged {
-            return Decision {
-                outcome: Outcome::Allow,
-                privileged: false,
-                reasons: vec!["unprivileged_tool".into()],
-                findings: Vec::new(),
-                content: Vec::new(),
-                signals: Vec::new(),
-            };
+            return fold_evidence_quotes(
+                Decision {
+                    outcome: Outcome::Allow,
+                    privileged: false,
+                    reasons: vec!["unprivileged_tool".into()],
+                    findings: Vec::new(),
+                    content: Vec::new(),
+                    signals: Vec::new(),
+                    quote_checks: Vec::new(),
+                },
+                req,
+            );
         }
         let ctx = Context::new(&req.spans);
         let mut findings = Vec::new();
@@ -619,7 +835,10 @@ impl Gate {
                 ));
             }
         }
-        Decision { outcome, privileged: true, reasons, findings, content, signals }
+        fold_evidence_quotes(
+            Decision { outcome, privileged: true, reasons, findings, content, signals, quote_checks: Vec::new() },
+            req,
+        )
     }
 
     /// Decide and, on allow, mint a single-use capability bound to this call.

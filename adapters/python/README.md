@@ -54,6 +54,14 @@ Omit it when the hop dropped the id; the gate logs that span as origin
 into another session. IDs your own system generated go in with
 `session.add_system_id("email_id", "7")`.
 
+Relation claims the model supplies go to `session.call(..., evidence_quotes=claims)`
+or `GateClient.check(..., evidence_quotes=claims)`. Each claim names
+`source_ids` and lists `{"source_id", "quote"}` passages. Omit the argument
+and the request is unchanged. A quote that is not a verbatim substring of
+the named span is a hold: the confirm callback is not asked. A `source_id`
+that is not in the context is a refuse. The adapter does not invent quotes
+and does not read them out of tool arguments or tool results.
+
 ## OpenAI-style function calling
 
 ```python
@@ -95,7 +103,8 @@ Launch the proxy where your MCP client config launches the server:
 
 Every message passes through unchanged except `tools/call`, which is gated.
 Blocked calls never reach the server; the client gets a tool result with
-`isError: true`. Results of `tools/call` and `resources/read` are recorded as
+`isError: true`. A `params.evidence_quotes` list on `tools/call` is forwarded
+to the gate with the call. Results of `tools/call` and `resources/read` are recorded as
 untrusted. MCP does not tell servers what the user asked, so your host must
 write the person's own words to `--user-request-file`. `--confirm-command`
 gets the request as JSON on stdin; exit code 0 means yes. Without it, every

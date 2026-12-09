@@ -22,7 +22,12 @@
 //! that question locate the span. `body.span_refs` lists every span in
 //! context order (`span_id`, `label`, `span_sha256`) and does not include
 //! span text. A quote's `source_id` is the harness id of the span it was
-//! found in, or `unknown` when that span had no id. Adding those fields
+//! found in, or `unknown` when that span had no id. When the request
+//! carried `evidence_quotes`, `body.evidence_quotes` lists each quote's
+//! `source_id`, `matched`, and, on a match, `quote_start` and `quote_end`
+//! (char offsets into that span). It does not include the span text or the
+//! quote text. The key is omitted when the request had no claims, so those
+//! entries hash as they did before the field existed. Adding those fields
 //! changes the canonical body, and therefore the hash, of entries written
 //! after the change. Verification still hashes the stored body; it does not
 //! rewrite it.
