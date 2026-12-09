@@ -24,8 +24,8 @@ use two_key_gate::log::{verify_reader, DecisionLog};
 use two_key_gate::policy::Policy;
 use two_key_gate::service::process_line;
 use two_key_gate::signals::{
-    CHECK_NAME, CHECK_TRIGGER, CONTROLLING_VALUE_FROM_TRUSTED_SPAN, INSTRUCTION_FROM_UNTRUSTED, RISKY_PART_QUOTED,
-    TRIGGER_SPAN_IS_USER_WORDS,
+    logged_question_in, CHECK_NAME, CHECK_TRIGGER, CONTROLLING_VALUE_FROM_TRUSTED_SPAN, INSTRUCTION_FROM_UNTRUSTED,
+    RISKY_PART_QUOTED, TRIGGER_SPAN_IS_USER_WORDS,
 };
 use two_key_gate::taint::{bounded_contains, Label};
 
@@ -148,9 +148,7 @@ fn question<'a>(reading: &'a Value, name: &str) -> Result<&'a Value, String> {
         .get("questions")
         .and_then(|q| q.as_array())
         .ok_or_else(|| format!("reading {} has no questions", reading.to_compact()))?;
-    qs.iter()
-        .find(|q| q.get("name").and_then(|n| n.as_str()) == Some(name))
-        .ok_or_else(|| format!("missing question {name}"))
+    logged_question_in(qs, name).ok_or_else(|| format!("missing question {name}"))
 }
 
 fn q_part(reading: &Value, name: &str, field: &str) -> Result<String, String> {

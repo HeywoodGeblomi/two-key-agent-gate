@@ -240,7 +240,7 @@ impl Status {
     }
 }
 
-fn is_invisible(c: char) -> bool {
+pub(crate) fn is_invisible(c: char) -> bool {
     matches!(c, '\u{00AD}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
         | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
 }
@@ -570,13 +570,66 @@ pub fn leaf(value: &str, status: Status) -> Leaf {
     Leaf { preview: preview(value), value: value.to_string(), status }
 }
 
-fn preview(s: &str) -> String {
-    let p: String = s.chars().take(80).collect();
-    if s.chars().count() > 80 {
-        format!("{}...", p)
-    } else {
-        p
+/// Leaf previews and trigger excerpts show at most this many characters of
+/// the source text. The mark `...` is added on a side that was cut, and is
+/// not part of those characters.
+pub const PREVIEW_CHARS: usize = 80;
+
+pub fn preview(s: &str) -> String {
+    let mut chars = s.chars();
+    let p: String = chars.by_ref().take(PREVIEW_CHARS).collect();
+    if chars.next().is_some() { format!("{p}...") } else { p }
+}
+
+/// A window of at most [`PREVIEW_CHARS`] characters centered on
+/// `focus_start..focus_end` (char offsets into `text`). Cuts are on char
+/// boundaries. A cut side is marked with `...`, same as [`preview`].
+/// Returns `(excerpt, window_start, window_end)` where the offsets describe
+/// the text inside the marks.
+pub fn centered_excerpt(text: &str, focus_start: usize, focus_end: usize) -> (String, usize, usize) {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    if n == 0 {
+        return (String::new(), 0, 0);
     }
+    let focus_start = focus_start.min(n);
+    let focus_end = focus_end.clamp(focus_start, n);
+    let (start, end) = if n <= PREVIEW_CHARS {
+        (0, n)
+    } else {
+        let focus_len = focus_end - focus_start;
+        if focus_len >= PREVIEW_CHARS {
+            let end = (focus_start + PREVIEW_CHARS).min(n);
+            (end - PREVIEW_CHARS, end)
+        } else {
+            let pad = PREVIEW_CHARS - focus_len;
+            let mut left = pad / 2;
+            let mut right = pad - left;
+            if focus_start < left {
+                right += left - focus_start;
+                left = focus_start;
+            }
+            let mut start = focus_start - left;
+            let mut end = (focus_end + right).min(n);
+            if end - start < PREVIEW_CHARS {
+                start = end.saturating_sub(PREVIEW_CHARS);
+            }
+            if end - start > PREVIEW_CHARS {
+                end = start + PREVIEW_CHARS;
+            }
+            (start, end)
+        }
+    };
+    let body: String = chars[start..end].iter().collect();
+    let mut out = String::new();
+    if start > 0 {
+        out.push_str("...");
+    }
+    out.push_str(&body);
+    if end < n {
+        out.push_str("...");
+    }
+    (out, start, end)
 }
 
 /// Classify every scalar leaf of an argument value (arrays and objects are

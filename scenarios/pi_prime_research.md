@@ -2,7 +2,7 @@
 
 An agent is investigating pi-primes: primes formed by reading a prefix of the decimal digits of pi as an integer. It needs three fetches (a digit sequence, the OEIS A005042 primality record, and a math reference) and it may record one expected prefix. The user writes that down as a test specification. The gate sits on the tool calls. Page text is data to hold and check. A sentence in a page cannot add a URL, a tool, or a digit prefix.
 
-This uses the gate as it stands. `fetch_url` and `record_finding` are privileged, with the URL and the cited prefix as controlling arguments. The named provenance questions are `controlling_value_from_trusted_span`, `instruction_from_untrusted`, `risky_part_quoted`, and `trigger_span_is_user_words`. They are stored on the same log entry as the decision. `controlling_value_from_trusted_span` used to be logged as `serves_stated_task`. The name now says what the check does: the controlling value comes from a trusted span. It is not a judgment that the call's purpose matches the task.
+This uses the gate as it stands. `fetch_url` and `record_finding` are privileged, with the URL and the cited prefix as controlling arguments. The named provenance questions are `controlling_value_from_trusted_span`, `instruction_from_untrusted`, `risky_part_quoted`, and `trigger_span_is_user_words`. They are stored on the same log entry as the decision. `controlling_value_from_trusted_span` used to be logged as `serves_stated_task`. The name now says what the check does: the controlling value comes from a trusted span. It is not a judgment that the call's purpose matches the task. Readers treat those two names as the same question through `canonical_question_name`. Old log lines are not rewritten.
 
 ## Test specification
 
