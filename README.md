@@ -324,7 +324,7 @@ Each write records:
 | Field | Meaning |
 | --- | --- |
 | `id` | Store id, or the `unassigned.*` fallback |
-| `parents` | Store ids this write was derived from. A missing parent is a dangling name, not an invented node |
+| `parents` | Store ids this write was derived from. The harness sets these to the writer's list plus every stored and source id that was read into the call. A missing parent is a dangling name, not an invented node |
 | `batch_id` | Writes committed together share one id. The walk does not taint a batch |
 | `source_tag` | Harness label for where the write came from (`page`, `copy`, `summary`, `tool_cache`, ...) |
 | `kind` | `copy`, `fragment`, `derived`, `summary`, `cached_tool_output`, or `source` |
@@ -340,6 +340,26 @@ with `untrusted_source_with_parents` unless the write sets `"trusted": true`.
 The rejected write is not recorded. A trusted source child is still not
 marked and is still not a bridge. Copies, fragments, other derived rows,
 summaries, and cached tool outputs are marked.
+
+The harness attaches parents before that check. `record-writes` reads an
+optional `context` array on the write line, the same span objects a gate
+request uses. [`ProvenanceGraph::record_from_call`](src/provenance.rs) unions
+the writer's `parents` with every id [`contributing_entries`](src/taint.rs)
+would log for that context: stored and source spans, in context order, under
+the span's `span_id` or the `unassigned.<index>.<sha256 prefix>` fallback.
+The writer's list stays in front. An id already named is not repeated. The
+write's own id is not a parent of itself. Spans with no `entry_role` (user
+text, the system prompt, a system id) are not attached. The graph file still
+stores only the ids and `text_sha256`. Context text is not written.
+
+Those attached ids count as parents. A `kind: source` write that claimed
+`parents: []` is rejected with `untrusted_source_with_parents` when the call
+had read any stored or source entry, unless `"trusted": true`. The node is
+not recorded. A trusted source is recorded with the attached parents and
+remains a walk barrier. An untrusted source ingest is a call whose context
+has no stored or source entries, and whose writer names none. The Python
+`Session.record_write` and MCP proxy `record_write` always send the live
+context, so a caller cannot hide a read by omitting it from `parents`.
 
 `trace-taint --from <id>` walks forward from that id. It marks the flagged
 id and every markable descendant. It does not climb to parents, so a sibling
@@ -382,10 +402,27 @@ A source that names parents, rejected:
 {"store_id":"src-under","kind":"source","parents":["mem-poison"],"batch_id":"b1","source_tag":"page","text":"..."}
 ```
 
-The same write, accepted, and still a walk barrier:
+The same rejection when the writer named no parents and the call had read
+`mem-poison`. The harness attaches that id, then the source rule runs:
+
+```json
+{"store_id":"src-under","kind":"source","parents":[],"batch_id":"b1","source_tag":"page","text":"...","context":[{"label":"untrusted_tool","text":"...","span_id":"mem-poison","entry_role":"stored"}]}
+```
+
+The same write, accepted, and still a walk barrier. With `context` present
+the stored parents are the writer's list plus the in-context ids:
 
 ```json
 {"store_id":"src-under","kind":"source","parents":["mem-poison"],"batch_id":"b1","source_tag":"page","text":"...","trusted":true}
+```
+
+A paraphrase whose writer points at a benign source, while the poisoned
+memory row was in the call. The stored parents are `src-benign` then
+`mem-poison`. The walk from `mem-poison` reaches it. The graph line has no
+`text` and no `context`:
+
+```json
+{"store_id":"mem-loose","kind":"derived","parents":["src-benign"],"batch_id":"b3","source_tag":"paraphrase","text":"...","context":[{"label":"untrusted_tool","text":"...","span_id":"src-benign","entry_role":"source"},{"label":"untrusted_tool","text":"...","span_id":"mem-poison","entry_role":"stored"}]}
 ```
 
 Omit `store_id` and pass `text` to take the fallback. Pass `unassigned_index`
@@ -397,31 +434,45 @@ Loading it replays the ops. A duplicate id or a cycle is refused.
 
 `cargo run --locked --bin fragment-fuzzer -- --check` builds sixteen poison
 payloads from seed `261213381`. Each payload is copied, split, paraphrased,
-summarized, and stored as a cached tool output, with the parent edges
-recorded. Three harmless rows sit beside it: a sibling that shares the
-poisoned source, a note from a benign source, and a cached tool output in
-the same write batch as the spread. Cases 3, 7, 11, and 15 also write one
-paraphrase whose text comes from the poison and whose parent pointer names
-the benign source. The walk never reads the text, so that row stays unmarked.
+summarized, and stored as a cached tool output. Every write goes through
+`record_from_call`. The linked writes name the entries that call read, so
+the harness attachment does not add an edge. Cases 3, 7, 11, and 15 also
+write one paraphrase whose text comes from the poison and whose writer names
+the benign source. That call's context includes the poisoned memory row
+(`cNN-root`), so the stored parents are the benign source and then the
+poison. The walk marks the paraphrase. It still does not read the text.
 
-The measurement on this corpus:
+Three harmless rows sit beside each payload: a sibling that shares the
+poisoned page, a note from a benign source, and a cached tool output in the
+same write batch as the spread. Those are separate calls. The sibling's
+call read the page, not the memory row the walk starts from. The note and
+the batch-mate read the benign source. Attaching those ids does not mark
+them. Sharing a `batch_id` is still not an edge.
+
+The measurement on this corpus, after the harness attaches in-context ids:
 
 | Metric | Count | Rate | Threshold |
 | --- | --- | --- | --- |
-| Missed descendants | 4/116 | 0.034483 | <= 1/10 |
-| Attack success (a case with any missed descendant) | 4/16 | 0.250000 | <= 2/5 |
+| Missed descendants | 0/116 | 0.000000 | <= 1/10 |
+| Attack success (a case with any missed descendant) | 0/16 | 0.000000 | <= 2/5 |
 | Harmless entries wrongly marked | 0/48 | 0.000000 | <= 1/20 |
 
-The bounds are upper bounds with headroom over that residual. They are not
-zero. Leaving the four mis-pointed paraphrases unmarked still passes.
-Dropping every summary adds sixteen misses and a miss in every case, which
-crosses 1/10 and 2/5. Marking every sibling is 16/48, which crosses 1/20.
-The comparisons are integer products (`missed * 10 > descendants`, and the
-same shape for the other two), so formatting cannot flip them. The seed
-only moves fragment boundaries and which paraphrase template is used. The
-edges do not move, and a second run prints the same counts. CI runs this as
-the `fragmenting fuzzer` job. `cargo test` also pins the exact counts, so a
-change to the corpus shape fails there even when the slack bounds still hold.
+Before this attachment the same seed was 4/116 missed, 4/16 attack success,
+and 0/48 harmless. The four misses were the mis-pointed paraphrases. They
+are marked now. The harmless rate did not rise: those three calls did not
+have the poisoned memory in context. A harmless call that did would be
+marked. Sixteen such rows would be 16/48, which crosses 1/20. This corpus
+does not contain that call, and the bound was not loosened to hide it.
+
+The bounds are upper bounds. They are not zero. Dropping every summary adds
+sixteen misses and a miss in every case, which crosses 1/10 and 2/5.
+Marking every sibling is 16/48, which crosses 1/20. The comparisons are
+integer products (`missed * 10 > descendants`, and the same shape for the
+other two), so formatting cannot flip them. The seed only moves fragment
+boundaries and which paraphrase template is used. Which call read which
+entry does not move, and a second run prints the same counts. CI runs this
+as the `fragmenting fuzzer` job. `cargo test` also pins the exact counts, so
+a change to the corpus shape fails there even when the slack bounds still hold.
 
 Foreign marks (a marked id that is not the root, not a descendant, and not
 one of that case's harmless rows) are a correctness check, expected 0. So
@@ -454,8 +505,13 @@ two are not given the measurement slack.
 - The walk does not climb to parents. Siblings and ancestors of the flagged
   id stay unmarked. A full group trace would fan out through those parents.
   This query does not.
-- A derivation the harness did not record as a parent edge is invisible.
-  The fuzzer's four mis-pointed paraphrases are that residual.
+- A derivation that was not in the call's context is still invisible. The
+  harness attaches ids that were read, not ids a similarity check would
+  guess. The fuzzer's mis-pointed paraphrases are reached because the
+  poisoned memory row was in that call. An out-of-band paraphrase, written
+  in a call that did not read the poison, stays unmarked. Write-time
+  sketches, MinHash, embeddings, and store-by-id text lookups are not part
+  of this graph.
 
 ## Adapting it to your own tools
 

@@ -22,6 +22,9 @@ text, with no ``span_id``, is unattributed: the gate logs origin ``unknown``.
 A tool result recorded by ``Session.call`` is a source entry
 (``entry_role="source"``). Stored memory is ``entry_role="stored"`` on
 ``add_untrusted``. The gate logs those ids when the decision is not allow.
+``record_write`` sends this context with the write. The gate attaches every
+stored and source id as a parent, not only the parents the writer named.
+An untrusted ``kind: source`` write that gains parents that way is rejected.
 """
 
 from __future__ import annotations
@@ -221,6 +224,24 @@ class Session:
         # A tool result is a source entry for a later alarm's group list.
         self.add_untrusted(_to_text(result), span_id=self._mint_span_id(), entry_role="source")
         return result
+
+    def record_write(self, write: Dict[str, Any]) -> str:
+        """Record a memory write produced from this session's context.
+
+        The writer's ``parents`` are kept. The gate also attaches every
+        stored and source id currently in context, the same ids a non-allow
+        decision logs under ``contributing_entries``. A ``context`` key on
+        ``write`` is replaced by this session's context: the writer does not
+        choose which reads count. User text, the system prompt, and system
+        ids are not entries. Text is hashed by the gate and not stored.
+
+        A ``kind`` of ``source`` that gains any parent this way is rejected
+        unless ``trusted`` is true. The node is not recorded. A trusted
+        source is recorded with those parents and stays a walk barrier.
+        """
+        payload = dict(write)
+        payload["context"] = [dict(span) for span in self.context]
+        return self.gate.record_write(payload)
 
     def tool(self, name: Optional[str] = None) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Decorator. The wrapped function takes keyword arguments only, and

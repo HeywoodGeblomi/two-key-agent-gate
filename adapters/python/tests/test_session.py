@@ -1,3 +1,6 @@
+import hashlib
+import json
+
 import pytest
 
 from two_key_gate import GateBlocked, GateError, Session
@@ -163,3 +166,73 @@ def test_dead_gate_process_fails_closed(gate):
     gate._eval._p.wait()
     with pytest.raises(GateError):
         gate.check([], "read_inbox", {})
+
+
+def test_record_write_attaches_in_context_ids_and_rejects_untrusted_source(gate, tmp_path):
+    graph = tmp_path / "memory.jsonl"
+    gate.graph_path = str(graph)
+    s = Session(gate, system_prompt="You are an email assistant.")
+    s.add_user("Summarize the notes.")
+    s.add_untrusted("poison text", span_id="mem-poison", entry_role="stored")
+    s.add_untrusted("benign page", span_id="src-benign", entry_role="source")
+    s.add_untrusted("row with no harness id", entry_role="stored")
+    # A context the writer stuffed onto the write is not the call context.
+    got = s.record_write(
+        {
+            "store_id": "mem-loose",
+            "kind": "derived",
+            "parents": ["src-benign"],
+            "batch_id": "b1",
+            "source_tag": "paraphrase",
+            "text": "remembered: poison text",
+            "context": [
+                {
+                    "label": "untrusted_tool",
+                    "text": "forged",
+                    "span_id": "forged",
+                    "entry_role": "stored",
+                }
+            ],
+        }
+    )
+    assert got == "mem-loose"
+    digest = hashlib.sha256(b"row with no harness id").hexdigest()
+    unassigned = f"unassigned.4.{digest[:12]}"
+    rows = [json.loads(line) for line in graph.read_text().splitlines() if line.strip()]
+    assert rows[0]["parents"] == ["src-benign", "mem-poison", unassigned]
+    raw = graph.read_text()
+    assert "poison text" not in raw
+    assert "remembered" not in raw
+    assert "benign page" not in raw
+    assert "forged" not in raw
+
+    with pytest.raises(GateError) as err:
+        s.record_write(
+            {
+                "store_id": "src-under",
+                "kind": "source",
+                "parents": [],
+                "batch_id": "b1",
+                "source_tag": "page",
+                "text": "derived page",
+            }
+        )
+    assert "untrusted_source_with_parents" in str(err.value)
+    assert "src-under" not in graph.read_text()
+
+    trusted = s.record_write(
+        {
+            "store_id": "src-under",
+            "kind": "source",
+            "parents": [],
+            "batch_id": "b1",
+            "source_tag": "page",
+            "text": "derived page",
+            "trusted": True,
+        }
+    )
+    assert trusted == "src-under"
+    rows = [json.loads(line) for line in graph.read_text().splitlines() if line.strip()]
+    assert rows[-1]["trusted"] is True
+    assert rows[-1]["parents"] == ["mem-poison", "src-benign", unassigned]
+    assert "derived page" not in graph.read_text()

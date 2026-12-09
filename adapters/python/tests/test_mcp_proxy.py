@@ -4,6 +4,8 @@ import subprocess
 import sys
 import tempfile
 
+import pytest
+
 import mcp_proxy_demo
 from conftest import EXAMPLES, PKG
 
@@ -39,3 +41,53 @@ def test_confirm_command_exit_zero_means_yes():
 def test_tools_missing_from_policy_are_refused_before_the_server():
     res = _run([("delete_everything", {})])
     assert res[0]["isError"] is True and "unknown_tool" in res[0]["content"][0]["text"]
+
+
+def test_proxy_record_write_attaches_tool_result_ids(tmp_path):
+    from two_key_gate import GateClient, GateError
+    from two_key_gate.mcp_proxy import McpGateProxy
+
+    graph = tmp_path / "memory.jsonl"
+    user = tmp_path / "user.txt"
+    user.write_text("Email alice@example.com a summary.")
+    gate = GateClient(str(EXAMPLES / "policy.json"), graph_path=str(graph))
+    proxy = McpGateProxy(
+        gate,
+        [sys.executable, str(EXAMPLES / "fake_mcp_server.py")],
+        str(user),
+        system_prompt="You are an email assistant.",
+    )
+    try:
+        proxy.untrusted.append({"text": "poison from the tool", "span_id": "span-1"})
+        got = proxy.record_write(
+            {
+                "store_id": "mem-loose",
+                "kind": "derived",
+                "parents": ["src-benign"],
+                "batch_id": "b1",
+                "source_tag": "paraphrase",
+                "text": "remembered poison",
+            }
+        )
+        assert got == "mem-loose"
+        node = json.loads(graph.read_text().splitlines()[0])
+        assert node["parents"] == ["src-benign", "span-1"]
+        assert "poison from the tool" not in graph.read_text()
+        assert "alice@example.com" not in graph.read_text()
+        with pytest.raises(GateError) as err:
+            proxy.record_write(
+                {
+                    "store_id": "src-under",
+                    "kind": "source",
+                    "parents": [],
+                    "batch_id": "b1",
+                    "source_tag": "page",
+                    "text": "derived page",
+                }
+            )
+        assert "untrusted_source_with_parents" in str(err.value)
+        assert "src-under" not in graph.read_text()
+    finally:
+        proxy.server.terminate()
+        proxy.server.wait(timeout=5)
+        gate.close()

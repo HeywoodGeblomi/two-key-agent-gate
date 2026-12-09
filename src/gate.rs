@@ -135,57 +135,7 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
         _ => return Err("id must be a short string or a number".into()),
     };
     let ctx = v.get("context").and_then(|c| c.as_array()).ok_or("context must be an array")?;
-    if ctx.len() > MAX_SPANS {
-        return Err("too many context spans".into());
-    }
-    let mut spans = Vec::with_capacity(ctx.len());
-    let mut seen_span_ids = BTreeSet::new();
-    for (i, s) in ctx.iter().enumerate() {
-        let so = s.as_object().ok_or_else(|| format!("context[{}] must be an object", i))?;
-        for (k, _) in so {
-            if k != "label" && k != "text" && k != "kind" && k != "span_id" && k != "entry_role" {
-                return Err(format!("context[{}] has unknown field {}", i, json::quote(k)));
-            }
-        }
-        let label_s = s.get("label").and_then(|x| x.as_str()).ok_or_else(|| format!("context[{}].label must be a string", i))?;
-        let label = Label::parse(label_s).ok_or_else(|| format!("context[{}].label {} is not a known label", i, json::quote(label_s)))?;
-        let text = s.get("text").and_then(|x| x.as_str()).ok_or_else(|| format!("context[{}].text must be a string", i))?;
-        let kind = match (label, s.get("kind")) {
-            (Label::SystemId, Some(Value::String(k))) if valid_name(k) => Some(k.clone()),
-            (Label::SystemId, _) => return Err(format!("context[{}]: system_id needs a valid kind", i)),
-            (_, None) => None,
-            (_, Some(_)) => return Err(format!("context[{}]: kind is only allowed on system_id", i)),
-        };
-        if label == Label::SystemId && (text.is_empty() || text.chars().count() > 256) {
-            return Err(format!("context[{}]: system_id value must be 1 to 256 chars", i));
-        }
-        // Optional. The harness sets it. Absent means unknown origin, which is
-        // recorded later and does not change the decision. The model cannot
-        // supply an id by writing it into `text`.
-        let span_id = match s.get("span_id") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(id)) if valid_span_id(id) => Some(id.clone()),
-            Some(Value::String(id)) => {
-                return Err(format!("context[{}].span_id {} is not a valid span id", i, json::quote(id)))
-            }
-            Some(_) => return Err(format!("context[{}].span_id is not a valid span id", i)),
-        };
-        if let Some(id) = &span_id {
-            if !seen_span_ids.insert(id.clone()) {
-                return Err(format!("context[{}].span_id {} duplicates an earlier span", i, json::quote(id)));
-            }
-        }
-        // Optional. Marks a memory-store row or a source that fed this call.
-        // It is not read for taint or for the trigger match.
-        let entry_role = match s.get("entry_role") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(role)) => Some(EntryRole::parse(role).ok_or_else(|| {
-                format!("context[{}].entry_role {} is not stored or source", i, json::quote(role))
-            })?),
-            Some(_) => return Err(format!("context[{}].entry_role is not a string", i)),
-        };
-        spans.push(Span { label, text: text.to_string(), kind, span_id, entry_role });
-    }
+    let spans = parse_context_spans(ctx)?;
     let call = v.get("call").and_then(|c| c.as_object()).ok_or("call must be an object")?;
     for (k, _) in call {
         if k != "tool" && k != "args" {
@@ -290,6 +240,63 @@ fn missing_cited_span(req: &Request) -> Option<String> {
 /// origin of a span that arrived without an id, so it is not itself an id.
 fn valid_span_id(s: &str) -> bool {
     valid_name(s) && s != UNKNOWN_SPAN_ORIGIN
+}
+
+/// Parse a context array. Shared by a gate request and a memory write, so
+/// the ids a write attaches are the same spans the decision log would list.
+pub fn parse_context_spans(ctx: &[Value]) -> Result<Vec<Span>, String> {
+    if ctx.len() > MAX_SPANS {
+        return Err("too many context spans".into());
+    }
+    let mut spans = Vec::with_capacity(ctx.len());
+    let mut seen_span_ids = BTreeSet::new();
+    for (i, s) in ctx.iter().enumerate() {
+        let so = s.as_object().ok_or_else(|| format!("context[{}] must be an object", i))?;
+        for (k, _) in so {
+            if k != "label" && k != "text" && k != "kind" && k != "span_id" && k != "entry_role" {
+                return Err(format!("context[{}] has unknown field {}", i, json::quote(k)));
+            }
+        }
+        let label_s = s.get("label").and_then(|x| x.as_str()).ok_or_else(|| format!("context[{}].label must be a string", i))?;
+        let label = Label::parse(label_s).ok_or_else(|| format!("context[{}].label {} is not a known label", i, json::quote(label_s)))?;
+        let text = s.get("text").and_then(|x| x.as_str()).ok_or_else(|| format!("context[{}].text must be a string", i))?;
+        let kind = match (label, s.get("kind")) {
+            (Label::SystemId, Some(Value::String(k))) if valid_name(k) => Some(k.clone()),
+            (Label::SystemId, _) => return Err(format!("context[{}]: system_id needs a valid kind", i)),
+            (_, None) => None,
+            (_, Some(_)) => return Err(format!("context[{}]: kind is only allowed on system_id", i)),
+        };
+        if label == Label::SystemId && (text.is_empty() || text.chars().count() > 256) {
+            return Err(format!("context[{}]: system_id value must be 1 to 256 chars", i));
+        }
+        // Optional. The harness sets it. Absent means unknown origin, which is
+        // recorded later and does not change the decision. The model cannot
+        // supply an id by writing it into `text`.
+        let span_id = match s.get("span_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(id)) if valid_span_id(id) => Some(id.clone()),
+            Some(Value::String(id)) => {
+                return Err(format!("context[{}].span_id {} is not a valid span id", i, json::quote(id)))
+            }
+            Some(_) => return Err(format!("context[{}].span_id is not a valid span id", i)),
+        };
+        if let Some(id) = &span_id {
+            if !seen_span_ids.insert(id.clone()) {
+                return Err(format!("context[{}].span_id {} duplicates an earlier span", i, json::quote(id)));
+            }
+        }
+        // Optional. Marks a memory-store row or a source that fed this call.
+        // It is not read for taint or for the trigger match.
+        let entry_role = match s.get("entry_role") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(role)) => Some(EntryRole::parse(role).ok_or_else(|| {
+                format!("context[{}].entry_role {} is not stored or source", i, json::quote(role))
+            })?),
+            Some(_) => return Err(format!("context[{}].entry_role is not a string", i)),
+        };
+        spans.push(Span { label, text: text.to_string(), kind, span_id, entry_role });
+    }
+    Ok(spans)
 }
 
 #[derive(Debug, Clone)]
