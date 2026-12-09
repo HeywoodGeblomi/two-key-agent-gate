@@ -31,7 +31,7 @@ use crate::crypto::{ct_eq, hex, hmac_sha256, sha256, unhex};
 use crate::json::{self, Value};
 use crate::policy::{valid_name, Policy};
 use crate::signals::{self, ProvenanceEffect, ProvenanceReading};
-use crate::taint::{classify_id, classify_value, extract_entities, leaf, scalar_strings, Context, Label, Leaf, Span, Status};
+use crate::taint::{classify_id, classify_value, extract_entities, leaf, scalar_strings, Context, Label, Leaf, Span, Status, UNKNOWN_SPAN_ORIGIN};
 use std::collections::BTreeSet;
 
 pub const MAX_SPANS: usize = 10_000;
@@ -83,10 +83,11 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
         return Err("too many context spans".into());
     }
     let mut spans = Vec::with_capacity(ctx.len());
+    let mut seen_span_ids = BTreeSet::new();
     for (i, s) in ctx.iter().enumerate() {
         let so = s.as_object().ok_or_else(|| format!("context[{}] must be an object", i))?;
         for (k, _) in so {
-            if k != "label" && k != "text" && k != "kind" {
+            if k != "label" && k != "text" && k != "kind" && k != "span_id" {
                 return Err(format!("context[{}] has unknown field {}", i, json::quote(k)));
             }
         }
@@ -102,7 +103,23 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
         if label == Label::SystemId && (text.is_empty() || text.chars().count() > 256) {
             return Err(format!("context[{}]: system_id value must be 1 to 256 chars", i));
         }
-        spans.push(Span { label, text: text.to_string(), kind });
+        // Optional. The harness sets it. Absent means unknown origin, which is
+        // recorded later and does not change the decision. The model cannot
+        // supply an id by writing it into `text`.
+        let span_id = match s.get("span_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(id)) if valid_span_id(id) => Some(id.clone()),
+            Some(Value::String(id)) => {
+                return Err(format!("context[{}].span_id {} is not a valid span id", i, json::quote(id)))
+            }
+            Some(_) => return Err(format!("context[{}].span_id is not a valid span id", i)),
+        };
+        if let Some(id) = &span_id {
+            if !seen_span_ids.insert(id.clone()) {
+                return Err(format!("context[{}].span_id {} duplicates an earlier span", i, json::quote(id)));
+            }
+        }
+        spans.push(Span { label, text: text.to_string(), kind, span_id });
     }
     let call = v.get("call").and_then(|c| c.as_object()).ok_or("call must be an object")?;
     for (k, _) in call {
@@ -126,6 +143,12 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
         }
     }
     Ok(Request { id, spans, call: ToolCall { tool: tool.to_string(), args } })
+}
+
+/// Same character rules as a tool name. `unknown` is reserved for the logged
+/// origin of a span that arrived without an id, so it is not itself an id.
+fn valid_span_id(s: &str) -> bool {
+    valid_name(s) && s != UNKNOWN_SPAN_ORIGIN
 }
 
 #[derive(Debug, Clone)]
@@ -427,7 +450,7 @@ impl Gate {
                         ));
                     }
                 }
-                let reading = signals::score_leaf(
+                let mut reading = signals::score_leaf(
                     &signals::DeterministicScorer,
                     c,
                     &l.value,
@@ -438,6 +461,8 @@ impl Gate {
                     confirm = true;
                     reasons.push(provenance_reason(kind, c, &l.preview));
                 }
+                // Log-only. Which span a quote came from does not change the effect.
+                signals::attribute_quotes(&mut reading, &req.spans);
                 signals.push(reading);
             }
             findings.push(ArgFinding { arg: c.clone(), controlling: true, leaves });

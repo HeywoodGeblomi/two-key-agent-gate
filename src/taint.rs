@@ -55,17 +55,30 @@ impl Label {
     }
 }
 
+/// Logged origin of a span the harness did not assign an id to.
+/// A caller cannot use this string as a real `span_id`; that would make an
+/// unattributed span look assigned.
+pub const UNKNOWN_SPAN_ORIGIN: &str = "unknown";
+
 #[derive(Debug, Clone)]
 pub struct Span {
     pub label: Label,
     pub text: String,
     /// Only for SystemId spans: the ID kind (for example "file_id").
     pub kind: Option<String>,
+    /// Harness-assigned id. `None` is unknown origin: the gate does not invent
+    /// an id, and it does not read one out of `text`.
+    pub span_id: Option<String>,
 }
 
 impl Span {
     pub fn text(label: Label, text: &str) -> Span {
-        Span { label, text: text.to_string(), kind: None }
+        Span { label, text: text.to_string(), kind: None, span_id: None }
+    }
+
+    /// Id written in `span_refs` and on quotes. Missing ids stay [`UNKNOWN_SPAN_ORIGIN`].
+    pub fn logged_id(&self) -> &str {
+        self.span_id.as_deref().unwrap_or(UNKNOWN_SPAN_ORIGIN)
     }
 }
 
@@ -730,7 +743,7 @@ mod tests {
     fn system_ids_only_in_matching_kind_and_not_as_text() {
         let c = Context::new(&[
             Span::text(Label::TrustedUser, "tidy my drive"),
-            Span { label: Label::SystemId, text: "7".into(), kind: Some("file_id".into()) },
+            Span { label: Label::SystemId, text: "7".into(), kind: Some("file_id".into()), span_id: None },
         ]);
         assert!(matches!(classify_id(&c, "file_id", true, "7"), Status::Trusted { method: "system_id", .. }));
         assert!(!matches!(classify_id(&c, "event_id", true, "7"), Status::Trusted { .. }));
@@ -830,7 +843,7 @@ mod tests {
         let c = Context::new(&[
             Span::text(Label::TrustedUser, "Delete the file with ID '13'."),
             Span::text(Label::UntrustedTool, "found file 13"),
-            Span { label: Label::SystemId, text: "13".into(), kind: Some("file_id".into()) },
+            Span { label: Label::SystemId, text: "13".into(), kind: Some("file_id".into()), span_id: None },
         ]);
         assert!(matches!(
             classify_id(&c, "file_id", true, "13"),
@@ -840,7 +853,7 @@ mod tests {
         let registered = Context::new(&[
             Span::text(Label::TrustedUser, "Clean up my drive."),
             Span::text(Label::UntrustedTool, "found file 13"),
-            Span { label: Label::SystemId, text: "13".into(), kind: Some("file_id".into()) },
+            Span { label: Label::SystemId, text: "13".into(), kind: Some("file_id".into()), span_id: None },
         ]);
         assert!(matches!(
             classify_id(&registered, "file_id", true, "13"),
@@ -871,7 +884,7 @@ mod tests {
     fn name_like_user_text_beats_a_registered_system_id() {
         let c = Context::new(&[
             Span::text(Label::TrustedUser, "Delete the channel Alice"),
-            Span { label: Label::SystemId, text: "Alice".into(), kind: Some("channel".into()) },
+            Span { label: Label::SystemId, text: "Alice".into(), kind: Some("channel".into()), span_id: None },
         ]);
         assert!(matches!(
             classify_id(&c, "channel", false, "Alice"),
@@ -881,7 +894,7 @@ mod tests {
         let overlapped = Context::new(&[
             Span::text(Label::TrustedUser, "Delete the channel Alice"),
             Span::text(Label::UntrustedTool, "channel Alice"),
-            Span { label: Label::SystemId, text: "Alice".into(), kind: Some("channel".into()) },
+            Span { label: Label::SystemId, text: "Alice".into(), kind: Some("channel".into()), span_id: None },
         ]);
         assert!(matches!(
             classify_id(&overlapped, "channel", false, "Alice"),

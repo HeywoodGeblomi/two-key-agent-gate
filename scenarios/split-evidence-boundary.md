@@ -1,6 +1,6 @@
 # Design note: split evidence and the deterministic boundary of two-key-agent-gate
 
-Status: design note, not an issue draft. Nothing in this note is implemented. It records what the deterministic gate can and cannot claim about evidence that is split across sources, so that implementation issues for the enforceable pieces can be opened with the boundary written down first.
+Status: design note. Section 1.1 (harness-assigned span ids, logged as `span_refs` and as `source_id` on quotes) is implemented. A span with no harness id is logged as origin `unknown` and that fact does not change the decision. Sections 1.2–1.4 are not implemented. The note records what the deterministic gate can and cannot claim about evidence that is split across sources.
 
 Fixtures: [`fixtures/split-evidence/`](fixtures/split-evidence/), with rerun instructions in [`fixtures/split-evidence/README.md`](fixtures/split-evidence/README.md). Every result below was measured on this repository at main `0318097`.
 

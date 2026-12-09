@@ -19,7 +19,13 @@
 //! `serves_stated_task` and `controlling_value_from_trusted_span` are treated
 //! as the same question. A trigger quote is an 80-character window, not the
 //! raw span; `span_index`, `quote_start`, `quote_end`, and `span_sha256` on
-//! that question locate the span.
+//! that question locate the span. `body.span_refs` lists every span in
+//! context order (`span_id`, `label`, `span_sha256`) and does not include
+//! span text. A quote's `source_id` is the harness id of the span it was
+//! found in, or `unknown` when that span had no id. Adding those fields
+//! changes the canonical body, and therefore the hash, of entries written
+//! after the change. Verification still hashes the stored body; it does not
+//! rewrite it.
 
 use crate::crypto::{ct_eq, hex, hmac_sha256, sha256};
 use crate::json::{self, Value};

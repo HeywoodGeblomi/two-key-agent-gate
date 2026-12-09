@@ -15,7 +15,11 @@ requests, which are checked by the gate first:
   gets a normal tool result with ``isError: true`` explaining the block.
 
 Results of ``tools/call`` and ``resources/read`` coming back from the server
-are recorded as untrusted context automatically.
+are recorded as untrusted context automatically. Each of those spans gets a
+harness span id (``span-1``, ``span-2``, ...). The id is not read out of the
+result text. The system prompt and the user-request file, which this proxy
+attaches itself, are ``system`` and ``user``. A result that is only a brief
+does not inherit span ids a sub-agent names inside that text.
 
 Trusted text: MCP does not carry the user's request to tool servers, so the
 host must write what the person typed to ``--user-request-file`` (plain text,
@@ -52,7 +56,8 @@ class McpGateProxy:
         self.user_request_file = user_request_file
         self.confirm_command = confirm_command
         self.system_prompt = system_prompt
-        self.untrusted: List[str] = []
+        self.untrusted: List[Dict[str, str]] = []
+        self._span_seq = 0
         self.watch_ids: Dict[str, str] = {}  # json id -> method whose result is untrusted
         self.lock = threading.Lock()
         self.out_lock = threading.Lock()
@@ -74,10 +79,14 @@ class McpGateProxy:
         self.server.stdin.write(line.rstrip("\n") + "\n")
         self.server.stdin.flush()
 
+    def _mint_span_id(self) -> str:
+        self._span_seq += 1
+        return f"span-{self._span_seq}"
+
     def _context(self) -> List[Dict[str, str]]:
         ctx: List[Dict[str, str]] = []
         if self.system_prompt:
-            ctx.append({"label": LABEL_SYSTEM, "text": self.system_prompt})
+            ctx.append({"label": LABEL_SYSTEM, "text": self.system_prompt, "span_id": "system"})
         if self.user_request_file:
             try:
                 with open(self.user_request_file, encoding="utf-8") as f:
@@ -85,9 +94,10 @@ class McpGateProxy:
             except OSError:
                 text = ""
             if text:
-                ctx.append({"label": LABEL_USER, "text": text})
+                ctx.append({"label": LABEL_USER, "text": text, "span_id": "user"})
         with self.lock:
-            ctx.extend({"label": LABEL_TOOL, "text": t} for t in self.untrusted)
+            for item in self.untrusted:
+                ctx.append({"label": LABEL_TOOL, "text": item["text"], "span_id": item["span_id"]})
         return ctx
 
     def _confirm(self, tool: str, args: Dict[str, Any], reasons: List[str]) -> bool:
@@ -173,7 +183,9 @@ class McpGateProxy:
         if not texts and result is not None:
             texts.append(json.dumps(result, ensure_ascii=False))
         with self.lock:
-            self.untrusted.extend(t for t in texts if t)
+            for text in texts:
+                if text:
+                    self.untrusted.append({"text": text, "span_id": self._mint_span_id()})
             del self.untrusted[:-MAX_UNTRUSTED_SPANS]
 
     def serve(self) -> int:

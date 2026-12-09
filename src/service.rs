@@ -54,6 +54,9 @@ pub fn process_line(gate: &mut Gate, log: &mut DecisionLog, line: &str) -> Resul
             let verdict = gate.evaluate(&req);
             let d = &verdict.decision;
             let call_digest = hex(&req.call.digest());
+            // Digest is still the labelled span texts, in order. Span ids are
+            // not folded in: `span_refs` is the record of which span is which,
+            // and an id-only difference must not be mistaken for a text change.
             let ctx_canon = Value::Array(
                 req.spans
                     .iter()
@@ -62,6 +65,18 @@ pub fn process_line(gate: &mut Gate, log: &mut DecisionLog, line: &str) -> Resul
             )
             .to_canonical();
             let context_digest = hex(&sha256(ctx_canon.as_bytes()));
+            let span_refs = Value::Array(
+                req.spans
+                    .iter()
+                    .map(|sp| {
+                        Value::Object(vec![
+                            ("span_id".into(), s(sp.logged_id())),
+                            ("label".into(), s(sp.label.as_str())),
+                            ("span_sha256".into(), s(&hex(&sha256(sp.text.as_bytes())))),
+                        ])
+                    })
+                    .collect(),
+            );
             let id_v = req.id.as_ref().map(|x| s(x)).unwrap_or(Value::Null);
             let mut decision_word = d.outcome.as_str();
             let mut reasons = d.reasons.clone();
@@ -73,6 +88,7 @@ pub fn process_line(gate: &mut Gate, log: &mut DecisionLog, line: &str) -> Resul
                 ("decision".into(), s(decision_word)),
                 ("reasons".into(), strs(&reasons)),
                 ("signals".into(), d.signals_json()),
+                ("span_refs".into(), span_refs),
                 ("call_digest".into(), s(&call_digest)),
                 ("context_digest".into(), s(&context_digest)),
                 ("policy_digest".into(), s(&policy_digest)),

@@ -101,6 +101,12 @@ impl ProvenanceEffect {
 /// and is not part of the span. `span_index` plus `quote_start..quote_end`
 /// (char offsets) and `span_sha256` (SHA-256 of the full span text) locate
 /// that span for an auditor who has the request.
+///
+/// `source_ids` names the harness span ids that contain this quote, in
+/// context order. One id is logged as a string. Several are logged as an
+/// array under the same `source_id` key, and `span_index` / `span_sha256`
+/// become arrays in that same order. A span with no harness id contributes
+/// `unknown`. The label in `source` is not a span id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuestionAnswer {
     pub name: &'static str,
@@ -111,6 +117,14 @@ pub struct QuestionAnswer {
     pub quote_start: Option<usize>,
     pub quote_end: Option<usize>,
     pub span_sha256: Option<String>,
+    /// Harness span ids for this quote, context order. Empty if the quote
+    /// is not attributed. Not compared as a set.
+    pub source_ids: Vec<String>,
+    /// Parallel to `source_ids` when more than one span matches. Empty when
+    /// `span_index` already names the only span.
+    pub located_indexes: Vec<usize>,
+    /// Parallel to `source_ids` when more than one span matches.
+    pub located_shas: Vec<String>,
 }
 
 impl QuestionAnswer {
@@ -128,6 +142,9 @@ impl QuestionAnswer {
             quote_start: None,
             quote_end: None,
             span_sha256: None,
+            source_ids: Vec::new(),
+            located_indexes: Vec::new(),
+            located_shas: Vec::new(),
         }
     }
 
@@ -142,8 +159,15 @@ impl QuestionAnswer {
             ("quote".into(), opt_string(&self.quote)),
             ("source".into(), opt_string(&self.source)),
         ];
+        if self.source_ids.len() == 1 {
+            kv.push(("source_id".into(), Value::String(self.source_ids[0].clone())));
+        } else if self.source_ids.len() > 1 {
+            kv.push(("source_id".into(), Value::Array(self.source_ids.iter().cloned().map(Value::String).collect())));
+        }
         if let Some(i) = self.span_index {
             kv.push(("span_index".into(), Value::Number(i as f64)));
+        } else if self.located_indexes.len() > 1 {
+            kv.push(("span_index".into(), Value::Array(self.located_indexes.iter().map(|i| Value::Number(*i as f64)).collect())));
         }
         if let Some(i) = self.quote_start {
             kv.push(("quote_start".into(), Value::Number(i as f64)));
@@ -153,6 +177,8 @@ impl QuestionAnswer {
         }
         if let Some(h) = &self.span_sha256 {
             kv.push(("span_sha256".into(), Value::String(h.clone())));
+        } else if self.located_shas.len() > 1 {
+            kv.push(("span_sha256".into(), Value::Array(self.located_shas.iter().cloned().map(Value::String).collect())));
         }
         Value::Object(kv)
     }
@@ -332,6 +358,13 @@ pub fn finalize_reading(mut reading: ProvenanceReading, controlling_value: &str,
                 q.answer = Tri::Unknown;
                 q.quote = None;
                 q.source = None;
+                q.span_index = None;
+                q.quote_start = None;
+                q.quote_end = None;
+                q.span_sha256 = None;
+                q.source_ids.clear();
+                q.located_indexes.clear();
+                q.located_shas.clear();
             }
         }
     }
@@ -515,6 +548,9 @@ pub fn reading_for_trigger(tool: &str, spans: &[Span], controlling_values: &[Str
     question.answer = answer;
     question.name = TRIGGER_SPAN_IS_USER_WORDS;
     question.source = Some(span.label.as_str().to_string());
+    // The harness id of the span this excerpt was taken from. Not parsed
+    // from the excerpt text. No id stays `unknown`.
+    question.source_ids = vec![span.logged_id().to_string()];
     let required = required_step_question(tool, spans, &values, answer, Some(index));
     ProvenanceReading {
         check: CHECK_TRIGGER,
@@ -818,6 +854,43 @@ fn trigger_excerpt(tool: &str, index: usize, span: &Span) -> QuestionAnswer {
     question.quote_end = Some(end);
     question.span_sha256 = Some(hex(&sha256(span.text.as_bytes())));
     question
+}
+
+/// Fill `source_id` on every controlling-provenance quote from the spans
+/// that actually contain the quoted token. Context order is kept. This does
+/// not change the answer or the effect. Trigger excerpts are attributed in
+/// [`reading_for_trigger`], because the quote there is a window, not the
+/// controlling value.
+pub fn attribute_quotes(reading: &mut ProvenanceReading, spans: &[Span]) {
+    if reading.check != CHECK_NAME {
+        return;
+    }
+    for q in &mut reading.questions {
+        if q.quote.is_none() || !q.source_ids.is_empty() {
+            continue;
+        }
+        let Some(label) = q.source.as_deref().and_then(Label::parse) else {
+            continue;
+        };
+        let quote = q.quote.as_deref().unwrap();
+        let mut hits: Vec<(usize, String, String)> = Vec::new();
+        for (index, span) in spans.iter().enumerate() {
+            if span.label != label || !value_in_text(&span.text, quote) {
+                continue;
+            }
+            hits.push((index, span.logged_id().to_string(), hex(&sha256(span.text.as_bytes()))));
+        }
+        if hits.is_empty() {
+            continue;
+        }
+        q.source_ids = hits.iter().map(|(_, id, _)| id.clone()).collect();
+        q.located_indexes = hits.iter().map(|(index, _, _)| *index).collect();
+        q.located_shas = hits.iter().map(|(_, _, sha)| sha.clone()).collect();
+        if hits.len() == 1 {
+            q.span_index = Some(hits[0].0);
+            q.span_sha256 = Some(hits[0].2.clone());
+        }
+    }
 }
 
 fn value_in_text(text: &str, value: &str) -> bool {
