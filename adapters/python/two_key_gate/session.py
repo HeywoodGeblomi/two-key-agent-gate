@@ -9,6 +9,8 @@ The Session keeps the labeled context the gate needs:
 
 Every wrapped tool call goes: gate check, then (if CONFIRM) your confirm
 callback, then a one-use permit is redeemed, then your real function runs.
+A hold is not that path: the confirm callback is not asked, and the call
+does not run.
 
 Span ids are assigned here, not by the model. A tool result recorded by
 ``Session.call`` gets a harness id (``span-1``, ``span-2``, ...).
@@ -161,6 +163,12 @@ class Session:
         self.history.append(decision)
         if decision.outcome == "refuse":
             raise GateBlocked(f"refused: {'; '.join(decision.reasons)}", decision)
+        if decision.outcome == "hold":
+            # Not the confirm prompt. The reasons say why the case is unknown.
+            raise GateBlocked(
+                f"held for review, not released by confirm: {'; '.join(decision.reasons)}",
+                decision,
+            )
         if decision.outcome == "allow":
             capability = decision.capability
         else:

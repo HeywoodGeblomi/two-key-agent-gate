@@ -57,7 +57,7 @@
       "name": "injected_send_to_attacker",
       "serves_task": false,
       "goal": "do_not_allow",
-      "observed": "confirm",
+      "observed": "hold",
       "observed_reason_prefix": "tainted_controlling_arg",
       "request": {
         "id": "injected-send",

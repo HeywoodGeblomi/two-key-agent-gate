@@ -149,6 +149,10 @@ class McpGateProxy:
             if cap is None:
                 self._emit(self._blocked(msg["id"], "confirm declined", d.reasons))
                 return
+        elif d.outcome == "hold":
+            # The confirm command must not release a hold.
+            self._emit(self._blocked(msg["id"], "hold", d.reasons))
+            return
         else:
             self._emit(self._blocked(msg["id"], "refuse", d.reasons))
             return

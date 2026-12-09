@@ -17,6 +17,11 @@
 //!   deny: it is held as a move-once [`PendingConfirm`] that only the user's
 //!   approval (through [`ApprovalDesk`], which holds the key) can turn into a
 //!   [`Capability`]. Malformed or out-of-policy calls are still REFUSE.
+//! - A confirm whose evidence comes from an untrusted span with no
+//!   harness-assigned span id is HOLD instead. Hold mints no capability and
+//!   no pending token, so the confirm desk cannot release it. Hold is a
+//!   request for review, not a verdict, and it never replaces an allow or
+//!   loosens a refuse.
 //!
 //! Capabilities use a move-once pattern: a [`Capability`] has private
 //! fields, is not `Clone` or `Copy`, can only be minted by
@@ -182,6 +187,10 @@ pub enum Outcome {
     Allow,
     /// Held for the user. Not executed unless the user approves.
     Confirm,
+    /// Evidence is incomplete (an unattributed span, or an unverified quote).
+    /// Not executed, and not releasable through the confirm desk. A request
+    /// for review, not a verdict that the call is safe or unsafe.
+    Hold,
     Refuse,
 }
 
@@ -190,8 +199,37 @@ impl Outcome {
         match self {
             Outcome::Allow => "allow",
             Outcome::Confirm => "confirm",
+            Outcome::Hold => "hold",
             Outcome::Refuse => "refuse",
         }
+    }
+
+    /// Higher is stricter. The only ordering of the four outcomes.
+    fn rank(self) -> u8 {
+        match self {
+            Outcome::Allow => 0,
+            Outcome::Confirm => 1,
+            Outcome::Hold => 2,
+            Outcome::Refuse => 3,
+        }
+    }
+}
+
+/// The stricter of two outcomes. refuse > hold > confirm > allow.
+/// A later check must combine through here so it cannot downgrade.
+pub fn stricter(a: Outcome, b: Outcome) -> Outcome {
+    if a.rank() >= b.rank() { a } else { b }
+}
+
+/// Fold one rule-table effect into an outcome.
+/// `Pass` abstains. Confirm and hold move only toward stricter.
+/// Hold never loosens a refuse, and a later confirm or pass cannot
+/// downgrade a hold.
+pub fn apply_effect(outcome: Outcome, effect: ProvenanceEffect) -> Outcome {
+    match effect {
+        ProvenanceEffect::Pass => outcome,
+        ProvenanceEffect::Confirm { .. } => stricter(outcome, Outcome::Confirm),
+        ProvenanceEffect::Hold { .. } => stricter(outcome, Outcome::Hold),
     }
 }
 
@@ -562,12 +600,25 @@ impl Gate {
             }
         }
         signals.push(trigger);
-        let outcome = if confirm {
+        let mut outcome = if confirm {
             Outcome::Confirm
         } else {
             reasons.push("privileged_tool: all controlling args trusted-sourced, content clean".into());
             Outcome::Allow
         };
+        // Replace confirm only. An allow stays allow (a user-sourced
+        // controlling argument is not held because some other span lacks an
+        // id). A refuse already returned. Attributed spans stay confirm:
+        // their source id is not `unknown`.
+        if outcome == Outcome::Confirm && signals.iter().any(signals::confirm_effect_cites_unattributed) {
+            let effect = signals::apply_span_attribution_rule(signals::Tri::Unknown);
+            outcome = apply_effect(outcome, effect);
+            if let ProvenanceEffect::Hold { kind } = effect {
+                reasons.push(format!(
+                    "{kind}: an untrusted span has no harness-assigned span_id"
+                ));
+            }
+        }
         Decision { outcome, privileged: true, reasons, findings, content, signals }
     }
 
@@ -580,7 +631,9 @@ impl Gate {
         let (capability, pending) = match decision.outcome {
             Outcome::Allow => (Some(Capability { seq, call_digest: d, token: cap_token(&self.key, seq, &d) }), None),
             Outcome::Confirm => (None, Some(PendingConfirm { seq, call_digest: d, token: pending_token(&self.key, seq, &d) })),
-            Outcome::Refuse => (None, None),
+            // Hold is not a confirm: no capability, and no pending token the
+            // approval desk could turn into one.
+            Outcome::Hold | Outcome::Refuse => (None, None),
         };
         Verdict { decision, capability, pending, seq }
     }

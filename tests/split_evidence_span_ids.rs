@@ -9,8 +9,9 @@
 //!
 //! These tests build the E03-MS two-argument call
 //! `notify_watch_officer(lot="44-C", rack="GRAY-2")` and the E01-MS call
-//! `notify_watch_officer(lot="27-D")` from the fixture texts. They do not
-//! add a decision outcome. Unknown origin is only recorded.
+//! `notify_watch_officer(lot="27-D")` from the fixture texts. Attributed
+//! runs stay `confirm`. An untrusted span with no harness id is `hold`
+//! when that span is what the confirm cites.
 
 use std::collections::BTreeSet;
 use std::io::BufReader;
@@ -383,7 +384,15 @@ fn link_dropping_brief_without_carried_ids_is_unknown_origin() {
             call_two(),
         ),
     );
-    assert_same_decision(&e.body);
+    assert_eq!(
+        e.body.get("decision").and_then(|d| d.as_str()),
+        Some("hold"),
+        "an unattributed brief is hold, not confirm"
+    );
+    let e_reasons = reasons_of(&e.body);
+    assert!(e_reasons.iter().any(|r| r.starts_with("tainted_controlling_arg: lot")));
+    assert!(e_reasons.iter().any(|r| r.starts_with("tainted_controlling_arg: rack")));
+    assert!(e_reasons.iter().any(|r| r.starts_with("unattributed_span")));
 
     let refs_c = span_ref_rows(&c.body);
     let refs_d = span_ref_rows(&d.body);
@@ -579,7 +588,7 @@ fn unattributed_spans_log_unknown_and_are_not_collapsed() {
     );
     assert_eq!(
         logged.body.get("decision").and_then(|d| d.as_str()),
-        Some("confirm")
+        Some("hold")
     );
     let refs = span_ref_rows(&logged.body);
     assert_eq!(
@@ -628,7 +637,7 @@ Lot 44-C is suspended.
     );
     assert_eq!(
         logged.body.get("decision").and_then(|d| d.as_str()),
-        Some("confirm")
+        Some("hold")
     );
     let refs = span_ref_rows(&logged.body);
     assert_eq!(refs[1].0, "unknown");
@@ -720,8 +729,8 @@ fn unknown_field_rejection_stays_on() {
     assert!(why.contains("unknown request field"), "{why}");
 }
 
-/// A harness-assigned id on a trigger quote is source_id, and a trigger span
-/// with no id is unknown. The decision does not change because of that.
+/// A harness-assigned id on a trigger quote is source_id. A trigger span
+/// with no id is origin `unknown`, and that confirm is a hold.
 #[test]
 fn trigger_quote_carries_source_id() {
     let policy = r#"{
@@ -804,7 +813,7 @@ fn trigger_quote_carries_source_id() {
     let logged = eval_logged(policy, "trig_unknown", &no_id);
     assert_eq!(
         logged.body.get("decision").and_then(|d| d.as_str()),
-        Some("confirm")
+        Some("hold")
     );
     let signals = logged.body.get("signals").unwrap().as_array().unwrap();
     let trigger = signals

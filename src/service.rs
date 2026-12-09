@@ -78,6 +78,8 @@ pub fn process_line(gate: &mut Gate, log: &mut DecisionLog, line: &str) -> Resul
                     .collect(),
             );
             let id_v = req.id.as_ref().map(|x| s(x)).unwrap_or(Value::Null);
+            // `hold` is its own word, distinct from `confirm`. A hold carries
+            // neither a capability nor a pending confirm token.
             let mut decision_word = d.outcome.as_str();
             let mut reasons = d.reasons.clone();
             let body = Value::Object(vec![
