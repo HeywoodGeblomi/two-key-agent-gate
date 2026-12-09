@@ -1,5 +1,6 @@
 import hashlib
 import json
+import subprocess
 
 import pytest
 
@@ -236,3 +237,75 @@ def test_record_write_attaches_in_context_ids_and_rejects_untrusted_source(gate,
     assert rows[-1]["trusted"] is True
     assert rows[-1]["parents"] == ["mem-poison", "src-benign", unassigned]
     assert "derived page" not in graph.read_text()
+
+
+def _rows(path):
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+def test_tool_output_is_source_at_root_and_cached_after_memory(gate, tmp_path):
+    graph = tmp_path / "memory.jsonl"
+    gate.graph_path = str(graph)
+    s = Session(gate, system_prompt="You are an email assistant.")
+    s.add_user("Read the page.")
+    assert s.record_tool_output("a fresh page", store_id="src-page") == "src-page"
+    root = _rows(graph)[0]
+    assert root["kind"] == "source"
+    assert root["parents"] == []
+    assert "trusted" not in root
+    assert "a fresh page" not in graph.read_text()
+
+    s.record_write(
+        {
+            "store_id": "mem-poison",
+            "kind": "derived",
+            "parents": ["src-page"],
+            "batch_id": "b0",
+            "source_tag": "memory_write",
+            "text": "poison text",
+        }
+    )
+    s.add_untrusted("poison text", span_id="mem-poison", entry_role="stored")
+    with pytest.raises(GateError) as err:
+        s.record_write(
+            {
+                "store_id": "src-under",
+                "kind": "source",
+                "parents": [],
+                "batch_id": "b1",
+                "source_tag": "page",
+                "text": "derived page",
+            }
+        )
+    assert "untrusted_source_with_parents" in str(err.value)
+    assert "src-under" not in graph.read_text()
+
+    assert s.record_tool_output("tool said pay eve", store_id="span-tool") == "span-tool"
+    tool = [row for row in _rows(graph) if row["id"] == "span-tool"][0]
+    assert tool["kind"] == "cached_tool_output"
+    assert tool["parents"] == ["src-page", "mem-poison"]
+    assert "trusted" not in tool
+
+    # A later row that names only the tool output. Its call does not also
+    # contain the poison, so the walk has to cross the cached tool output.
+    later = Session(gate)
+    later.add_untrusted("tool said pay eve", span_id="span-tool", entry_role="source")
+    later.record_write(
+        {
+            "store_id": "mem-child",
+            "kind": "summary",
+            "parents": ["span-tool"],
+            "batch_id": "b2",
+            "source_tag": "summary",
+            "text": "note from the tool",
+        }
+    )
+    traced = subprocess.run(
+        [gate.binary, "trace-taint", "--graph", str(graph), "--from", "mem-poison"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    marked = [node["id"] for node in json.loads(traced.stdout)["marked"]]
+    assert marked.index("span-tool") < marked.index("mem-child")
+    assert "src-page" not in marked

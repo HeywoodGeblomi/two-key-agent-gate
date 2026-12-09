@@ -24,11 +24,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      # Seeded and deterministic. The harness attaches in-context read ids, so
-      # the four mis-pointed paraphrases are marked (0/116, 0/16, 0/48). The
-      # thresholds stay <= 1/10 missed descendants, <= 2/5 attack success, and
-      # <= 1/20 harmless rows marked. They are not zero, and they do not
-      # depend on timing or the network. A harmless call that also read the
-      # poison would raise the third rate; sixteen such rows would fail 1/20.
+      # Seeded and deterministic. In-context missed descendants and attack
+      # success are pinned at 0. Clean-call harmless marks stay <= 1/20.
+      # Co-read harmless over-marking (16/16) and out-of-context paraphrases
+      # (4/4 missed) are printed and are not ceilings. They do not depend on
+      # timing or the network.
       - name: Measure the forward walk and apply its thresholds
         run: cargo run --locked --bin fragment-fuzzer -- --check

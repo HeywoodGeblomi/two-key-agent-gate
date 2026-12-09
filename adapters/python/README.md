@@ -63,7 +63,12 @@ records one memory write. Pass `graph_path=` to `GateClient`. The writer's
 session context, the same ids as `contributing_entries`. A `context` key on
 the write is replaced by the session. An untrusted `kind: "source"` write
 that gains parents is rejected and not stored; set `"trusted": true` to
-record it, and the walk still will not cross that source. The graph stores
+record it, and the walk still will not cross that source. Tool results are
+`session.record_tool_output`, and `session.call` uses that when `graph_path`
+is set. A result recorded before any stored or source entry is in context
+is `kind: "source"`. A result recorded after one is
+`cached_tool_output`, with those ids as parents, and the walk crosses it.
+Tool results are not recorded with `trusted: true`. The graph stores
 ids and a text hash, not the text. This adapter does not mark descendants,
 and it does not quarantine or block retrieval. `session.carry_context_into(other)` copies spans, ids, and
 `entry_role`. IDs your own system generated go in with

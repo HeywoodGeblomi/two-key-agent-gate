@@ -15,6 +15,8 @@
 //!       Optional `context` is the call that produced the write. Stored and
 //!       source ids in that context are attached as parents before the write
 //!       is checked. A source that gains parents is rejected unless trusted.
+//!       `ingest: tool_output` classifies the row: source when the call read
+//!       no memory, cached_tool_output when it did. Tool outputs are not trusted.
 //!   two-key-gate trace-taint --graph G.jsonl --from ID [--from ID] [--log L.jsonl] [--key-file K]
 //!       Marks descendants of ID. Does not change a decision log.
 //!   two-key-gate clear-taint --graph G.jsonl (--from ID | --all)

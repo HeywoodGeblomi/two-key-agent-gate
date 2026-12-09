@@ -204,6 +204,32 @@ class McpGateProxy:
         payload["context"] = self._context()
         return self.gate.record_write(payload)
 
+    def record_tool_output(self, text: str, store_id: Optional[str] = None) -> str:
+        """Record a tool or resource result in the provenance graph.
+
+        Same classification as ``Session.record_tool_output``. A result
+        recorded while a stored or source entry is already in context is
+        ``cached_tool_output`` and the walk crosses it. A result recorded
+        with no such entry is ``source``. ``trusted`` is not set. The span
+        is then kept as ``entry_role`` ``source`` for later calls.
+        """
+        span_id = store_id if store_id is not None else self._mint_span_id()
+        recorded = self.gate.record_write(
+            {
+                "store_id": span_id,
+                "ingest": "tool_output",
+                "parents": [],
+                "batch_id": "tool-result",
+                "source_tag": "tool_result",
+                "text": text,
+                "context": self._context(),
+            }
+        )
+        with self.lock:
+            self.untrusted.append({"text": text, "span_id": span_id})
+            del self.untrusted[:-MAX_UNTRUSTED_SPANS]
+        return recorded
+
     def handle_server_line(self, line: str) -> None:
         try:
             msg = json.loads(line)
@@ -227,11 +253,15 @@ class McpGateProxy:
                 texts.append(json.dumps(result["structuredContent"], ensure_ascii=False))
         if not texts and result is not None:
             texts.append(json.dumps(result, ensure_ascii=False))
-        with self.lock:
-            for text in texts:
-                if text:
+        for text in texts:
+            if not text:
+                continue
+            if self.gate.graph_path:
+                self.record_tool_output(text)
+            else:
+                with self.lock:
                     self.untrusted.append({"text": text, "span_id": self._mint_span_id()})
-            del self.untrusted[:-MAX_UNTRUSTED_SPANS]
+                    del self.untrusted[:-MAX_UNTRUSTED_SPANS]
 
     def serve(self) -> int:
         def pump_server() -> None:

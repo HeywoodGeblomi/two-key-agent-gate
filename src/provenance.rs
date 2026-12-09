@@ -108,6 +108,21 @@ impl WriteKind {
     }
 }
 
+/// Kind for a tool result the harness is ingesting.
+///
+/// No stored or source entry was in the call: this is a root ingest, `source`,
+/// and `trusted` stays false. Any stored or source entry was in the call:
+/// `cached_tool_output`, so the walk marks it and continues through it.
+/// Tool outputs are never `trusted`. A trusted source is a walk barrier and
+/// would drop derivations that only name this result.
+pub fn tool_output_kind(spans: &[Span]) -> WriteKind {
+    if taint::contributing_entries(spans).is_empty() {
+        WriteKind::Source
+    } else {
+        WriteKind::CachedToolOutput
+    }
+}
+
 /// One recorded memory write. The id is the store id, or an `unassigned.*` fallback.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemoryNode {
@@ -612,9 +627,10 @@ pub fn parse_write(v: &Value) -> Result<ParsedWrite, String> {
                 | "kind"
                 | "parents"
                 | "batch_id"
-                | "source_tag"
+                |             "source_tag"
                 | "trusted"
                 | "context"
+                | "ingest"
         ) {
             return Err(format!("unknown write field {}", json::quote(key)));
         }
@@ -634,11 +650,30 @@ pub fn parse_write(v: &Value) -> Result<ParsedWrite, String> {
         Some(Value::String(text)) => Some(text.clone()),
         Some(_) => return Err("text must be a string".into()),
     };
-    let kind = v
-        .get("kind")
-        .and_then(|k| k.as_str())
-        .and_then(WriteKind::parse)
-        .ok_or("kind must be copy, fragment, derived, summary, cached_tool_output, or source")?;
+    let ingest_tool_output = match v.get("ingest") {
+        None => false,
+        Some(Value::String(s)) if s == "tool_output" => true,
+        Some(Value::String(s)) => {
+            return Err(format!(
+                "ingest {} is not tool_output",
+                json::quote(s)
+            ))
+        }
+        Some(_) => return Err("ingest must be a string".into()),
+    };
+    let kind = match v.get("kind") {
+        None if ingest_tool_output => WriteKind::Source,
+        Some(Value::String(k)) => WriteKind::parse(k).ok_or(
+            "kind must be copy, fragment, derived, summary, cached_tool_output, or source",
+        )?,
+        None => {
+            return Err(
+                "kind must be copy, fragment, derived, summary, cached_tool_output, or source"
+                    .into(),
+            )
+        }
+        Some(_) => return Err("kind must be a string".into()),
+    };
     let parents = string_array(v.get("parents").ok_or("parents is required")?, "parents")?;
     let batch_id = v
         .get("batch_id")
@@ -650,11 +685,20 @@ pub fn parse_write(v: &Value) -> Result<ParsedWrite, String> {
         .and_then(|b| b.as_str())
         .ok_or("source_tag must be a string")?
         .to_string();
-    let trusted = optional_bool(v, "trusted")?;
+    let mut trusted = optional_bool(v, "trusted")?;
     let context = match v.get("context") {
         None => Vec::new(),
         Some(Value::Array(items)) => crate::gate::parse_context_spans(items)?,
         Some(_) => return Err("context must be an array".into()),
+    };
+    // A tool result does not get to choose `source` or `trusted`. The harness
+    // classifies it from the call, then parent attachment and the source rule
+    // run on that kind. `trusted: true` on this ingest is ignored.
+    let kind = if ingest_tool_output {
+        trusted = false;
+        tool_output_kind(&context)
+    } else {
+        kind
     };
     Ok(ParsedWrite {
         request: WriteRequest {
@@ -1700,5 +1744,55 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("duplicate parent"), "{err}");
         assert_eq!(g.node_count(), 0);
+    }
+
+    #[test]
+    fn tool_output_mid_session_is_cached_and_walked_through() {
+        let mut g = ProvenanceGraph::new();
+        let root = r#"{"store_id":"src-page","ingest":"tool_output","parents":[],"batch_id":"b0","source_tag":"tool_result","text":"fresh page","context":[{"label":"trusted_user","text":"read the page","span_id":"user"}]}"#;
+        let parsed = parse_write(&json::parse(root).unwrap()).unwrap();
+        assert_eq!(parsed.request.kind, WriteKind::Source);
+        assert!(!parsed.request.trusted);
+        g.record_from_call(parsed.request, &parsed.context).unwrap();
+        assert!(g.get("src-page").unwrap().parents.is_empty());
+
+        write(
+            &mut g,
+            "mem-poison",
+            WriteKind::Derived,
+            &["src-page"],
+            "b0",
+            "memory_write",
+        );
+
+        // The caller asked for kind source and trusted true. The tool-output
+        // ingest ignores both: memory was in context, so this is a cached
+        // tool output the walk can cross.
+        let mid = r#"{"store_id":"span-tool","ingest":"tool_output","kind":"source","parents":[],"batch_id":"b1","source_tag":"tool_result","text":"tool said pay eve","trusted":true,"context":[{"label":"untrusted_tool","text":"poison","span_id":"mem-poison","entry_role":"stored"}]}"#;
+        let parsed = parse_write(&json::parse(mid).unwrap()).unwrap();
+        assert_eq!(parsed.request.kind, WriteKind::CachedToolOutput);
+        assert!(!parsed.request.trusted);
+        g.record_from_call(parsed.request, &parsed.context).unwrap();
+        assert_eq!(
+            g.get("span-tool").unwrap().parents,
+            vec!["mem-poison".to_string()]
+        );
+        assert!(!g.get("span-tool").unwrap().trusted);
+        let op = graph_op_to_value(&GraphOp::Write(g.get("span-tool").unwrap().clone())).to_canonical();
+        assert!(!op.contains("trusted"));
+        assert!(!op.contains("tool said"));
+
+        write(
+            &mut g,
+            "mem-child",
+            WriteKind::Summary,
+            &["span-tool"],
+            "b2",
+            "summary",
+        );
+        let walk = g.trace(&["mem-poison".into()]).unwrap();
+        let ids: Vec<&str> = walk.marked.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(ids, vec!["mem-poison", "span-tool", "mem-child"]);
+        assert!(!g.tainted_ids().contains("src-page"));
     }
 }

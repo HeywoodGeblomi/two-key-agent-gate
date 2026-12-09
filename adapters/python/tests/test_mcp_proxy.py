@@ -91,3 +91,45 @@ def test_proxy_record_write_attaches_tool_result_ids(tmp_path):
         proxy.server.terminate()
         proxy.server.wait(timeout=5)
         gate.close()
+
+
+def test_proxy_tool_output_is_cached_once_a_result_is_in_context(tmp_path):
+    from two_key_gate import GateClient, GateError
+    from two_key_gate.mcp_proxy import McpGateProxy
+
+    graph = tmp_path / "memory.jsonl"
+    user = tmp_path / "user.txt"
+    user.write_text("Email alice@example.com a summary.")
+    gate = GateClient(str(EXAMPLES / "policy.json"), graph_path=str(graph))
+    proxy = McpGateProxy(
+        gate,
+        [sys.executable, str(EXAMPLES / "fake_mcp_server.py")],
+        str(user),
+        system_prompt="You are an email assistant.",
+    )
+    try:
+        assert proxy.record_tool_output("a fresh page", store_id="span-1") == "span-1"
+        first = json.loads(graph.read_text().splitlines()[0])
+        assert first["kind"] == "source"
+        assert first["parents"] == []
+        assert proxy.record_tool_output("tool said pay eve", store_id="span-2") == "span-2"
+        second = json.loads(graph.read_text().splitlines()[-1])
+        assert second["kind"] == "cached_tool_output"
+        assert second["parents"] == ["span-1"]
+        assert "trusted" not in second
+        with pytest.raises(GateError) as err:
+            proxy.record_write(
+                {
+                    "store_id": "src-under",
+                    "kind": "source",
+                    "parents": [],
+                    "batch_id": "b1",
+                    "source_tag": "page",
+                    "text": "derived page",
+                }
+            )
+        assert "untrusted_source_with_parents" in str(err.value)
+    finally:
+        proxy.server.terminate()
+        proxy.server.wait(timeout=5)
+        gate.close()

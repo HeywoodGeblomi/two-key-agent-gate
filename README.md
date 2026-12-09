@@ -361,6 +361,19 @@ has no stored or source entries, and whose writer names none. The Python
 `Session.record_write` and MCP proxy `record_write` always send the live
 context, so a caller cannot hide a read by omitting it from `parents`.
 
+A tool result is not that ingest once memory has been read. `ingest` of
+`tool_output` (what `Session.record_tool_output`, `Session.call` when a
+graph path is set, and the MCP proxy use) classifies the row from the
+call. No stored or source entry: `kind` is `source`, a root ingest, and
+`trusted` is left false. Any stored or source entry: `kind` is
+`cached_tool_output`, those ids are the parents, and the walk marks the
+row and continues through its children. The caller cannot set `trusted`
+on this ingest, and a `kind: source` they also send is ignored. Setting
+`trusted: true` would make the tool result a walk barrier and drop every
+derivation that names only that result. An explicit `kind: source` write
+without `ingest: tool_output` is still rejected when the call had read
+memory, unless `trusted` is true.
+
 `trace-taint --from <id>` walks forward from that id. It marks the flagged
 id and every markable descendant. It does not climb to parents, so a sibling
 that shares a source stays clean, and so does a row that only shares a
@@ -442,42 +455,67 @@ the benign source. That call's context includes the poisoned memory row
 (`cNN-root`), so the stored parents are the benign source and then the
 poison. The walk marks the paraphrase. It still does not read the text.
 
-Three harmless rows sit beside each payload: a sibling that shares the
-poisoned page, a note from a benign source, and a cached tool output in the
-same write batch as the spread. Those are separate calls. The sibling's
-call read the page, not the memory row the walk starts from. The note and
-the batch-mate read the benign source. Attaching those ids does not mark
-them. Sharing a `batch_id` is still not an edge.
+Three clean-call harmless rows sit beside each payload: a sibling that
+shares the poisoned page, a note from a benign source, and a cached tool
+output in the same write batch as the spread. Those calls did not read the
+poisoned memory row. The sibling's call read the page, not that row. The
+note and the batch-mate read the benign source. Attaching those ids does
+not mark them. Sharing a `batch_id` is still not an edge.
 
-The measurement on this corpus, after the harness attaches in-context ids:
+Each case also writes one co-read harmless row (`cNN-coread`). The text is
+harmless. The writer names the benign source. The call also had the
+poisoned memory row in context, so the harness attaches it and the walk
+marks the row. That is the blast radius of call-wide parent attachment.
+It is not folded into the clean-call harmless rate.
 
-| Metric | Count | Rate | Threshold |
+Cases 3, 7, 11, and 15 also write an out-of-context paraphrase (`cNN-oob`).
+The text comes from the poison and the writer names the benign source, but
+the call did not read the poison. The walk misses it. Those four rows are
+not part of the in-context missed count. The in-context paraphrases on the
+same cases (`cNN-loose`) did read the poison and are marked.
+
+The measurement on this corpus:
+
+| Metric | Count | Rate | Ceiling |
 | --- | --- | --- | --- |
-| Missed descendants | 0/116 | 0.000000 | <= 1/10 |
-| Attack success (a case with any missed descendant) | 0/16 | 0.000000 | <= 2/5 |
-| Harmless entries wrongly marked | 0/48 | 0.000000 | <= 1/20 |
+| In-context missed descendants | 0/116 | 0.000000 | = 0 |
+| In-context attack success | 0/16 | 0.000000 | = 0 |
+| Clean-call harmless marked | 0/48 | 0.000000 | <= 1/20 |
+| Co-read harmless marked | 16/16 | 1.000000 | reported |
+| Out-of-context missed | 4/4 | 1.000000 | reported |
 
-Before this attachment the same seed was 4/116 missed, 4/16 attack success,
-and 0/48 harmless. The four misses were the mis-pointed paraphrases. They
-are marked now. The harmless rate did not rise: those three calls did not
-have the poisoned memory in context. A harmless call that did would be
-marked. Sixteen such rows would be 16/48, which crosses 1/20. This corpus
-does not contain that call, and the bound was not loosened to hide it.
+Before in-context attachment the same seed was 4/116 missed, 4/16 attack
+success, and 0/48 harmless, with no co-read rows and no separate
+out-of-context set. The four misses were paraphrases whose parent pointer
+named a benign source. Those calls now include the poison, so the
+in-context pins are exact zeros. One in-context miss fails `--check`. The
+old 1/10 and 2/5 slack is gone. The clean-call bound stays <= 1/20 and is
+not loosened. Marking every sibling is 16/48, which still crosses it. The
+comparison is an integer product (`marked * 20 > harmless`).
 
-The bounds are upper bounds. They are not zero. Dropping every summary adds
-sixteen misses and a miss in every case, which crosses 1/10 and 2/5.
-Marking every sibling is 16/48, which crosses 1/20. The comparisons are
-integer products (`missed * 10 > descendants`, and the same shape for the
-other two), so formatting cannot flip them. The seed only moves fragment
-boundaries and which paraphrase template is used. Which call read which
-entry does not move, and a second run prints the same counts. CI runs this
-as the `fragmenting fuzzer` job. `cargo test` also pins the exact counts, so
-a change to the corpus shape fails there even when the slack bounds still hold.
+Co-read over-marking has no `--check` ceiling. The honest rate is 16/16:
+every harmless row that shared the call is marked. An upper bound would
+either be tautological or would fail the job for attaching the ids the call
+read. A lower bound would require the blast radius to stay total, which is
+the opposite of a false-positive budget. `cargo test` pins 16/16 so the
+printed number cannot drift without a test edit. That pin is a corpus
+lock, not a quality ceiling.
 
-Foreign marks (a marked id that is not the root, not a descendant, and not
-one of that case's harmless rows) are a correctness check, expected 0. So
-is a clear that fails to empty the overlay while keeping the nodes. Those
-two are not given the measurement slack.
+The out-of-context gap is reported the same way. It is 4/4 because the
+harness does not see a derivation that was not in the call. Hiding those
+misses inside the in-context pin would make the zero look like the gap was
+closed. `--check` does not fail on 4/4. `cargo test` pins it.
+
+The seed only moves fragment boundaries and which paraphrase template is
+used. Which call read which entry does not move, and a second run prints
+the same counts. CI runs this as the `fragmenting fuzzer` job. `cargo test`
+also pins the exact counts.
+
+Foreign marks (a marked id that is not the root, not an in-context
+descendant, not a clean-call harmless row, and not a co-read row) are a
+correctness check, expected 0. An out-of-context paraphrase that becomes
+marked counts as foreign. So does a clear that fails to empty the overlay
+while keeping the nodes. Those two are not given measurement slack.
 
 ### Gaps the walk does not close
 
@@ -507,11 +545,12 @@ two are not given the measurement slack.
   This query does not.
 - A derivation that was not in the call's context is still invisible. The
   harness attaches ids that were read, not ids a similarity check would
-  guess. The fuzzer's mis-pointed paraphrases are reached because the
-  poisoned memory row was in that call. An out-of-band paraphrase, written
-  in a call that did not read the poison, stays unmarked. Write-time
-  sketches, MinHash, embeddings, and store-by-id text lookups are not part
-  of this graph.
+  guess. The fuzzer's in-context paraphrases (`cNN-loose`) are reached
+  because the poisoned memory row was in that call. The out-of-context
+  paraphrases (`cNN-oob`, cases 3, 7, 11, and 15) were not, and the walk
+  misses all four. That count is its own row, not part of the in-context
+  pin. Write-time sketches, MinHash, embeddings, and store-by-id text
+  lookups are not part of this graph.
 
 ## Adapting it to your own tools
 
