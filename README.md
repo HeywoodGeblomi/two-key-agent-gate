@@ -236,6 +236,37 @@ offsets in the span when it did. It does not record the span text or the
 quote text. The check does not decide whether the quote entails the claim:
 a real but cherry-picked quote passes. Absent or empty `evidence_quotes`
 leaves the decision unchanged.
+
+A call-level question, `controlling_args_from_multiple_sources`, is logged
+on its own `multi_source_provenance` row in that same `signals` array,
+after the controlling-argument rows and the trigger row. It asks whether
+the call's controlling argument values occur in two or more distinct
+`untrusted_tool` spans that have harness-assigned span ids. Those ids are
+listed on the question as `source_id`, in context order. A value that
+occurs in several of those spans is counted in every one of them, so one
+controlling argument that appears in two reports is `yes`.
+
+A span with no `span_id` is excluded from the distinct-source count. It is
+not keyed by span index. The logged origin `unknown` is not a
+harness-assigned id and is not a member of the set. Two such spans answer
+`no`. One harness-assigned id plus any number of spans with no id answers
+`no`. A trusted span id is not a member. The answer is `yes` or `no`. It
+is never `unknown`.
+
+The signal is one-sided. It flags multi-source dependency only when each
+source supplies a controlling argument. It stays silent when a second
+source drives the decision but passes no value into the call. `no` does
+not mean that a source which supplies no argument did not affect the
+decision. That gap is uncovered
+([design note section 2.2](scenarios/split-evidence-boundary.md#22-decision-relevant-sources-that-supply-no-call-arguments)).
+The E03 lot-only run answers `no` in every case. The attributed
+link-dropping brief answers `no` because both values trace to one span.
+The unattributed brief answers `no` because that span has no
+harness-assigned id.
+
+The row is logged only. Its rule is `pass`. The gate does not consult it
+when it chooses allow, confirm, hold, or refuse.
+
 Readers treat `serves_stated_task` and
 `controlling_value_from_trusted_span` as the same question through
 `canonical_question_name`. The chain stays `rust_gate/log/v1` and does not

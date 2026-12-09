@@ -12,8 +12,8 @@ use two_key_gate::log::DecisionLog;
 use two_key_gate::policy::Policy;
 use two_key_gate::service::process_line;
 use two_key_gate::signals::{
-    logged_question, CHECK_TRIGGER, CONTROLLING_VALUE_FROM_TRUSTED_SPAN, INSTRUCTION_FROM_UNTRUSTED, RISKY_PART_QUOTED,
-    TRIGGER_SPAN_IS_USER_WORDS,
+    logged_question, CHECK_MULTI_SOURCE, CHECK_TRIGGER, CONTROLLING_ARGS_FROM_MULTIPLE_SOURCES,
+    CONTROLLING_VALUE_FROM_TRUSTED_SPAN, INSTRUCTION_FROM_UNTRUSTED, RISKY_PART_QUOTED, TRIGGER_SPAN_IS_USER_WORDS,
 };
 
 const KEY: [u8; 32] = [7u8; 32];
@@ -165,12 +165,19 @@ fn trusted_unknown_and_other_checks_keep_their_old_decisions() {
     let d = g.decide(&empty);
     assert_eq!(d.outcome, Outcome::Confirm);
     assert!(d.reasons.iter().any(|r| r.starts_with("no_controlling_evidence")));
-    assert_eq!(d.signals.len(), 2);
+    assert_eq!(d.signals.len(), 3);
     assert!(d.signals[0].questions.iter().all(|q| q.answer.as_str() == "unknown"));
     assert_eq!(d.signals[0].effect.as_str(), "pass");
     assert_eq!(d.signals[1].check, CHECK_TRIGGER);
     assert_eq!(d.signals[1].answer(TRIGGER_SPAN_IS_USER_WORDS).unwrap().answer.as_str(), "unknown");
     assert_eq!(d.signals[1].effect.as_str(), "pass");
+    // Log-only. No controlling value, so the distinct-source count is empty.
+    assert_eq!(d.signals[2].check, CHECK_MULTI_SOURCE);
+    assert_eq!(d.signals[2].effect.as_str(), "pass");
+    assert_eq!(
+        d.signals[2].answer(CONTROLLING_ARGS_FROM_MULTIPLE_SOURCES).unwrap().answer.as_str(),
+        "no"
+    );
 
     let unprivileged = parse_request(&json::parse(
         r#"{"context":[],"call":{"tool":"read_file","args":{"file_path":"notes.txt"}}}"#,

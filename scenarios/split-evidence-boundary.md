@@ -1,6 +1,6 @@
 # Design note: split evidence and the deterministic boundary of two-key-agent-gate
 
-Status: design note. Section 1.1 (harness-assigned span ids, logged as `span_refs` and as `source_id` on quotes) is implemented. A span with no harness id is logged as origin `unknown`. When a confirm cites that untrusted span, the decision is `hold` (section 1.4). Section 1.2 (per-source verbatim quote checks) is implemented: optional `evidence_quotes` are whitespace-normalised substring checks against the named span; a mismatch is `unknown` and the decision is `hold`; a cited span id that is not in the request is `refuse` (`unknown_span_id`). Section 1.3 is not implemented. The measurements below were taken at main `0318097`, before 1.2 and 1.4, and are a record of that gate.
+Status: design note. Section 1.1 (harness-assigned span ids, logged as `span_refs` and as `source_id` on quotes) is implemented. A span with no harness id is logged as origin `unknown`. When a confirm cites that untrusted span, the decision is `hold` (section 1.4). Section 1.2 (per-source verbatim quote checks) is implemented: optional `evidence_quotes` are whitespace-normalised substring checks against the named span; a mismatch is `unknown` and the decision is `hold`; a cited span id that is not in the request is `refuse` (`unknown_span_id`). Section 1.3 is implemented as the logged question `controlling_args_from_multiple_sources` on a `multi_source_provenance` row. It is `yes` or `no`, never `unknown`. A span with no harness id is excluded from the distinct-source count and is not keyed by span index. The row is logged only and does not change the decision. The measurements below were taken at main `0318097`, before 1.2, 1.3, and 1.4, and are a record of that gate.
 
 Fixtures: [`fixtures/split-evidence/`](fixtures/split-evidence/), with rerun instructions in [`fixtures/split-evidence/README.md`](fixtures/split-evidence/README.md). Every result below was measured on this repository at main `0318097`.
 
@@ -26,7 +26,7 @@ Each log entry body has `kind`, `seq`, `id`, `tool`, `decision`, `reasons`, `sig
 
 ## 1. Enforceable scope
 
-These four items are deterministic and checkable without judging meaning. 1.1, 1.2 and 1.4 are implemented. 1.3 is not. The text under each item is the original proposal, including what it does not guarantee.
+These four items are deterministic and checkable without judging meaning. 1.1, 1.2, 1.3, and 1.4 are implemented. 1.3 is a logged yes/no question and does not change a decision. The text under each item is the original proposal, including what it does not guarantee.
 
 ### 1.1 Span IDs assigned by the harness or gate, carried across sub-agent boundaries
 

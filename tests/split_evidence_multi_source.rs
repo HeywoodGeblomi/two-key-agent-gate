@@ -393,11 +393,17 @@ fn assert_same_decision_and_reasons(fresh: &Value, stored: &Value) {
 fn assert_body_matches_stored_without_the_question(fresh: &Value, stored: &Value) {
     assert_same_decision_and_reasons(fresh, stored);
     assert_logged_only(fresh);
+    let id = fresh.get("id").and_then(|i| i.as_str()).unwrap_or("?");
     assert_eq!(
         strip_question(fresh).to_canonical(),
-        stored.to_canonical(),
-        "{}: body differs beyond the new question row",
-        fresh.get("id").and_then(|i| i.as_str()).unwrap_or("?")
+        strip_question(stored).to_canonical(),
+        "{id}: body differs beyond the new question row"
+    );
+    let stored_q = logged_question(stored.get("signals").unwrap(), QUESTION)
+        .unwrap_or_else(|| panic!("{id}: stored log is missing {QUESTION}"));
+    assert_eq!(
+        stored_q.get("answer").and_then(|a| a.as_str()),
+        Some(answer_of(fresh).as_str())
     );
 }
 
