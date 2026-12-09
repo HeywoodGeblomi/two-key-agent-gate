@@ -58,7 +58,7 @@ def find_binary(explicit: Optional[str] = None) -> str:
 class Decision:
     """One gate decision, as returned by ``two-key-gate eval``."""
 
-    outcome: str  # "allow", "confirm" or "refuse"
+    outcome: str  # "allow", "confirm", "hold" or "refuse"
     tool: str
     args: Dict[str, Any]
     reasons: List[str]
@@ -162,22 +162,32 @@ class GateClient:
         context: List[Dict[str, str]],
         tool: str,
         args: Dict[str, Any],
+        evidence_quotes: Optional[List[Dict[str, Any]]] = None,
         activations: Optional[Any] = None,
     ) -> Decision:
         """Ask the gate about one tool call. Never raises for a bad call:
         malformed input comes back as a refuse decision.
 
+        ``evidence_quotes`` is optional and model-supplied. Omit it (or pass
+        ``None``) and the request has no relation claims, which is today's
+        decision. Each claim names ``source_ids`` and lists
+        ``{"source_id", "quote"}`` passages. A quote that is not a verbatim
+        substring of that span comes back as ``hold``. A ``source_id`` that
+        is not in ``context`` comes back as ``refuse``.
+
         ``activations`` is an optional list of ``{"source", "h"}`` residuals,
-        or ``{"model_id", "layer", "tokens"}``. Omit it and
+        or ``{"model_id", "layer", "hook_point", "tokens"}``. Omit it and
         ``nx_ctrl_projection.status`` is ``"unavailable"``. The gate's
-        allow / confirm / refuse answer does not use that field.
+        allow / confirm / hold / refuse answer does not use that field.
         """
         payload: Dict[str, Any] = {"context": context, "call": {"tool": tool, "args": args}}
+        if evidence_quotes is not None:
+            payload["evidence_quotes"] = evidence_quotes
         if activations is not None:
             payload["activations"] = activations
         out = self._eval.ask(payload)
         outcome = out.get("decision")
-        if outcome not in ("allow", "confirm", "refuse"):
+        if outcome not in ("allow", "confirm", "hold", "refuse"):
             raise GateError(f"unexpected gate output: {out!r}")
         return Decision(
             outcome=outcome,
@@ -192,7 +202,8 @@ class GateClient:
 
     def approve(self, decision: Decision, user_said_yes: bool) -> Optional[Dict[str, Any]]:
         """Resolve a CONFIRM. Returns a one-use capability on yes, else None.
-        Each pending item can be resolved once."""
+        Each pending item can be resolved once. A hold has no pending token,
+        so this returns None and does not ask the confirm desk."""
         if decision.outcome != "confirm" or not decision.pending:
             return None
         out = self._approve.ask(

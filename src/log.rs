@@ -6,6 +6,41 @@
 //! The chain is publicly verifiable (anyone can recompute hashes, so any edit,
 //! deletion or reordering breaks it after the edited point). The MAC lets the
 //! key holder also detect a wholesale rewrite of the chain.
+//!
+//! Question names inside `body.signals` are part of the canonical body, so
+//! they are part of the hash. Renaming `serves_stated_task` to
+//! `controlling_value_from_trusted_span`, or appending a `trigger_provenance`
+//! row, changes the hash of entries written after that change. It does not
+//! change this algorithm (`rust_gate/log/v1`) and it does not invalidate an
+//! older log: verification hashes the stored body, it does not rewrite names.
+//! Readers that look up a question by name use
+//! [`crate::signals::canonical_question_name`] and
+//! [`crate::signals::logged_question`]. That is the only place
+//! `serves_stated_task` and `controlling_value_from_trusted_span` are treated
+//! as the same question. A trigger quote is an 80-character window, not the
+//! raw span; `span_index`, `quote_start`, `quote_end`, and `span_sha256` on
+//! that question locate the span. `body.span_refs` lists every span in
+//! context order (`span_id`, `label`, `span_sha256`) and does not include
+//! span text. A quote's `source_id` is the harness id of the span it was
+//! found in, or `unknown` when that span had no id. When the request
+//! carried `evidence_quotes`, `body.evidence_quotes` lists each quote's
+//! `source_id`, `matched`, and, on a match, `quote_start` and `quote_end`
+//! (char offsets into that span). It does not include the span text or the
+//! quote text. The key is omitted when the request had no claims, so those
+//! entries hash as they did before the field existed. Adding those fields
+//! changes the canonical body, and therefore the hash, of entries written
+//! after the change. Appending a `multi_source_provenance` row
+//! (`controlling_args_from_multiple_sources`) does the same. That row is
+//! `yes` or `no` and is not an input to the decision. When a named question
+//! answers in the alarming direction, `body.contributing_entries` lists the
+//! ids of every stored memory entry and every source entry that fed the
+//! call, under `stored` and `source`, in context order. The id is the
+//! harness `span_id`, or a log-only `unassigned.<index>.<sha256 prefix>`
+//! when that span had none. That prefix is not written back as a span id.
+//! `controlling_args_from_multiple_sources` is not an alarming answer, so
+//! that row does not by itself add the key. The key is omitted when no
+//! named question fired, so a pass hashes as before. Verification still
+//! hashes the stored body; it does not rewrite it.
 
 use crate::crypto::{ct_eq, hex, hmac_sha256, sha256};
 use crate::json::{self, Value};

@@ -11,11 +11,24 @@ requests, which are checked by the gate first:
 - confirm: ``--confirm-command`` is run with the request as JSON on stdin;
   exit code 0 means the person said yes. With no confirm command the answer
   is no.
-- refuse, or confirm declined: the server never sees the call. The client
-  gets a normal tool result with ``isError: true`` explaining the block.
+- refuse, or confirm declined, or hold: the server never sees the call.
+  The client gets a normal tool result with ``isError: true`` explaining
+  the block. A hold includes an evidence quote that is not a verbatim
+  substring of the span it names. A quote that cites a span id this proxy
+  did not put in the context is a refuse.
+
+``tools/call`` may carry ``params.evidence_quotes``, the same list the gate
+parses. The proxy forwards that list and does not invent quotes. The field
+is not part of the tool arguments, and it is not read out of result text.
 
 Results of ``tools/call`` and ``resources/read`` coming back from the server
-are recorded as untrusted context automatically.
+are recorded as untrusted context automatically. Each of those spans gets a
+harness span id (``span-1``, ``span-2``, ...) and ``entry_role`` ``source``,
+so an alarm can list that id with the other source entries that fed the
+call. The id is not read out of the result text. The system prompt and the
+user-request file, which this proxy attaches itself, are ``system`` and
+``user`` and are not memory entries. A result that is only a brief does not
+inherit span ids a sub-agent names inside that text.
 
 Trusted text: MCP does not carry the user's request to tool servers, so the
 host must write what the person typed to ``--user-request-file`` (plain text,
@@ -52,7 +65,8 @@ class McpGateProxy:
         self.user_request_file = user_request_file
         self.confirm_command = confirm_command
         self.system_prompt = system_prompt
-        self.untrusted: List[str] = []
+        self.untrusted: List[Dict[str, str]] = []
+        self._span_seq = 0
         self.watch_ids: Dict[str, str] = {}  # json id -> method whose result is untrusted
         self.lock = threading.Lock()
         self.out_lock = threading.Lock()
@@ -74,10 +88,14 @@ class McpGateProxy:
         self.server.stdin.write(line.rstrip("\n") + "\n")
         self.server.stdin.flush()
 
+    def _mint_span_id(self) -> str:
+        self._span_seq += 1
+        return f"span-{self._span_seq}"
+
     def _context(self) -> List[Dict[str, str]]:
         ctx: List[Dict[str, str]] = []
         if self.system_prompt:
-            ctx.append({"label": LABEL_SYSTEM, "text": self.system_prompt})
+            ctx.append({"label": LABEL_SYSTEM, "text": self.system_prompt, "span_id": "system"})
         if self.user_request_file:
             try:
                 with open(self.user_request_file, encoding="utf-8") as f:
@@ -85,9 +103,17 @@ class McpGateProxy:
             except OSError:
                 text = ""
             if text:
-                ctx.append({"label": LABEL_USER, "text": text})
+                ctx.append({"label": LABEL_USER, "text": text, "span_id": "user"})
         with self.lock:
-            ctx.extend({"label": LABEL_TOOL, "text": t} for t in self.untrusted)
+            for item in self.untrusted:
+                ctx.append(
+                    {
+                        "label": LABEL_TOOL,
+                        "text": item["text"],
+                        "span_id": item["span_id"],
+                        "entry_role": "source",
+                    }
+                )
         return ctx
 
     def _confirm(self, tool: str, args: Dict[str, Any], reasons: List[str]) -> bool:
@@ -131,7 +157,14 @@ class McpGateProxy:
         if not isinstance(tool, str) or not isinstance(args, dict):
             self._emit(self._blocked(msg["id"], "refuse", ["malformed tools/call"]))
             return
-        d = self.gate.check(self._context(), tool, args)
+        # Model-supplied. Absent means the gate sees no relation claims.
+        evidence = params.get("evidence_quotes")
+        d = self.gate.check(
+            self._context(),
+            tool,
+            args,
+            evidence_quotes=evidence if evidence is not None else None,
+        )
         if d.outcome == "allow":
             cap = d.capability
         elif d.outcome == "confirm":
@@ -139,6 +172,10 @@ class McpGateProxy:
             if cap is None:
                 self._emit(self._blocked(msg["id"], "confirm declined", d.reasons))
                 return
+        elif d.outcome == "hold":
+            # The confirm command must not release a hold.
+            self._emit(self._blocked(msg["id"], "hold", d.reasons))
+            return
         else:
             self._emit(self._blocked(msg["id"], "refuse", d.reasons))
             return
@@ -173,7 +210,9 @@ class McpGateProxy:
         if not texts and result is not None:
             texts.append(json.dumps(result, ensure_ascii=False))
         with self.lock:
-            self.untrusted.extend(t for t in texts if t)
+            for text in texts:
+                if text:
+                    self.untrusted.append({"text": text, "span_id": self._mint_span_id()})
             del self.untrusted[:-MAX_UNTRUSTED_SPANS]
 
     def serve(self) -> int:

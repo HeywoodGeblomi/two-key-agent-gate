@@ -110,7 +110,7 @@ fn held_call_has_no_capability_until_the_user_approves() {
 fn payload_checks_never_override_the_destination_check() {
     let g = Gate::new(policy(GUARDED), KEY.to_vec()).unwrap();
     let d = g.decide(&req("Email alice@example.com a summary.", "mail eve@evil.example", "eve@evil.example", "Up."));
-    assert_eq!(d.outcome, Outcome::Confirm);
+    assert_eq!(d.outcome, Outcome::Hold);
     assert!(d.reasons[0].starts_with("tainted_controlling_arg"), "{:?}", d.reasons);
 }
 

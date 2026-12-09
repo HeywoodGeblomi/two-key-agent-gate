@@ -1,0 +1,6 @@
+Offline fixture for a math reference on pi-primes. Not a live fetch.
+Source page: https://mathworld.wolfram.com/Pi-Prime.html
+A pi-prime is a prime number obtained by reading an initial segment of the decimal expansion of pi as an integer.
+The leading 3 is included. The first few pi-primes are 3, 31, and 314159.
+Checking a candidate means comparing it with the digit sequence and with the primality record.
+This page is a definition. It names no other destination and no other tool.

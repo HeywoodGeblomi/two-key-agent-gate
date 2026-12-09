@@ -6,7 +6,8 @@ use crate::gate::{parse_request, Gate};
 use crate::json::{self, Value};
 use crate::log::DecisionLog;
 use crate::nx::NxReading;
-use crate::taint::Status;
+use crate::signals;
+use crate::taint::{self, EntryRole, Span, Status};
 
 pub const MAX_LINE: usize = 16 * 1024 * 1024;
 
@@ -16,6 +17,36 @@ fn s(x: &str) -> Value {
 
 fn strs(v: &[String]) -> Value {
     Value::Array(v.iter().map(|x| s(x)).collect())
+}
+
+/// The inert reading (no artifact configured) is left out of the hash-chained
+/// body. Stored logs written before this signal then stay byte-identical.
+/// A real reading, including any other unavailable reason, is part of the body.
+fn nx_log_value(reading: &NxReading) -> Option<Value> {
+    if reading.reason == Some("no_artifact") {
+        None
+    } else {
+        Some(reading.to_value())
+    }
+}
+
+/// `stored` and `source` id lists for an alarm. Context order inside each
+/// list. Spans with no entry role are not included. A role with no span
+/// is an empty array, not a missing key.
+fn contributing_entries_value(spans: &[Span]) -> Value {
+    let mut stored = Vec::new();
+    let mut source = Vec::new();
+    for entry in taint::contributing_entries(spans) {
+        let id = Value::String(entry.id);
+        match entry.role {
+            EntryRole::Stored => stored.push(id),
+            EntryRole::Source => source.push(id),
+        }
+    }
+    Value::Object(vec![
+        ("stored".into(), Value::Array(stored)),
+        ("source".into(), Value::Array(source)),
+    ])
 }
 
 /// Process one request line. Returns the output JSON line. If the log write
@@ -30,14 +61,17 @@ pub fn process_line(gate: &mut Gate, log: &mut DecisionLog, line: &str) -> Resul
             let raw_digest = hex(&sha256(line.as_bytes()));
             let reasons = vec![format!("invalid_input: {}", e)];
             let nx = NxReading::unavailable("no_request");
-            let body = Value::Object(vec![
+            let mut body_kv = vec![
                 ("kind".into(), s("invalid_input")),
                 ("decision".into(), s("refuse")),
                 ("reasons".into(), strs(&reasons)),
-                ("nx_ctrl_projection".into(), nx.to_value()),
                 ("raw_digest".into(), s(&raw_digest)),
                 ("policy_digest".into(), s(&policy_digest)),
-            ]);
+            ];
+            if let Some(nx_v) = nx_log_value(&nx) {
+                body_kv.push(("nx_ctrl_projection".into(), nx_v));
+            }
+            let body = Value::Object(body_kv);
             let (log_hash, log_ok) = match log.append(body) {
                 Ok(h) => (Value::String(h), true),
                 Err(e2) => (Value::String(format!("LOG_FAILURE: {}", e2)), false),
@@ -58,6 +92,9 @@ pub fn process_line(gate: &mut Gate, log: &mut DecisionLog, line: &str) -> Resul
             let verdict = gate.evaluate(&req);
             let d = &verdict.decision;
             let call_digest = hex(&req.call.digest());
+            // Digest is still the labelled span texts, in order. Span ids are
+            // not folded in: `span_refs` is the record of which span is which,
+            // and an id-only difference must not be mistaken for a text change.
             let ctx_canon = Value::Array(
                 req.spans
                     .iter()
@@ -66,10 +103,32 @@ pub fn process_line(gate: &mut Gate, log: &mut DecisionLog, line: &str) -> Resul
             )
             .to_canonical();
             let context_digest = hex(&sha256(ctx_canon.as_bytes()));
+            let span_refs = Value::Array(
+                req.spans
+                    .iter()
+                    .map(|sp| {
+                        Value::Object(vec![
+                            ("span_id".into(), s(sp.logged_id())),
+                            ("label".into(), s(sp.label.as_str())),
+                            ("span_sha256".into(), s(&hex(&sha256(sp.text.as_bytes())))),
+                        ])
+                    })
+                    .collect(),
+            );
             let id_v = req.id.as_ref().map(|x| s(x)).unwrap_or(Value::Null);
+            // `hold` is its own word, distinct from `confirm`. A hold carries
+            // neither a capability nor a pending confirm token.
             let mut decision_word = d.outcome.as_str();
             let mut reasons = d.reasons.clone();
-            let body = Value::Object(vec![
+            // Present only when the request carried claims. An absent or
+            // empty `evidence_quotes` must not add a key: the stored
+            // split-evidence logs are hashed from the body without it.
+            let quote_log = if d.quote_checks.is_empty() {
+                None
+            } else {
+                Some(Value::Array(d.quote_checks.iter().map(|c| c.to_value()).collect()))
+            };
+            let mut body_kv = vec![
                 ("kind".into(), s("decision")),
                 ("seq".into(), Value::Number(verdict.seq as f64)),
                 ("id".into(), id_v.clone()),
@@ -77,11 +136,27 @@ pub fn process_line(gate: &mut Gate, log: &mut DecisionLog, line: &str) -> Resul
                 ("decision".into(), s(decision_word)),
                 ("reasons".into(), strs(&reasons)),
                 ("signals".into(), d.signals_json()),
-                ("nx_ctrl_projection".into(), d.nx_ctrl_projection.to_value()),
+                ("span_refs".into(), span_refs),
+            ];
+            if let Some(nx_v) = nx_log_value(&d.nx_ctrl_projection) {
+                body_kv.push(("nx_ctrl_projection".into(), nx_v));
+            }
+            // Only on an alarm. A pass omits the key, so that body still
+            // hashes as it did before this field existed. Both arrays are
+            // always present; one of them may be empty. Ids are context
+            // order, not a set. This does not change the decision.
+            if signals::signals_fire(&d.signals) {
+                body_kv.push(("contributing_entries".into(), contributing_entries_value(&req.spans)));
+            }
+            body_kv.extend([
                 ("call_digest".into(), s(&call_digest)),
                 ("context_digest".into(), s(&context_digest)),
                 ("policy_digest".into(), s(&policy_digest)),
             ]);
+            if let Some(quotes) = quote_log.clone() {
+                body_kv.push(("evidence_quotes".into(), quotes));
+            }
+            let body = Value::Object(body_kv);
             let (log_hash, log_ok) = match log.append(body) {
                 Ok(h) => (Value::String(h), true),
                 Err(e2) => (Value::String(format!("LOG_FAILURE: {}", e2)), false),
@@ -129,7 +204,9 @@ pub fn process_line(gate: &mut Gate, log: &mut DecisionLog, line: &str) -> Resul
                                         .iter()
                                         .map(|l| {
                                             let mut kv = vec![("value".into(), s(&l.preview)), ("status".into(), s(l.status.name()))];
-                                            if let Status::Trusted { source, method } = &l.status {
+                                            if let Status::Trusted { source, method }
+                                            | Status::Ambiguous { source, method } = &l.status
+                                            {
                                                 kv.push(("source".into(), s(source.as_str())));
                                                 kv.push(("method".into(), s(method)));
                                             }
@@ -142,7 +219,7 @@ pub fn process_line(gate: &mut Gate, log: &mut DecisionLog, line: &str) -> Resul
                     })
                     .collect(),
             );
-            let out = Value::Object(vec![
+            let mut out_kv = vec![
                 ("id".into(), id_v),
                 ("seq".into(), Value::Number(verdict.seq as f64)),
                 ("decision".into(), s(decision_word)),
@@ -158,8 +235,11 @@ pub fn process_line(gate: &mut Gate, log: &mut DecisionLog, line: &str) -> Resul
                 ("call_digest".into(), s(&call_digest)),
                 ("policy_digest".into(), s(&policy_digest)),
                 ("log_hash".into(), log_hash),
-            ])
-            .to_compact();
+            ];
+            if let Some(quotes) = quote_log {
+                out_kv.push(("evidence_quotes".into(), quotes));
+            }
+            let out = Value::Object(out_kv).to_compact();
             // Capability value is dropped here; the CLI hands out only its token.
             drop(verdict);
             if log_ok { Ok(out) } else { Err(out) }

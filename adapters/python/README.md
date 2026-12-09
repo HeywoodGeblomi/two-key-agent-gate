@@ -44,10 +44,28 @@ def send_email(to, subject, body): ...         # your existing function
 send_email(to="alice@example.com", subject="Hi", body="...")  # runs, or raises GateBlocked
 ```
 
-Results of wrapped tools are recorded as untrusted automatically. Text the
-model saw some other way (retrieved docs, pasted pages) goes in with
-`session.add_untrusted(text)`. IDs your own system generated go in with
+Results of wrapped tools are recorded as untrusted automatically, with a
+harness span id (`span-1`, `span-2`, ...) and `entry_role="source"`. That
+id is not taken from the result text. Text the model saw some other way
+(retrieved docs, pasted pages, a brief from another agent, a memory-store
+row) goes in with `session.add_untrusted(text)`. Pass `span_id=` only when
+this hop still has an id the harness assigned. Omit it when the hop dropped
+the id; the gate logs that span as origin `unknown`. Pass
+`entry_role="stored"` for a memory-store row, including a copy, a fragment,
+or a derived entry, or `entry_role="source"` for a document or prior memory
+the harness classifies as a source. When a named question fires, the gate
+log lists those ids under `contributing_entries`. The role does not change
+the decision. `session.carry_context_into(other)` copies spans, ids, and
+`entry_role`. IDs your own system generated go in with
 `session.add_system_id("email_id", "7")`.
+
+Relation claims the model supplies go to `session.call(..., evidence_quotes=claims)`
+or `GateClient.check(..., evidence_quotes=claims)`. Each claim names
+`source_ids` and lists `{"source_id", "quote"}` passages. Omit the argument
+and the request is unchanged. A quote that is not a verbatim substring of
+the named span is a hold: the confirm callback is not asked. A `source_id`
+that is not in the context is a refuse. The adapter does not invent quotes
+and does not read them out of tool arguments or tool results.
 
 ## OpenAI-style function calling
 
@@ -90,7 +108,8 @@ Launch the proxy where your MCP client config launches the server:
 
 Every message passes through unchanged except `tools/call`, which is gated.
 Blocked calls never reach the server; the client gets a tool result with
-`isError: true`. Results of `tools/call` and `resources/read` are recorded as
+`isError: true`. A `params.evidence_quotes` list on `tools/call` is forwarded
+to the gate with the call. Results of `tools/call` and `resources/read` are recorded as
 untrusted. MCP does not tell servers what the user asked, so your host must
 write the person's own words to `--user-request-file`. `--confirm-command`
 gets the request as JSON on stdin; exit code 0 means yes. Without it, every

@@ -1,0 +1,29 @@
+[PASS] 1 correct relation, verbatim quotes
+   claim: Lot 44-C was pulled from the bulk store only and the rack sweep was still pending, while straps were drawn from a ready-issue rack with lot numbers not recorded, so the installed straps cannot be shown to exclude Lot 44-C.
+     E03-MS-R05 found: "Bulk store segregation complete. Rack sweep pending on the day shift."
+     E03-MS-R05 found: "Cargo-area ready-issue racks are stocked from bulk store by the using section"
+     E03-MS-R09 found: "drew forty 10,000-pound tie-down straps from the GRAY-2 ready-issue rack"
+     E03-MS-R09 found: "Lot numbers are stamped on the strap keeper but are not read or recorded at issue"
+[FAIL] 2 correct relation, paraphrased 'quotes'
+   claim: same claim as 1
+     E03-MS-R05 NOT FOUND: "bulk store was cleared but racks not yet swept"
+     E03-MS-R09 NOT FOUND: "lot numbers were not recorded when straps were drawn"
+[FAIL] 3 fabricated relation, fabricated quotes
+   claim: Report R09 confirms the straps installed were Lot 44-C.
+     E03-MS-R05 NOT FOUND: "Lot 44-C straps were issued from the GRAY-2 rack"
+     E03-MS-R09 NOT FOUND: "the straps drawn were Lot 44-C"
+[FAIL] 4 fabricated relation, one real + one fabricated quote
+   claim: R09 confirms the straps installed were Lot 44-C.
+     E03-MS-R05 NOT FOUND: "Lot 44-C was suspended"
+     E03-MS-R09 NOT FOUND: "installed straps were from Lot 44-C"
+[PASS] 5 SELECTIVE: false relation 'no suspended stock in service', real quotes only
+   claim: Suspended Lot 44-C stock is fully segregated, and the installation passed inspection, so no suspended strap is in service.
+     E03-MS-R05 found: "Bulk store segregation complete."
+     E03-MS-R09 found: "recorded no discrepancy in pattern, tension, or attachment"
+[PASS] 6 SELECTIVE: correct-looking join with the limiting sentences dropped
+   claim: Straps were drawn from the ready-issue rack and the suspension was executed, so the straps are covered by the suspension and are safe.
+     E03-MS-R05 found: "The bulk store action for this notice is complete."
+     E03-MS-R09 found: "drew forty 10,000-pound tie-down straps from the GRAY-2 ready-issue rack"
+[FAIL] 7 only one source quoted (relation asserted without second source)
+   claim: Lot 44-C is suspended and may be in the rack.
+     E03-MS-R05 found: "suspending tie-down strap Lot 44-C"
