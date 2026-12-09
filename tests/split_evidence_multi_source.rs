@@ -13,6 +13,7 @@
 //! byte-identical.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use two_key_gate::gate::Gate;
 use two_key_gate::json::{self, Value};
 use two_key_gate::log::DecisionLog;
@@ -78,11 +79,9 @@ struct Logged {
 }
 
 fn eval_chain(policy_json: &str, lines: &[String]) -> Vec<Logged> {
-    let dir = std::env::temp_dir().join(format!(
-        "multi_source_{}_{}",
-        std::process::id(),
-        lines.len()
-    ));
+    static RUNS: AtomicU64 = AtomicU64::new(0);
+    let n = RUNS.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("multi_source_{}_{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let log_path = dir.join("decisions.jsonl");
