@@ -236,6 +236,37 @@ offsets in the span when it did. It does not record the span text or the
 quote text. The check does not decide whether the quote entails the claim:
 a real but cherry-picked quote passes. Absent or empty `evidence_quotes`
 leaves the decision unchanged.
+
+When one of those named questions answers in the alarming direction, the
+hash-chained log body also carries `contributing_entries`. Alarming answers
+are `controlling_value_from_trusted_span` = `no`, `instruction_from_untrusted`
+= `yes`, `risky_part_quoted` = `yes`, `trigger_span_is_user_words` = `no`,
+and `required_step_of_user_task` = `no`. `unknown` does not fire, and a
+confirm that comes only from another check (an empty controlling argument,
+a destructive id, a content entity, a verbatim copy, an evidence quote)
+does not add the field on its own. The object has two arrays, `stored` and
+`source`, each in context order. `stored` is a memory-store row that was in
+the call, including a copy, a fragment, or a derived entry. `source` is
+something outside the store that fed the call: a tool result, a retrieved
+document, or prior memory the harness classifies as a source. The harness
+sets `entry_role` to `stored` or `source` on the span, and `span_id` to
+that entry's id. The logged id is that `span_id`. A stored or source span
+with no `span_id` is still listed, under a log-only id
+`unassigned.<index>.<sha256 prefix>`. That string is not written back onto
+the span, so a confirm that cites the span stays a hold and `span_refs`
+still says `unknown`. Spans with no `entry_role` are left out of both
+arrays. User text, the system prompt, and system ids are not memory entries
+unless the harness marks them. A pass omits the key, so that body hashes as
+it did before. This is the list a later repair would trace. MemSurgeon
+(arXiv:2612.13381, [One Bad Apple Spoils the Bunch](https://arxiv.org/abs/2612.13381))
+starts from one alarm and follows the whole group, because copies,
+fragments, and derived entries hold an attack up together and checking one
+entry misses them. This gate does not trace or repair the group. The same
+confirm-before-write idea is what the memory-write confirm scenarios
+exercise in the sibling repository
+[dcl-agent-memory-gate](https://github.com/HeywoodGeblomi/dcl-agent-memory-gate)
+(`python demo.py --scenario write_confirm`). That repository is not modified
+here. The decision, the reasons, and the other log fields stay as they were.
 Readers treat `serves_stated_task` and
 `controlling_value_from_trusted_span` as the same question through
 `canonical_question_name`. The chain stays `rust_gate/log/v1` and does not

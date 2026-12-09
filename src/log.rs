@@ -27,9 +27,15 @@
 //! `source_id`, `matched`, and, on a match, `quote_start` and `quote_end`
 //! (char offsets into that span). It does not include the span text or the
 //! quote text. The key is omitted when the request had no claims, so those
-//! entries hash as they did before the field existed. Adding those fields
-//! changes the canonical body, and therefore the hash, of entries written
-//! after the change. Verification still hashes the stored body; it does not
+//! entries hash as they did before the field existed. When a named question
+//! answers in the alarming direction, `body.contributing_entries` lists the
+//! ids of every stored memory entry and every source entry that fed the
+//! call, under `stored` and `source`, in context order. The id is the
+//! harness `span_id`, or a log-only `unassigned.<index>.<sha256 prefix>`
+//! when that span had none. That prefix is not written back as a span id.
+//! The key is omitted when no named question fired, so a pass hashes as
+//! before. Adding the field changes the hash of alarm entries written after
+//! the change. Verification still hashes the stored body; it does not
 //! rewrite it.
 
 use crate::crypto::{ct_eq, hex, hmac_sha256, sha256};

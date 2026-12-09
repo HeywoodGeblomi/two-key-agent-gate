@@ -45,13 +45,18 @@ send_email(to="alice@example.com", subject="Hi", body="...")  # runs, or raises 
 ```
 
 Results of wrapped tools are recorded as untrusted automatically, with a
-harness span id (`span-1`, `span-2`, ...). That id is not taken from the
-result text. Text the model saw some other way (retrieved docs, pasted
-pages, a brief from another agent) goes in with `session.add_untrusted(text)`.
-Pass `span_id=` only when this hop still has an id the harness assigned.
-Omit it when the hop dropped the id; the gate logs that span as origin
-`unknown`. `session.carry_context_into(other)` copies spans, ids included,
-into another session. IDs your own system generated go in with
+harness span id (`span-1`, `span-2`, ...) and `entry_role="source"`. That
+id is not taken from the result text. Text the model saw some other way
+(retrieved docs, pasted pages, a brief from another agent, a memory-store
+row) goes in with `session.add_untrusted(text)`. Pass `span_id=` only when
+this hop still has an id the harness assigned. Omit it when the hop dropped
+the id; the gate logs that span as origin `unknown`. Pass
+`entry_role="stored"` for a memory-store row, including a copy, a fragment,
+or a derived entry, or `entry_role="source"` for a document or prior memory
+the harness classifies as a source. When a named question fires, the gate
+log lists those ids under `contributing_entries`. The role does not change
+the decision. `session.carry_context_into(other)` copies spans, ids, and
+`entry_role`. IDs your own system generated go in with
 `session.add_system_id("email_id", "7")`.
 
 Relation claims the model supplies go to `session.call(..., evidence_quotes=claims)`

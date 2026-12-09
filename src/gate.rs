@@ -40,7 +40,7 @@ use crate::crypto::{ct_eq, hex, hmac_sha256, sha256, unhex};
 use crate::json::{self, Value};
 use crate::policy::{valid_name, Policy};
 use crate::signals::{self, ProvenanceEffect, ProvenanceReading};
-use crate::taint::{classify_id, classify_value, extract_entities, leaf, scalar_strings, Context, Label, Leaf, Span, Status, UNKNOWN_SPAN_ORIGIN};
+use crate::taint::{classify_id, classify_value, extract_entities, leaf, scalar_strings, Context, EntryRole, Label, Leaf, Span, Status, UNKNOWN_SPAN_ORIGIN};
 use std::collections::BTreeSet;
 
 pub const MAX_SPANS: usize = 10_000;
@@ -143,7 +143,7 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
     for (i, s) in ctx.iter().enumerate() {
         let so = s.as_object().ok_or_else(|| format!("context[{}] must be an object", i))?;
         for (k, _) in so {
-            if k != "label" && k != "text" && k != "kind" && k != "span_id" {
+            if k != "label" && k != "text" && k != "kind" && k != "span_id" && k != "entry_role" {
                 return Err(format!("context[{}] has unknown field {}", i, json::quote(k)));
             }
         }
@@ -175,7 +175,16 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
                 return Err(format!("context[{}].span_id {} duplicates an earlier span", i, json::quote(id)));
             }
         }
-        spans.push(Span { label, text: text.to_string(), kind, span_id });
+        // Optional. Marks a memory-store row or a source that fed this call.
+        // It is not read for taint or for the trigger match.
+        let entry_role = match s.get("entry_role") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(role)) => Some(EntryRole::parse(role).ok_or_else(|| {
+                format!("context[{}].entry_role {} is not stored or source", i, json::quote(role))
+            })?),
+            Some(_) => return Err(format!("context[{}].entry_role is not a string", i)),
+        };
+        spans.push(Span { label, text: text.to_string(), kind, span_id, entry_role });
     }
     let call = v.get("call").and_then(|c| c.as_object()).ok_or("call must be an object")?;
     for (k, _) in call {

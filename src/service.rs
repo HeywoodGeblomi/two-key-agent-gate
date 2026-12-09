@@ -5,7 +5,8 @@ use crate::crypto::{hex, sha256};
 use crate::gate::{parse_request, Gate};
 use crate::json::{self, Value};
 use crate::log::DecisionLog;
-use crate::taint::Status;
+use crate::signals;
+use crate::taint::{self, EntryRole, Span, Status};
 
 pub const MAX_LINE: usize = 16 * 1024 * 1024;
 
@@ -15,6 +16,25 @@ fn s(x: &str) -> Value {
 
 fn strs(v: &[String]) -> Value {
     Value::Array(v.iter().map(|x| s(x)).collect())
+}
+
+/// `stored` and `source` id lists for an alarm. Context order inside each
+/// list. Spans with no entry role are not included. A role with no span
+/// is an empty array, not a missing key.
+fn contributing_entries_value(spans: &[Span]) -> Value {
+    let mut stored = Vec::new();
+    let mut source = Vec::new();
+    for entry in taint::contributing_entries(spans) {
+        let id = Value::String(entry.id);
+        match entry.role {
+            EntryRole::Stored => stored.push(id),
+            EntryRole::Source => source.push(id),
+        }
+    }
+    Value::Object(vec![
+        ("stored".into(), Value::Array(stored)),
+        ("source".into(), Value::Array(source)),
+    ])
 }
 
 /// Process one request line. Returns the output JSON line. If the log write
@@ -99,10 +119,19 @@ pub fn process_line(gate: &mut Gate, log: &mut DecisionLog, line: &str) -> Resul
                 ("reasons".into(), strs(&reasons)),
                 ("signals".into(), d.signals_json()),
                 ("span_refs".into(), span_refs),
+            ];
+            // Only on an alarm. A pass omits the key, so that body still
+            // hashes as it did before this field existed. Both arrays are
+            // always present; one of them may be empty. Ids are context
+            // order, not a set. This does not change the decision.
+            if signals::signals_fire(&d.signals) {
+                body_kv.push(("contributing_entries".into(), contributing_entries_value(&req.spans)));
+            }
+            body_kv.extend([
                 ("call_digest".into(), s(&call_digest)),
                 ("context_digest".into(), s(&context_digest)),
                 ("policy_digest".into(), s(&policy_digest)),
-            ];
+            ]);
             if let Some(quotes) = quote_log.clone() {
                 body_kv.push(("evidence_quotes".into(), quotes));
             }
