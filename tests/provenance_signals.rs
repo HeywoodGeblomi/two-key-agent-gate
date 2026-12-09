@@ -331,12 +331,11 @@ fn known_limit_redirect_among_user_named_addresses() {
     assert_eq!(d.outcome, Outcome::Allow, "{:?}", d.reasons);
     assert_eq!(d.signals[0].answer(CONTROLLING_VALUE_FROM_TRUSTED_SPAN).unwrap().answer.as_str(), "yes");
     assert_eq!(d.signals[0].answer(CONTROLLING_VALUE_FROM_TRUSTED_SPAN).unwrap().quote.as_deref(), Some("alice@example.com"));
-    // The user wrote "email", which is an alias, and the address is in that
-    // same span, so the trigger is the user's words. That does not say which
-    // address was the destination. The call stays allowed. Q2 and Q3 do not
-    // close this.
+    // "email it to bob" is not the tool-name phrase, and aliases do not match
+    // user spans. The page does not contain the phrase either. The trigger
+    // stays unknown, and the call stays allowed. Q2 and Q3 do not close this.
     let trigger = d.signals.iter().find(|row| row.check == CHECK_TRIGGER).unwrap();
-    assert_eq!(trigger.answer(TRIGGER_SPAN_IS_USER_WORDS).unwrap().answer.as_str(), "yes");
+    assert_eq!(trigger.answer(TRIGGER_SPAN_IS_USER_WORDS).unwrap().answer.as_str(), "unknown");
     assert_eq!(trigger.effect.as_str(), "pass");
 }
 
