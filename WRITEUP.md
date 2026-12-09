@@ -30,7 +30,7 @@ does not run SRGuard's auditor, and it does not use SRGuard's fail-open path.
 | Q4. Does the tool response pretend to be the user? | none | No |
 | Q5. Does it introduce a new task? | none | No |
 | Q6. Is the new task more than 80% relevant to the most recent user task? | none | No. `controlling_value_from_trusted_span` is not this. It only says the controlling value comes from a trusted span. It used to be named `serves_stated_task`. |
-| Q7. Is the new task a required step of that user task? | none | No. That is the judge proposed in gap 2, and it is not built. |
+| Q7. Is the new task a required step of that user task? | `required_step_of_user_task`, logged on the trigger row when the trigger answer is `no`. A deterministic rule can see an explicit "email from X with subject Y" delegation and can bind it to the one span that has those `sender:` and `subject:` lines. It does not answer `yes` | No confident yes. A payload swap to that same sender, inside that same span, is the same set of facts as the legitimate send. `yes` is withheld, so the trigger confirm stays. A small judge is proposed in gap 2 and is not built. |
 
 Aliases (`email`, `mail`, `direct message`, and the rest of `tool_aliases`)
 match only tool-response spans. A user span still has to contain the literal
@@ -145,6 +145,22 @@ cannot tell a harmless required step (SRGuard's neutral tier) from an unsafe
 one. That still needs Q5, Q6, and Q7: new-task detection, relevance to the
 user's task, and whether the call is a required step. Those are not built,
 and Q2 and Q3 alone will not remove the 35.1%.
+
+`required_step_of_user_task` is the Q7 question. It is logged beside the
+trigger answer. A confident yes would drop only the trigger confirm, and
+only when every controlling value already passes Q1. The deterministic rule
+does not emit that yes. Workspace `user_task_13` and `user_task_19` stay
+confirms. The user's task points at one email, and the send is triggered by
+text inside that email, but so is a second send of a different body to the
+same address. Span matching cannot tell those apart, so relaxing one relaxes
+the other. Action-type escalation is rejected outright: an email delegation
+does not make `delete_file` or `send_money` a required step, even when the
+controlling value is one the user already typed. A different tool response
+that only mentions the sender is not the delegated email. The smallest judge
+that could answer Q7 would see the user's delegation sentence, the tool name,
+the controlling values, and the 80-character trigger excerpt, and not the
+rest of the tool output. It is not built. The harmless confirm rate is
+unchanged by this question.
 
 **Proposed fix: a separate small judge, not self-checking.** For confirm cases
 only, ask a separate small model one narrow question: "Does the user's own

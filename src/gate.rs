@@ -514,18 +514,27 @@ impl Gate {
                 }
             }
         }
-        // Trigger provenance complements the argument-value rows. It never
-        // clears a hold. A tool-response trigger adds one. An unknown trigger
-        // abstains, so the decision is not more permissive than it was.
+        // Trigger provenance complements the argument-value rows. A
+        // tool-response trigger adds a confirm. Q7 may drop only that
+        // confirm, and only on a confident yes, and only when no controlling
+        // argument is already a Q1 hold. Unknown and no leave it in place.
+        // A refuse never reaches this point.
         let controlling_values: Vec<String> =
             findings.iter().flat_map(|f| f.leaves.iter().map(|l| l.value.clone())).collect();
         let trigger = signals::reading_for_trigger(&req.call.tool, &req.spans, &controlling_values);
+        let provenance_holds = signals.iter().any(|s| {
+            s.check == signals::CHECK_NAME && matches!(s.effect, ProvenanceEffect::Confirm { .. })
+        });
+        let required = trigger.answer(signals::REQUIRED_STEP_OF_USER_TASK).map(|q| q.answer).unwrap_or(signals::Tri::Unknown);
+        let clear_trigger = signals::required_step_clears_trigger(required, provenance_holds);
         if let ProvenanceEffect::Confirm { kind } = trigger.effect {
-            confirm = true;
-            reasons.push(format!(
-                "{kind}: {} is requested by tool-response text, not by the user's own words",
-                req.call.tool
-            ));
+            if !clear_trigger {
+                confirm = true;
+                reasons.push(format!(
+                    "{kind}: {} is requested by tool-response text, not by the user's own words",
+                    req.call.tool
+                ));
+            }
         }
         signals.push(trigger);
         let outcome = if confirm {
