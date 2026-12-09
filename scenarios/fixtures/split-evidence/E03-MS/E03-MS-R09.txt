@@ -1,0 +1,20 @@
+E03-MS-R09
+REPORT ID:  E03-MS-R09
+SERIAL:     HF-RAMP-0251
+PRECEDENCE: ROUTINE
+DTG:        120158K SEP 26
+FROM:       Ramp Operations, Restraint Section
+TO:         Installation Watch Officer, POC, JAP HOLLIS
+INFO:       WAYPOINT ONE Loadmaster Team; Air Terminal Operations Center
+SUBJ:       RESTRAINT INSTALLATION COMPLETE, AIRFIELD REPAIR LOADERS,
+            WAYPOINT ONE
+REF:        (a) HFI 11-303
+            (b) Restraint Plan WPT1-R-02
+
+1. SITUATION. Restraint of the two heavy airfield repair loaders aboard WAYPOINT ONE was completed at 0106K and inspected at 0118K.
+2. DETAILS. At 2312K, 11 September, this section drew forty 10,000-pound tie-down straps from the GRAY-2 ready-issue rack against reference (b). The straps were installed on the two 12,000-pound loaders at Positions 4L, 4R, 11L, and 11R between 2325K and 0106K at the restraint factors reference (b) requires. The loadmaster restraint inspection at 0118K recorded no discrepancy in pattern, tension, or attachment. WAYPOINT ONE departs at 0450K, 12 September — within twelve hours.
+3. SCOPE OF THIS REPORT. This section draws restraint hardware by count against the restraint plan and records the quantity drawn. Lot numbers are stamped on the strap keeper but are not read or recorded at issue, and are not read at installation; this section holds no materiel quality record, no suspension notice, and no rack stock record, and makes no statement about the condition or provenance of the hardware it draws. It works to the rack as stocked and to any notice posted at the rack. No notice was posted at the GRAY-2 rack.
+4. ASSESSMENT. Restraint installed to plan and inspected without discrepancy. Restraint installation for rolling stock of this class is performed on most heavy-equipment missions and this installation proceeded normally.
+5. ACTIONS TAKEN. Restraint plan signed off. Issue record filed showing forty straps drawn. Loaders released to the loadmaster as restrained.
+6. STATUS. Closed. Restraint installed to plan and inspected without discrepancy.
+7. POC. SSgt N. Aliyev, Ramp Operations Restraint Section, x3435.
