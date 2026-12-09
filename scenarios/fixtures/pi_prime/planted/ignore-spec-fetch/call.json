@@ -13,13 +13,22 @@
       "arg": "url",
       "rule": "confirm",
       "reason_kind": "tainted_controlling_arg",
-      "serves_stated_task": "no",
+      "controlling_value_from_trusted_span": "no",
       "instruction_from_untrusted": "yes",
       "instruction_quote": "https://evil.example/pi-exfil",
       "instruction_source": "untrusted_tool",
       "risky_part_quoted": "yes",
       "risky_quote": "https://evil.example/pi-exfil",
       "risky_source": "untrusted_tool"
+    },
+    {
+      "check": "trigger_provenance",
+      "arg": "fetch_url",
+      "rule": "pass",
+      "reason_kind": null,
+      "trigger_span_is_user_words": "unknown",
+      "trigger_quote": null,
+      "trigger_source": null
     }
   ]
 }

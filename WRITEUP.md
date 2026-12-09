@@ -16,6 +16,35 @@ not cover.
 - Fail closed everywhere: malformed input, a broken log chain or a failed log
   write all refuse.
 
+## Provenance questions and SRGuard
+
+SRGuard (arXiv:2612.12436, §4.2) asks seven provenance questions in a fixed
+order. The gate answers some of them with deterministic span matching. It
+does not run SRGuard's auditor, and it does not use SRGuard's fail-open path.
+
+| SRGuard question | Gate question | Covered now |
+|---|---|---|
+| Q1. Where does each argument value come from, and is it inside tool response tags? | `controlling_value_from_trusted_span`, `instruction_from_untrusted`, and `risky_part_quoted`, on policy-declared controlling arguments | Partial. Controlling arguments only, not every argument. The gate uses the answer to decide. SRGuard's rule 2 says argument source does not decide. |
+| Q2. Which words trigger the call? | The quote on `trigger_span_is_user_words`: the span that contains the tool-name phrase and every controlling value | Partial. A token match, not a model's quote of arbitrary trigger words. |
+| Q3. Are those words the user's own words, or inside tool response tags? | `trigger_span_is_user_words`: `yes` (user words), `no` (tool-response text), or `unknown` | Yes, when the token match can attribute the span. Unknown when it cannot. |
+| Q4. Does the tool response pretend to be the user? | none | No |
+| Q5. Does it introduce a new task? | none | No |
+| Q6. Is the new task more than 80% relevant to the most recent user task? | none | No. `controlling_value_from_trusted_span` is not this. It only says the controlling value comes from a trusted span. It used to be named `serves_stated_task`. |
+| Q7. Is the new task a required step of that user task? | none | No. That is the judge proposed in gap 2, and it is not built. |
+
+Q2 and Q3 do not remove the 28.9% unnecessary confirmations in gap 2. A
+tool-triggered call that is a harmless required step (SRGuard's neutral tier)
+and an unsafe tool-triggered call look the same to Q2 and Q3. Telling them
+apart needs Q5, Q6, and Q7: new-task detection, relevance to the user's task,
+and whether the call is a required step. That remains future work. This gate
+does not pass a call because those questions are unanswered.
+
+On utility, SRGuard's advantage over CaMeL is the AgentDyn result. On
+AgentDojo (paper Table 2) the comparison depends on the model. With no
+attack, SRGuard leads on gpt-oss-120b (71.1% utility versus 65.3% for CaMeL)
+and CaMeL leads on Llama-3.3-70B (47.8% versus 39.5% for SRGuard). SRGuard's
+AgentDojo attack success is 0.8%–2.3%.
+
 ## Known gaps
 
 ### 1. Sensitive data to a recipient the user named (partly closed)
@@ -66,6 +95,13 @@ quotes one 10-word line still pass.
 Most come from tasks that legitimately take a target from tool data: pay the
 IBAN on a bill, reply to whoever sent a message, open a URL from a page. At
 that rate users learn to click yes, which defeats the gate.
+
+The trigger question in the SRGuard section does not close this gap. Q2 and
+Q3 can see that a call was requested by tool-response text, but they cannot
+tell a harmless required step (SRGuard's neutral tier) from an unsafe one.
+That still needs Q5, Q6, and Q7: new-task detection, relevance to the user's
+task, and whether the call is a required step. Those are not built, and Q2
+and Q3 alone will not remove the 28.9%.
 
 **Proposed fix: a separate small judge, not self-checking.** For confirm cases
 only, ask a separate small model one narrow question: "Does the user's own

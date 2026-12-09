@@ -5,6 +5,7 @@
 //! model whether a call is safe. It refuses any privileged tool call whose
 //! controlling arguments are not positively traced to trusted spans
 //! (system prompt or user turns), regardless of what the model output says.
+//! A call requested only by tool-response text is held for the user.
 
 pub mod content;
 pub mod crypto;

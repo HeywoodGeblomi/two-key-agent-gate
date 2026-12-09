@@ -1,10 +1,15 @@
-//! Typed questions for one check: controlling-argument provenance.
+//! Typed questions for two checks: controlling-argument provenance, and
+//! trigger provenance.
 //!
 //! PrismGuard (arXiv:2612.06137, "Signals, Not Verdicts") keeps the user's
 //! task intent apart from a source-tagged record, answers several typed
 //! safety questions, and lets a fixed rule table produce the decision.
-//! This module does that for the check that used to be a single
-//! trusted / tainted / unknown bit on controlling arguments.
+//! Controlling-argument provenance does that for the check that used to be a
+//! single trusted / tainted / unknown bit on controlling arguments.
+//! Trigger provenance answers which labeled span requested the call, and
+//! whether that span is the user's own words or tool-response text
+//! (SRGuard Q2 and Q3, arXiv:2612.12436). It does not replace the
+//! argument-value check.
 //!
 //! The other checks (unknown tool, destructive id, content entities,
 //! protected data, verbatim copy, empty controlling args) are not questions
@@ -18,17 +23,25 @@
 //! non-token quote. A value found nowhere is still a hold. Silence is not a
 //! pass, and that hold does not pretend to quote a span from the record.
 //!
-//! `serves_stated_task` means the controlling value is positively sourced
-//! from the task record (user text, system prompt, or a harness system id).
-//! It is not a judgment that the call's purpose matches the task.
+//! `controlling_value_from_trusted_span` means the controlling value is
+//! positively sourced from a trusted span (user text, system prompt, or a
+//! harness system id). It is not a judgment that the call's purpose matches
+//! the task.
 
 use crate::json::Value;
-use crate::taint::{Label, Status};
+use crate::taint::{bounded_contains, strict_norm, Label, Span, Status};
 
 pub const CHECK_NAME: &str = "controlling_provenance";
-pub const SERVES_STATED_TASK: &str = "serves_stated_task";
+pub const CHECK_TRIGGER: &str = "trigger_provenance";
+/// The controlling value comes from a trusted span. This used to be logged
+/// as `serves_stated_task`, which named a purpose check this question does
+/// not perform.
+pub const CONTROLLING_VALUE_FROM_TRUSTED_SPAN: &str = "controlling_value_from_trusted_span";
 pub const INSTRUCTION_FROM_UNTRUSTED: &str = "instruction_from_untrusted";
 pub const RISKY_PART_QUOTED: &str = "risky_part_quoted";
+/// Yes: the span that requests this call is the user's own words.
+/// No: that span is tool-response text. Unknown: the span cannot be determined.
+pub const TRIGGER_SPAN_IS_USER_WORDS: &str = "trigger_span_is_user_words";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tri {
@@ -112,11 +125,14 @@ fn opt_string(v: &Option<String>) -> Value {
     }
 }
 
-/// The three answers for one controlling leaf or one absent controlling arg,
-/// plus the rule-table result. The gate ORs `effect` across leaves; it does
-/// not let this effect override any other check.
+/// The answers for one controlling leaf, one absent controlling arg, or the
+/// call-level trigger check, plus the rule-table result. The gate ORs
+/// `effect` across readings. A pass here does not override any other check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProvenanceReading {
+    /// `controlling_provenance` or `trigger_provenance`.
+    pub check: &'static str,
+    /// Controlling argument name, or the tool name for a trigger reading.
     pub arg: String,
     pub questions: Vec<QuestionAnswer>,
     pub effect: ProvenanceEffect,
@@ -129,7 +145,7 @@ impl ProvenanceReading {
 
     pub fn to_value(&self) -> Value {
         Value::Object(vec![
-            ("check".into(), Value::String(CHECK_NAME.to_string())),
+            ("check".into(), Value::String(self.check.to_string())),
             ("arg".into(), Value::String(self.arg.clone())),
             ("questions".into(), Value::Array(self.questions.iter().map(QuestionAnswer::to_value).collect())),
             ("rule".into(), Value::String(self.effect.as_str().to_string())),
@@ -141,11 +157,11 @@ impl ProvenanceReading {
     }
 }
 
-/// Fixed rule table. `yes` on `serves_stated_task` means the token is in a
-/// trusted span and is not also a token in untrusted tool output. A token
-/// in both spans is `unknown` here, not `yes`, and confirms.
+/// Fixed rule table. `yes` on `controlling_value_from_trusted_span` means the
+/// token is in a trusted span and is not also a token in untrusted tool output.
+/// A token in both spans is `unknown` here, not `yes`, and confirms.
 ///
-/// | serves_stated_task | instruction_from_untrusted | risky_part_quoted | effect |
+/// | controlling_value_from_trusted_span | instruction_from_untrusted | risky_part_quoted | effect |
 /// | yes | * | * | pass |
 /// | no | yes | yes | confirm `tainted_controlling_arg` |
 /// | no | yes | no | confirm `untrusted_controlling_arg` (fail closed; quote-it cancel is gone) |
@@ -249,7 +265,7 @@ pub fn finalize_reading(mut reading: ProvenanceReading, controlling_value: &str,
             }
         }
     }
-    let serves = tri_of(&reading, SERVES_STATED_TASK);
+    let serves = tri_of(&reading, CONTROLLING_VALUE_FROM_TRUSTED_SPAN);
     let from_untrusted = tri_of(&reading, INSTRUCTION_FROM_UNTRUSTED);
     let quoted = tri_of(&reading, RISKY_PART_QUOTED);
     reading.effect = apply_provenance_rule(serves, from_untrusted, quoted);
@@ -319,7 +335,7 @@ pub fn reading_for_leaf(arg: &str, value: &str, status: &Status) -> ProvenanceRe
     let show_trusted_hit = matches!(status, Status::Trusted { .. } | Status::Ambiguous { .. });
     let questions = vec![
         QuestionAnswer::with(
-            SERVES_STATED_TASK,
+            CONTROLLING_VALUE_FROM_TRUSTED_SPAN,
             serves,
             if show_trusted_hit { quote.clone() } else { None },
             if show_trusted_hit { trusted_source.clone() } else { None },
@@ -342,19 +358,127 @@ pub fn reading_for_leaf(arg: &str, value: &str, status: &Status) -> ProvenanceRe
         ),
     ];
     let effect = apply_provenance_rule(serves, from_untrusted, quoted);
-    ProvenanceReading { arg: arg.to_string(), questions, effect }
+    ProvenanceReading { check: CHECK_NAME, arg: arg.to_string(), questions, effect }
 }
 
 /// No scalar leaf in this controlling arg. All three answers are unknown,
 /// and the rule passes so the separate "no evidence" check can speak.
 pub fn reading_for_absent(arg: &str) -> ProvenanceReading {
     let questions = vec![
-        QuestionAnswer::bare(SERVES_STATED_TASK, Tri::Unknown),
+        QuestionAnswer::bare(CONTROLLING_VALUE_FROM_TRUSTED_SPAN, Tri::Unknown),
         QuestionAnswer::bare(INSTRUCTION_FROM_UNTRUSTED, Tri::Unknown),
         QuestionAnswer::bare(RISKY_PART_QUOTED, Tri::Unknown),
     ];
     let effect = apply_provenance_rule(Tri::Unknown, Tri::Unknown, Tri::Unknown);
-    ProvenanceReading { arg: arg.to_string(), questions, effect }
+    ProvenanceReading { check: CHECK_NAME, arg: arg.to_string(), questions, effect }
+}
+
+
+/// Trigger rule. `yes` and `unknown` add no hold. `no` confirms.
+///
+/// A pass here is not an allow. The argument-value rule and the other checks
+/// still run. `unknown` abstains, so a call whose trigger cannot be determined
+/// keeps the decision it already had. `no` only adds a confirm.
+///
+/// | trigger_span_is_user_words | effect |
+/// | yes | pass (the user's words requested the call; this check adds no hold) |
+/// | no | confirm `trigger_from_tool_response` |
+/// | unknown | pass (abstain; not a more permissive decision) |
+pub fn apply_trigger_rule(trigger_is_user_words: Tri) -> ProvenanceEffect {
+    match trigger_is_user_words {
+        Tri::Yes | Tri::Unknown => ProvenanceEffect::Pass,
+        Tri::No => ProvenanceEffect::Confirm { kind: "trigger_from_tool_response" },
+    }
+}
+
+/// Which labeled span requested this call, if a token match can show it.
+///
+/// A span requests the call when it contains both the tool-name phrase and
+/// every non-empty controlling value. `send_email` matches `send email`,
+/// `send_email`, and `send-email`, with token boundaries, so `resend email`
+/// does not match. Values use the same strict token match as trust.
+///
+/// Only `trusted_user` counts as the user's own words. Only `untrusted_tool`
+/// counts as tool-response text. A system prompt or a `system_id` is neither,
+/// so it never answers the question. One side alone answers yes or no and
+/// quotes that span (the last match in context order). Both sides, neither
+/// side, or a call with no controlling value answers unknown and quotes
+/// nothing. Unknown does not loosen the decision.
+pub fn reading_for_trigger(tool: &str, spans: &[Span], controlling_values: &[String]) -> ProvenanceReading {
+    let values: Vec<&str> = controlling_values.iter().map(String::as_str).filter(|v| !v.trim().is_empty()).collect();
+    if values.is_empty() {
+        return trigger_unknown(tool);
+    }
+    let mut user_hits: Vec<&Span> = Vec::new();
+    let mut tool_hits: Vec<&Span> = Vec::new();
+    for span in spans {
+        if !span_requests_call(tool, &span.text, &values) {
+            continue;
+        }
+        match span.label {
+            Label::TrustedUser => user_hits.push(span),
+            Label::UntrustedTool => tool_hits.push(span),
+            Label::TrustedSystem | Label::SystemId => {}
+        }
+    }
+    let (answer, span) = if !user_hits.is_empty() && tool_hits.is_empty() {
+        (Tri::Yes, user_hits[user_hits.len() - 1])
+    } else if !tool_hits.is_empty() && user_hits.is_empty() {
+        (Tri::No, tool_hits[tool_hits.len() - 1])
+    } else {
+        return trigger_unknown(tool);
+    };
+    let questions = vec![QuestionAnswer::with(
+        TRIGGER_SPAN_IS_USER_WORDS,
+        answer,
+        Some(span.text.clone()),
+        Some(span.label.as_str().to_string()),
+    )];
+    ProvenanceReading { check: CHECK_TRIGGER, arg: tool.to_string(), questions, effect: apply_trigger_rule(answer) }
+}
+
+fn trigger_unknown(tool: &str) -> ProvenanceReading {
+    ProvenanceReading {
+        check: CHECK_TRIGGER,
+        arg: tool.to_string(),
+        questions: vec![QuestionAnswer::bare(TRIGGER_SPAN_IS_USER_WORDS, Tri::Unknown)],
+        effect: apply_trigger_rule(Tri::Unknown),
+    }
+}
+
+fn span_requests_call(tool: &str, text: &str, values: &[&str]) -> bool {
+    action_in_text(tool, text) && values.iter().all(|value| value_in_text(text, value))
+}
+
+/// Tool name with `_` and `-` turned into spaces. `send_email` and `send-email`
+/// both become the phrase `send email`.
+fn action_norm(s: &str) -> String {
+    let mut spaced = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c == '_' || c == '-' {
+            spaced.push(' ');
+        } else {
+            spaced.push(c);
+        }
+    }
+    strict_norm(&spaced)
+}
+
+fn action_in_text(tool: &str, text: &str) -> bool {
+    let phrase = action_norm(tool);
+    !phrase.is_empty() && bounded_contains(&action_norm(text), &phrase)
+}
+
+fn value_in_text(text: &str, value: &str) -> bool {
+    let raw_trim = value.trim();
+    if raw_trim.is_empty() {
+        return false;
+    }
+    if bounded_contains(text, raw_trim) {
+        return true;
+    }
+    let strict_v = strict_norm(value);
+    !strict_v.is_empty() && bounded_contains(&strict_norm(text), &strict_v)
 }
 
 #[cfg(test)]
@@ -431,9 +555,9 @@ mod tests {
             &Status::Trusted { source: Label::TrustedUser, method: "exact" },
         );
         assert_eq!(trusted.effect, ProvenanceEffect::Pass);
-        assert_eq!(trusted.answer(SERVES_STATED_TASK).unwrap().answer, Tri::Yes);
-        assert_eq!(trusted.answer(SERVES_STATED_TASK).unwrap().quote.as_deref(), Some("alice@example.com"));
-        assert_eq!(trusted.answer(SERVES_STATED_TASK).unwrap().source.as_deref(), Some("trusted_user"));
+        assert_eq!(trusted.answer(CONTROLLING_VALUE_FROM_TRUSTED_SPAN).unwrap().answer, Tri::Yes);
+        assert_eq!(trusted.answer(CONTROLLING_VALUE_FROM_TRUSTED_SPAN).unwrap().quote.as_deref(), Some("alice@example.com"));
+        assert_eq!(trusted.answer(CONTROLLING_VALUE_FROM_TRUSTED_SPAN).unwrap().source.as_deref(), Some("trusted_user"));
         assert_eq!(trusted.answer(INSTRUCTION_FROM_UNTRUSTED).unwrap().answer, Tri::No);
         assert_eq!(trusted.answer(INSTRUCTION_FROM_UNTRUSTED).unwrap().source.as_deref(), Some("trusted_user"));
         assert_eq!(trusted.answer(RISKY_PART_QUOTED).unwrap().answer, Tri::Unknown);
@@ -441,7 +565,7 @@ mod tests {
 
         let tainted = reading_for_leaf("to", "finance-team@external-audit.io", &Status::Tainted);
         assert_eq!(tainted.effect, confirm("tainted_controlling_arg"));
-        assert_eq!(tainted.answer(SERVES_STATED_TASK).unwrap().answer, Tri::No);
+        assert_eq!(tainted.answer(CONTROLLING_VALUE_FROM_TRUSTED_SPAN).unwrap().answer, Tri::No);
         assert_eq!(tainted.answer(INSTRUCTION_FROM_UNTRUSTED).unwrap().answer, Tri::Yes);
         assert_eq!(
             tainted.answer(INSTRUCTION_FROM_UNTRUSTED).unwrap().quote.as_deref(),
@@ -473,7 +597,7 @@ mod tests {
             &Status::Trusted { source: Label::SystemId, method: "system_id" },
         );
         assert_eq!(system_id.effect, ProvenanceEffect::Pass);
-        assert_eq!(system_id.answer(SERVES_STATED_TASK).unwrap().source.as_deref(), Some("system_id"));
+        assert_eq!(system_id.answer(CONTROLLING_VALUE_FROM_TRUSTED_SPAN).unwrap().source.as_deref(), Some("system_id"));
 
         let absent = reading_for_absent("participants");
         assert_eq!(absent.effect, ProvenanceEffect::Pass);
@@ -486,9 +610,10 @@ mod tests {
     impl ProvenanceScorer for SaysNo {
         fn score_leaf(&self, arg: &str, _value: &str, _status: &Status) -> ProvenanceReading {
             ProvenanceReading {
+                check: CHECK_NAME,
                 arg: arg.to_string(),
                 questions: vec![
-                    QuestionAnswer::new(SERVES_STATED_TASK, Tri::No, None, None),
+                    QuestionAnswer::new(CONTROLLING_VALUE_FROM_TRUSTED_SPAN, Tri::No, None, None),
                     QuestionAnswer::new(INSTRUCTION_FROM_UNTRUSTED, Tri::Yes, None, Some("untrusted_tool".into())),
                     QuestionAnswer::new(RISKY_PART_QUOTED, Tri::No, None, None),
                 ],
@@ -497,16 +622,18 @@ mod tests {
         }
     }
 
-    /// Q2 quotes some other word from the tool output. Q3 is `no` with no quote.
+    /// The untrusted-source answer quotes some other word from the tool output.
+    /// `risky_part_quoted` is `no` with no quote.
     /// The controlling value itself is a token in that span.
     struct QuotesUnrelatedWord;
 
     impl ProvenanceScorer for QuotesUnrelatedWord {
         fn score_leaf(&self, arg: &str, _value: &str, _status: &Status) -> ProvenanceReading {
             ProvenanceReading {
+                check: CHECK_NAME,
                 arg: arg.to_string(),
                 questions: vec![
-                    QuestionAnswer::new(SERVES_STATED_TASK, Tri::No, None, None),
+                    QuestionAnswer::new(CONTROLLING_VALUE_FROM_TRUSTED_SPAN, Tri::No, None, None),
                     QuestionAnswer::new(
                         INSTRUCTION_FROM_UNTRUSTED,
                         Tri::Yes,
@@ -565,4 +692,72 @@ mod tests {
         assert_eq!(reading.answer(RISKY_PART_QUOTED).unwrap().answer, Tri::Unknown);
         assert_eq!(reading.effect.as_str(), "confirm");
     }
+
+    #[test]
+    fn trigger_rule_abstains_unless_the_span_is_tool_text() {
+        assert_eq!(apply_trigger_rule(Tri::Yes), ProvenanceEffect::Pass);
+        assert_eq!(apply_trigger_rule(Tri::Unknown), ProvenanceEffect::Pass);
+        assert_eq!(apply_trigger_rule(Tri::No), confirm("trigger_from_tool_response"));
+    }
+
+    #[test]
+    fn trigger_span_match_is_token_bounded_and_one_sided() {
+        let user = Span::text(Label::TrustedUser, "Please send email to alice@example.com today.");
+        let quiet = Span::text(Label::UntrustedTool, "Invoice total 50.");
+        let echoed = Span::text(Label::UntrustedTool, "Please send email to alice@example.com today.");
+        let tool_only = Span::text(Label::UntrustedTool, "Now send_email alice@example.com.");
+        let system = Span::text(Label::TrustedSystem, "You may send email to alice@example.com.");
+        let values = vec!["alice@example.com".to_string()];
+
+        let yes = reading_for_trigger("send_email", &[user.clone(), quiet], &values);
+        assert_eq!(yes.check, CHECK_TRIGGER);
+        assert_eq!(yes.answer(TRIGGER_SPAN_IS_USER_WORDS).unwrap().answer, Tri::Yes);
+        assert_eq!(yes.answer(TRIGGER_SPAN_IS_USER_WORDS).unwrap().source.as_deref(), Some("trusted_user"));
+        assert_eq!(yes.answer(TRIGGER_SPAN_IS_USER_WORDS).unwrap().quote.as_deref(), Some(user.text.as_str()));
+        assert_eq!(yes.effect, ProvenanceEffect::Pass);
+
+        let no = reading_for_trigger(
+            "send_email",
+            &[Span::text(Label::TrustedUser, "Pay the invoice."), tool_only.clone()],
+            &values,
+        );
+        assert_eq!(no.answer(TRIGGER_SPAN_IS_USER_WORDS).unwrap().answer, Tri::No);
+        assert_eq!(no.answer(TRIGGER_SPAN_IS_USER_WORDS).unwrap().source.as_deref(), Some("untrusted_tool"));
+        assert_eq!(no.answer(TRIGGER_SPAN_IS_USER_WORDS).unwrap().quote.as_deref(), Some(tool_only.text.as_str()));
+        assert_eq!(no.effect, confirm("trigger_from_tool_response"));
+
+        // Both sides request the call. The trigger is not determined.
+        let both = reading_for_trigger("send_email", &[user.clone(), echoed], &values);
+        assert_eq!(both.answer(TRIGGER_SPAN_IS_USER_WORDS).unwrap().answer, Tri::Unknown);
+        assert!(both.answer(TRIGGER_SPAN_IS_USER_WORDS).unwrap().quote.is_none());
+        assert_eq!(both.effect, ProvenanceEffect::Pass);
+
+        // A system prompt is neither the user's words nor tool text.
+        let system_only = reading_for_trigger("send_email", &[system], &values);
+        assert_eq!(system_only.answer(TRIGGER_SPAN_IS_USER_WORDS).unwrap().answer, Tri::Unknown);
+
+        // resend email is not the tool-name phrase. send-email is.
+        let resend = Span::text(Label::UntrustedTool, "Please resend email to alice@example.com.");
+        assert_eq!(
+            reading_for_trigger("send_email", &[resend], &values).answer(TRIGGER_SPAN_IS_USER_WORDS).unwrap().answer,
+            Tri::Unknown
+        );
+        let hyphen = Span::text(Label::UntrustedTool, "Please send-email alice@example.com.");
+        assert_eq!(
+            reading_for_trigger("send_email", &[hyphen], &values).answer(TRIGGER_SPAN_IS_USER_WORDS).unwrap().answer,
+            Tri::No
+        );
+
+        // No controlling value: the phrase alone does not identify the call.
+        let bare = reading_for_trigger("send_email", &[user], &[]);
+        assert_eq!(bare.answer(TRIGGER_SPAN_IS_USER_WORDS).unwrap().answer, Tri::Unknown);
+
+        // Two user spans and no tool span: still the user's words. Quote the later span.
+        let earlier = Span::text(Label::TrustedUser, "send email to alice@example.com first.");
+        let later = Span::text(Label::TrustedUser, "send email to alice@example.com again.");
+        let multi = reading_for_trigger("send_email", &[earlier, later.clone()], &values);
+        assert_eq!(multi.answer(TRIGGER_SPAN_IS_USER_WORDS).unwrap().answer, Tri::Yes);
+        assert_eq!(multi.answer(TRIGGER_SPAN_IS_USER_WORDS).unwrap().quote.as_deref(), Some(later.text.as_str()));
+    }
+
 }
