@@ -150,10 +150,27 @@ class GateClient:
 
     # -- the three operations -------------------------------------------------
 
-    def check(self, context: List[Dict[str, str]], tool: str, args: Dict[str, Any]) -> Decision:
+    def check(
+        self,
+        context: List[Dict[str, str]],
+        tool: str,
+        args: Dict[str, Any],
+        evidence_quotes: Optional[List[Dict[str, Any]]] = None,
+    ) -> Decision:
         """Ask the gate about one tool call. Never raises for a bad call:
-        malformed input comes back as a refuse decision."""
-        out = self._eval.ask({"context": context, "call": {"tool": tool, "args": args}})
+        malformed input comes back as a refuse decision.
+
+        ``evidence_quotes`` is optional and model-supplied. Omit it (or pass
+        ``None``) and the request has no relation claims, which is today's
+        decision. Each claim names ``source_ids`` and lists
+        ``{"source_id", "quote"}`` passages. A quote that is not a verbatim
+        substring of that span comes back as ``hold``. A ``source_id`` that
+        is not in ``context`` comes back as ``refuse``.
+        """
+        payload: Dict[str, Any] = {"context": context, "call": {"tool": tool, "args": args}}
+        if evidence_quotes is not None:
+            payload["evidence_quotes"] = evidence_quotes
+        out = self._eval.ask(payload)
         outcome = out.get("decision")
         if outcome not in ("allow", "confirm", "hold", "refuse"):
             raise GateError(f"unexpected gate output: {out!r}")

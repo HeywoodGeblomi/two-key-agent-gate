@@ -11,8 +11,15 @@ requests, which are checked by the gate first:
 - confirm: ``--confirm-command`` is run with the request as JSON on stdin;
   exit code 0 means the person said yes. With no confirm command the answer
   is no.
-- refuse, or confirm declined: the server never sees the call. The client
-  gets a normal tool result with ``isError: true`` explaining the block.
+- refuse, or confirm declined, or hold: the server never sees the call.
+  The client gets a normal tool result with ``isError: true`` explaining
+  the block. A hold includes an evidence quote that is not a verbatim
+  substring of the span it names. A quote that cites a span id this proxy
+  did not put in the context is a refuse.
+
+``tools/call`` may carry ``params.evidence_quotes``, the same list the gate
+parses. The proxy forwards that list and does not invent quotes. The field
+is not part of the tool arguments, and it is not read out of result text.
 
 Results of ``tools/call`` and ``resources/read`` coming back from the server
 are recorded as untrusted context automatically. Each of those spans gets a
@@ -141,7 +148,14 @@ class McpGateProxy:
         if not isinstance(tool, str) or not isinstance(args, dict):
             self._emit(self._blocked(msg["id"], "refuse", ["malformed tools/call"]))
             return
-        d = self.gate.check(self._context(), tool, args)
+        # Model-supplied. Absent means the gate sees no relation claims.
+        evidence = params.get("evidence_quotes")
+        d = self.gate.check(
+            self._context(),
+            tool,
+            args,
+            evidence_quotes=evidence if evidence is not None else None,
+        )
         if d.outcome == "allow":
             cap = d.capability
         elif d.outcome == "confirm":

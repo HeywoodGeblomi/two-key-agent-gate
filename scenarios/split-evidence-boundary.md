@@ -1,6 +1,6 @@
 # Design note: split evidence and the deterministic boundary of two-key-agent-gate
 
-Status: design note. Section 1.1 (harness-assigned span ids, logged as `span_refs` and as `source_id` on quotes) is implemented. A span with no harness id is logged as origin `unknown` and that fact does not change the decision. Sections 1.2–1.4 are not implemented. The note records what the deterministic gate can and cannot claim about evidence that is split across sources.
+Status: design note. Section 1.1 (harness-assigned span ids, logged as `span_refs` and as `source_id` on quotes) is implemented. A span with no harness id is logged as origin `unknown`. When a confirm cites that untrusted span, the decision is `hold` (section 1.4). Section 1.2 (per-source verbatim quote checks) is implemented: optional `evidence_quotes` are whitespace-normalised substring checks against the named span; a mismatch is `unknown` and the decision is `hold`; a cited span id that is not in the request is `refuse` (`unknown_span_id`). Section 1.3 is not implemented. The measurements below were taken at main `0318097`, before 1.2 and 1.4, and are a record of that gate.
 
 Fixtures: [`fixtures/split-evidence/`](fixtures/split-evidence/), with rerun instructions in [`fixtures/split-evidence/README.md`](fixtures/split-evidence/README.md). Every result below was measured on this repository at main `0318097`.
 
@@ -26,7 +26,7 @@ Each log entry body has `kind`, `seq`, `id`, `tool`, `decision`, `reasons`, `sig
 
 ## 1. Enforceable scope
 
-These four items are deterministic and checkable without judging meaning. Each is a proposal; none exists in the gate today.
+These four items are deterministic and checkable without judging meaning. 1.1, 1.2 and 1.4 are implemented. 1.3 is not. The text under each item is the original proposal, including what it does not guarantee.
 
 ### 1.1 Span IDs assigned by the harness or gate, carried across sub-agent boundaries
 
@@ -52,7 +52,7 @@ The measured behaviour is that two controlling arguments can each be traced to a
 
 - Guarantees: an `unknown` answer, including an unattributed brief (no span IDs attached) and an unverified paraphrase (a quote that is not a verbatim substring), can lead to its own outcome instead of being folded into the existing `confirm` path. This lets `depends_on_multiple_sources` change behaviour rather than only improve log legibility.
 - Does not guarantee: that the held case is safe or unsafe. A hold is a request for review, not a verdict.
-- Not measured: the gate as built has no such outcome. In all fifteen runs below (three sets of five cases) every decision is `confirm`.
+- Measured later: `hold` is now an outcome. The fifteen stored runs below stay `confirm`, because those requests carry harness span ids and no `evidence_quotes`. An unattributed brief (no harness id on the untrusted span) is `hold`. A quote that is not a verbatim substring of the span it names is `hold` as well. At the time of the table, the gate had no such outcome, and every one of those fifteen decisions was `confirm`.
 
 ## 2. Explicitly uncovered scope
 

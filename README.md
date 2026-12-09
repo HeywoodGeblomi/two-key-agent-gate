@@ -216,6 +216,26 @@ text. When a confirm cites that unattributed untrusted span, the decision
 is `hold`, not `confirm`. A hold is a request for review: it mints no
 capability and the confirm desk cannot release it. A user-sourced allow
 stays allow, a refuse stays refuse, and an attributed span stays confirm.
+
+An optional `evidence_quotes` field on the request is a list of claims the
+model is making about those spans. Each claim names the harness span ids it
+joins (`source_ids`) and lists `{source_id, quote}` passages. A quote
+matches when it is a whitespace-normalised substring of that span:
+whitespace runs collapse to one space, and punctuation and case stay as
+written. Every named span needs at least one matching quote. A match does
+not change the decision. A quote that is not in the span (a paraphrase and
+a fabrication look the same to this test) answers `unknown` and the
+decision is `hold`, never `allow`. A claim that names a span and does not
+quote it does not pass, and that is a hold too. A `source_id` that is not
+in the request is `refuse` with reason `unknown_span_id`, written to the
+hash-chained log. That is model behaviour, not a parse error, and it is
+decided before the quote rule so it cannot fall through to a hold.
+Malformed JSON and unknown fields are still parse errors. The log records,
+for each quote, the `source_id`, whether it matched, and the character
+offsets in the span when it did. It does not record the span text or the
+quote text. The check does not decide whether the quote entails the claim:
+a real but cherry-picked quote passes. Absent or empty `evidence_quotes`
+leaves the decision unchanged.
 Readers treat `serves_stated_task` and
 `controlling_value_from_trusted_span` as the same question through
 `canonical_question_name`. The chain stays `rust_gate/log/v1` and does not
@@ -239,8 +259,11 @@ proxy still sends the same labeled context and standing policy.
 4. Before executing a tool call, ask the gate. `allow`: run it with the
    capability. `confirm`: show the user exactly what will happen and pass
    their yes or no to the approval desk. `hold`: the evidence is incomplete
-   (an unattributed span). Do not run it, and do not offer the confirm
-   prompt; the reasons say why it is unknown. `refuse`: do not run it.
+   (an unattributed span, or an evidence quote that is not a verbatim
+   substring of the span it names). Do not run it, and do not offer the
+   confirm prompt; the reasons say why it is unknown. `refuse`: do not run
+   it. A quote that names a span id the request does not contain is a
+   refuse (`unknown_span_id`), not a hold.
 
 As a library: `two_key_gate::gate::{Gate, ApprovalDesk, Dispatcher}` (see
 `examples/quickstart.rs`). As a process, JSON lines in and out:
@@ -259,6 +282,14 @@ Request line:
                 {"label":"untrusted_tool","text":"<tool output>","span_id":"span-1"},
                 {"label":"system_id","kind":"file_id","text":"13"}],
      "call":{"tool":"send_money","args":{"recipient":"GB29NWBK60161331926819","amount":50}}}
+
+`evidence_quotes` is optional. Omit it, or send `[]`, and the decision is
+the one above. When the model supplies relation claims:
+
+    "evidence_quotes":[
+      {"claim":"the notice covers the rack",
+       "source_ids":["span-1"],
+       "quotes":[{"source_id":"span-1","quote":"a sentence that occurs in that span"}]}]
 
 Each decision is appended to a hash-chained, HMAC-keyed log. A broken chain
 stops `eval` from starting, and a failed log write turns the decision into a

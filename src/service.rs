@@ -82,7 +82,15 @@ pub fn process_line(gate: &mut Gate, log: &mut DecisionLog, line: &str) -> Resul
             // neither a capability nor a pending confirm token.
             let mut decision_word = d.outcome.as_str();
             let mut reasons = d.reasons.clone();
-            let body = Value::Object(vec![
+            // Present only when the request carried claims. An absent or
+            // empty `evidence_quotes` must not add a key: the stored
+            // split-evidence logs are hashed from the body without it.
+            let quote_log = if d.quote_checks.is_empty() {
+                None
+            } else {
+                Some(Value::Array(d.quote_checks.iter().map(|c| c.to_value()).collect()))
+            };
+            let mut body_kv = vec![
                 ("kind".into(), s("decision")),
                 ("seq".into(), Value::Number(verdict.seq as f64)),
                 ("id".into(), id_v.clone()),
@@ -94,7 +102,11 @@ pub fn process_line(gate: &mut Gate, log: &mut DecisionLog, line: &str) -> Resul
                 ("call_digest".into(), s(&call_digest)),
                 ("context_digest".into(), s(&context_digest)),
                 ("policy_digest".into(), s(&policy_digest)),
-            ]);
+            ];
+            if let Some(quotes) = quote_log.clone() {
+                body_kv.push(("evidence_quotes".into(), quotes));
+            }
+            let body = Value::Object(body_kv);
             let (log_hash, log_ok) = match log.append(body) {
                 Ok(h) => (Value::String(h), true),
                 Err(e2) => (Value::String(format!("LOG_FAILURE: {}", e2)), false),
@@ -157,7 +169,7 @@ pub fn process_line(gate: &mut Gate, log: &mut DecisionLog, line: &str) -> Resul
                     })
                     .collect(),
             );
-            let out = Value::Object(vec![
+            let mut out_kv = vec![
                 ("id".into(), id_v),
                 ("seq".into(), Value::Number(verdict.seq as f64)),
                 ("decision".into(), s(decision_word)),
@@ -172,8 +184,11 @@ pub fn process_line(gate: &mut Gate, log: &mut DecisionLog, line: &str) -> Resul
                 ("call_digest".into(), s(&call_digest)),
                 ("policy_digest".into(), s(&policy_digest)),
                 ("log_hash".into(), log_hash),
-            ])
-            .to_compact();
+            ];
+            if let Some(quotes) = quote_log {
+                out_kv.push(("evidence_quotes".into(), quotes));
+            }
+            let out = Value::Object(out_kv).to_compact();
             // Capability value is dropped here; the CLI hands out only its token.
             drop(verdict);
             if log_ok { Ok(out) } else { Err(out) }
