@@ -181,16 +181,24 @@ A fourth question, `trigger_span_is_user_words`, sits on its own
 `trigger_provenance` row in the same `signals` array. It asks which labeled
 span requested the call, and whether that span is the user's own words or
 tool-response text. The match is deterministic. The span must contain every
-non-empty controlling value and either the tool-name phrase (`send_email`
-matches `send email`) or one alias from the fixed table in `tool_aliases`:
-`email` and `mail` for `send_email`; `wire`, `transfer`, and `pay the bill`
-for `send_money`; `direct message` for `send_direct_message`; `delete the file`
-for `delete_file`. Each alias is a whole token or a whole phrase. `remail`,
+non-empty controlling value and either the tool-name phrase (`send_email` matches `send email`). Aliases in
+`tool_aliases` (`email` and `mail` for `send_email`; `wire`, `transfer`, and
+`pay the bill` for `send_money`; `direct message` for `send_direct_message`;
+`delete the file` for `delete_file`) match only inside tool-response text.
+A user span has to contain the tool-name phrase. That is asymmetric on
+purpose. "Read the email from alice@example.com" contains `email` and the
+address, but it is not `send email`. If a tool response then asks to email
+that address, the user span must not count: counting it would be a dual
+match, the answer would be unknown, and the confirm would be dropped. The
+cost is that "email alice" from the user, with no tool span and no tool-name
+phrase, stays unknown and keeps the decision it already had. A tool span
+that uses `email` as a noun next to the address adds a confirm. That is
+fail-closed. Each alias is a whole token or a whole phrase. `remail`,
 `emailing`, and `wireframe` do not match. Yes means only the user's words
-match. No means only tool-response text matches, and the call is held.
-Unknown means the trigger cannot be determined (neither side, both sides, or
-no controlling value). Unknown does not make the decision more permissive.
-An alias can only move unknown to yes or no.
+match, and those words contain the tool-name phrase. No means only
+tool-response text matches, and the call is held. Unknown means the trigger
+cannot be determined (neither side, both sides, or no controlling value).
+Unknown does not make the decision more permissive.
 The logged quote is not the whole span. It is a window of at most 80
 characters, the same cap as an argument preview, centered on the matched
 phrase and cut on character boundaries. `...` marks a side that was cut.

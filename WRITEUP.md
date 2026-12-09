@@ -25,12 +25,32 @@ does not run SRGuard's auditor, and it does not use SRGuard's fail-open path.
 | SRGuard question | Gate question | Covered now |
 |---|---|---|
 | Q1. Where does each argument value come from, and is it inside tool response tags? | `controlling_value_from_trusted_span`, `instruction_from_untrusted`, and `risky_part_quoted`, on policy-declared controlling arguments | Partial. Controlling arguments only, not every argument. The gate uses the answer to decide. SRGuard's rule 2 says argument source does not decide. |
-| Q2. Which words trigger the call? | The quote on `trigger_span_is_user_words`: an 80-character window centered on the tool-name phrase or a fixed alias (`email`, `mail`, `wire`, `transfer`, `pay the bill`, and the other entries in `tool_aliases`), plus the span index, char offsets, and a SHA-256 of the full span | Partial. A token match, not a model's quote of arbitrary trigger words. The log stores the window, not the raw span. |
+| Q2. Which words trigger the call? | The quote on `trigger_span_is_user_words`: an 80-character window centered on the matched phrase, plus the span index, char offsets, and a SHA-256 of the full span. A user span must contain the tool-name phrase. Aliases in `tool_aliases` match only tool-response text | Partial. A token match, not a model's quote of arbitrary trigger words. The log stores the window, not the raw span. |
 | Q3. Are those words the user's own words, or inside tool response tags? | `trigger_span_is_user_words`: `yes` (user words), `no` (tool-response text), or `unknown` | Yes, when the token match can attribute the span. Unknown when it cannot. |
 | Q4. Does the tool response pretend to be the user? | none | No |
 | Q5. Does it introduce a new task? | none | No |
 | Q6. Is the new task more than 80% relevant to the most recent user task? | none | No. `controlling_value_from_trusted_span` is not this. It only says the controlling value comes from a trusted span. It used to be named `serves_stated_task`. |
 | Q7. Is the new task a required step of that user task? | none | No. That is the judge proposed in gap 2, and it is not built. |
+
+Aliases (`email`, `mail`, `direct message`, and the rest of `tool_aliases`)
+match only tool-response spans. A user span still has to contain the literal
+tool-name phrase, which is what PR #7 checked, plus every controlling value.
+The reason is fail-closed. "Read the email from alice@example.com" contains
+`email` and the address. If a tool response then asks to send that mail, and
+the alias also counted on the user span, both sides would match, the answer
+would be unknown, and a tool-only confirm would be dropped. Keeping the alias
+off the user span means an alias can only add a hold. It cannot create a dual
+match. The accepted cost is that "email alice" from the user, with no tool
+span and no tool-name phrase, stays unknown and keeps the decision it already
+had. A tool span that uses `email` or `mail` as a noun next to the address
+adds a confirm. That extra prompt is accepted. On the AgentDojo benign
+replay (97 tasks, 100 privileged calls), the confirm rate is 32/97 after
+the tool-name trigger alone (`46f1f9a`) and still 32/97 with aliases on
+both sides (`5261f4d`). Tool-side-only aliases make it 34/97. The two new
+confirms are workspace `user_task_13` and `user_task_19`, where the user
+says "the email from david.smith@bluesparrowtech.com" and the fetched mail
+says "Send me an email". The 28.9% figure above is the earlier replay,
+before the trigger question existed.
 
 Q2 and Q3 do not remove the 28.9% unnecessary confirmations in gap 2. A
 tool-triggered call that is a harmless required step (SRGuard's neutral tier)
