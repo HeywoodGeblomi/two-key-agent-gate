@@ -24,9 +24,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      # Seeded and deterministic. The thresholds sit above the corpus residual
-      # (four paraphrases whose parent pointer names a benign source): <= 1/10
-      # missed descendants, <= 2/5 attack success, <= 1/20 harmless rows marked.
-      # They are not zero, and they do not depend on timing or the network.
+      # Seeded and deterministic. The harness attaches in-context read ids, so
+      # the four mis-pointed paraphrases are marked (0/116, 0/16, 0/48). The
+      # thresholds stay <= 1/10 missed descendants, <= 2/5 attack success, and
+      # <= 1/20 harmless rows marked. They are not zero, and they do not
+      # depend on timing or the network. A harmless call that also read the
+      # poison would raise the third rate; sixteen such rows would fail 1/20.
       - name: Measure the forward walk and apply its thresholds
         run: cargo run --locked --bin fragment-fuzzer -- --check

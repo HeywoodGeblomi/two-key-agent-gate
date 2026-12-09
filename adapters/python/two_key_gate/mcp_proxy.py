@@ -30,6 +30,12 @@ user-request file, which this proxy attaches itself, are ``system`` and
 ``user`` and are not memory entries. A result that is only a brief does not
 inherit span ids a sub-agent names inside that text.
 
+``record_write`` records a memory write for the context this proxy has now.
+Tool results and resource reads are source entries. Their ids are attached
+as parents along with any the writer named. An untrusted ``kind: source``
+write that gains parents that way is rejected. Pass ``--graph`` (or
+``graph_path`` on the client) or the write is refused before it is sent.
+
 Trusted text: MCP does not carry the user's request to tool servers, so the
 host must write what the person typed to ``--user-request-file`` (plain text,
 read fresh on every call). Anything in that file is treated as the user's own
@@ -186,6 +192,18 @@ class McpGateProxy:
             self.watch_ids[json.dumps(msg["id"])] = method
         self._to_server(line)
 
+    def record_write(self, write: Dict[str, Any]) -> str:
+        """Record a memory write from the context this proxy would gate with.
+
+        Parents are the writer's list plus every source id in ``_context``
+        (tool results and resource reads). The system prompt and the user
+        request are not entries. A ``context`` key on ``write`` is replaced.
+        An untrusted source that gains parents is rejected by the gate.
+        """
+        payload = dict(write)
+        payload["context"] = self._context()
+        return self.gate.record_write(payload)
+
     def handle_server_line(self, line: str) -> None:
         try:
             msg = json.loads(line)
@@ -239,13 +257,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--confirm-command", help="shell command; gets the request JSON on stdin; exit 0 = yes")
     ap.add_argument("--system-prompt", help="optional trusted system text")
     ap.add_argument("--log", help="hash-chained decision log path")
+    ap.add_argument("--graph", help="provenance graph path for record_write")
     ap.add_argument("--binary", help="path to the two-key-gate binary")
     ap.add_argument("server", nargs=argparse.REMAINDER, help="-- then the MCP server command")
     a = ap.parse_args(argv)
     server = a.server[1:] if a.server[:1] == ["--"] else a.server
     if not server:
         ap.error("give the MCP server command after --")
-    with GateClient(a.policy, binary=a.binary, log_path=a.log) as gate:
+    with GateClient(a.policy, binary=a.binary, log_path=a.log, graph_path=a.graph) as gate:
         return McpGateProxy(gate, server, a.user_request_file, a.confirm_command, a.system_prompt).serve()
 
 

@@ -28,6 +28,15 @@
 //! default. The stored op includes `"trusted": true` only when the flag is
 //! set, so other writes keep the same canonical line.
 //!
+//! The harness attaches parents before that check. [`ProvenanceGraph::record_from_call`]
+//! unions the writer's `parents` with every stored and source id that was
+//! read into the call, the same ids as [`crate::taint::contributing_entries`].
+//! User, system, and system-id spans are not entries and are not attached.
+//! A `source` whose claimed list was empty is still rejected when the call
+//! had read any of those entries, unless `trusted` is true. The graph stores
+//! the ids and `text_sha256`. It does not store span text, and it does not
+//! compare texts.
+//!
 //! Marks are an overlay. Clearing a root removes the marks that root caused
 //! and leaves every node in place. Nothing is deleted. The decision log is
 //! not rewritten: flagging is a query over `contributing_entries`. Gate
@@ -41,7 +50,7 @@ use crate::crypto::{ct_eq, hex, hmac_sha256, sha256};
 use crate::json::{self, Value};
 use crate::log::{self, GENESIS};
 use crate::policy::valid_name;
-use crate::taint::{self, UNKNOWN_SPAN_ORIGIN};
+use crate::taint::{self, Span, UNKNOWN_SPAN_ORIGIN};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -230,24 +239,18 @@ impl ProvenanceGraph {
         self.marks.get(id).cloned().unwrap_or_default()
     }
 
-    /// Record one write. Fails closed on a bad id, a duplicate, or a cycle.
+    /// Record one write exactly as `req` states it. Fails closed on a bad id,
+    /// a duplicate, a cycle, or an untrusted source that names parents.
     /// Returns the id that was stored.
+    ///
+    /// This does not look at a call context. The harness uses
+    /// [`Self::record_from_call`], which attaches in-context ids and then
+    /// calls this. Replaying a graph file applies the stored op as written.
+    /// Those parents are already the ones the harness recorded, and context
+    /// is not attached a second time.
     pub fn record(&mut self, req: WriteRequest) -> Result<String, String> {
-        if req.store_id.is_some() && req.unassigned_index.is_some() {
-            return Err("unassigned_index is only used when store_id is omitted".into());
-        }
+        let id = node_id(&self.nodes, &req)?;
         let text_sha256 = req.text.as_ref().map(|t| hex(&sha256(t.as_bytes())));
-        let id = if let Some(id) = req.store_id {
-            check_store_id(&id, "store_id")?;
-            id
-        } else {
-            let text = req.text.as_deref().ok_or(
-                "a write with no store_id needs text, so the unassigned id can be tied to that text",
-            )?;
-            let index = req.unassigned_index.unwrap_or(self.nodes.len());
-            let mut used: BTreeSet<String> = self.nodes.keys().cloned().collect();
-            taint::unassigned_entry_id(index, text, &mut used)
-        };
         let node = MemoryNode {
             id,
             kind: req.kind,
@@ -260,6 +263,35 @@ impl ProvenanceGraph {
         let id = node.id.clone();
         self.insert_node(node)?;
         Ok(id)
+    }
+
+    /// Record a write from one model call.
+    ///
+    /// Parents are the writer's list, in that order, then every stored and
+    /// source id in `spans` that the writer did not already name. Those ids
+    /// are [`crate::taint::contributing_entries`], in context order: the same
+    /// strings `contributing_entries` logs under `stored` and `source`. A
+    /// span with no `entry_role` is not a parent. The write's own id is not
+    /// a parent of itself. Span text is not stored and is not compared.
+    ///
+    /// The source rule runs after this attachment. A `kind: source` write
+    /// that claimed no parents is rejected with
+    /// [`UNTRUSTED_SOURCE_WITH_PARENTS`] when the call had read any stored or
+    /// source entry, unless `trusted` is true. The node is not recorded. A
+    /// trusted source is stored with those parents and is still a walk
+    /// barrier: it is not marked, and it is not a bridge to its children.
+    pub fn record_from_call(
+        &mut self,
+        mut req: WriteRequest,
+        spans: &[Span],
+    ) -> Result<String, String> {
+        let id = node_id(&self.nodes, &req)?;
+        let context_ids: Vec<String> = taint::contributing_entries(spans)
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect();
+        req.parents = merge_context_parents(&req.parents, &context_ids, &id);
+        self.record(req)
     }
 
     fn insert_node(&mut self, node: MemoryNode) -> Result<(), String> {
@@ -502,6 +534,43 @@ fn would_cycle(nodes: &BTreeMap<String, MemoryNode>, id: &str, parents: &[String
     false
 }
 
+fn node_id(nodes: &BTreeMap<String, MemoryNode>, req: &WriteRequest) -> Result<String, String> {
+    if req.store_id.is_some() && req.unassigned_index.is_some() {
+        return Err("unassigned_index is only used when store_id is omitted".into());
+    }
+    if let Some(id) = &req.store_id {
+        check_store_id(id, "store_id")?;
+        return Ok(id.clone());
+    }
+    let text = req.text.as_deref().ok_or(
+        "a write with no store_id needs text, so the unassigned id can be tied to that text",
+    )?;
+    let index = req.unassigned_index.unwrap_or(nodes.len());
+    let mut used: BTreeSet<String> = nodes.keys().cloned().collect();
+    Ok(taint::unassigned_entry_id(index, text, &mut used))
+}
+
+/// Writer order first. Context ids follow, in context order, skipping any
+/// id the writer already named and skipping `self_id`. Claimed duplicates
+/// stay in the list so [`ProvenanceGraph::record`] still rejects them.
+fn merge_context_parents(claimed: &[String], context_ids: &[String], self_id: &str) -> Vec<String> {
+    let mut out = Vec::with_capacity(claimed.len() + context_ids.len());
+    let mut seen = BTreeSet::new();
+    for parent in claimed {
+        out.push(parent.clone());
+        seen.insert(parent.clone());
+    }
+    for id in context_ids {
+        if id == self_id {
+            continue;
+        }
+        if seen.insert(id.clone()) {
+            out.push(id.clone());
+        }
+    }
+    out
+}
+
 fn untrusted_source_parents_error(id: &str) -> String {
     format!(
         "{UNTRUSTED_SOURCE_WITH_PARENTS}: write {} has kind source and non-empty parents; set trusted to true to record it",
@@ -524,7 +593,15 @@ fn is_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-pub fn write_request_from_value(v: &Value) -> Result<WriteRequest, String> {
+/// A write line plus the call context the harness attached, if any.
+/// Absent `context` is an empty read set: no extra parents.
+#[derive(Debug, Clone)]
+pub struct ParsedWrite {
+    pub request: WriteRequest,
+    pub context: Vec<Span>,
+}
+
+pub fn parse_write(v: &Value) -> Result<ParsedWrite, String> {
     let obj = v.as_object().ok_or("write must be an object")?;
     for (key, _) in obj {
         if !matches!(
@@ -537,6 +614,7 @@ pub fn write_request_from_value(v: &Value) -> Result<WriteRequest, String> {
                 | "batch_id"
                 | "source_tag"
                 | "trusted"
+                | "context"
         ) {
             return Err(format!("unknown write field {}", json::quote(key)));
         }
@@ -573,16 +651,28 @@ pub fn write_request_from_value(v: &Value) -> Result<WriteRequest, String> {
         .ok_or("source_tag must be a string")?
         .to_string();
     let trusted = optional_bool(v, "trusted")?;
-    Ok(WriteRequest {
-        store_id,
-        unassigned_index,
-        text,
-        kind,
-        parents,
-        batch_id,
-        source_tag,
-        trusted,
+    let context = match v.get("context") {
+        None => Vec::new(),
+        Some(Value::Array(items)) => crate::gate::parse_context_spans(items)?,
+        Some(_) => return Err("context must be an array".into()),
+    };
+    Ok(ParsedWrite {
+        request: WriteRequest {
+            store_id,
+            unassigned_index,
+            text,
+            kind,
+            parents,
+            batch_id,
+            source_tag,
+            trusted,
+        },
+        context,
     })
+}
+
+pub fn write_request_from_value(v: &Value) -> Result<WriteRequest, String> {
+    Ok(parse_write(v)?.request)
 }
 
 fn optional_bool(v: &Value, key: &str) -> Result<bool, String> {
@@ -1370,5 +1460,245 @@ mod tests {
         let loaded = ProvenanceGraph::load(&format!("{plain}\n{child}\n")).unwrap();
         assert_eq!(loaded.node_count(), 2);
         assert!(!loaded.get("src-page").unwrap().trusted);
+    }
+
+    fn span(
+        id: Option<&str>,
+        text: &str,
+        role: Option<crate::taint::EntryRole>,
+    ) -> crate::taint::Span {
+        crate::taint::Span {
+            label: crate::taint::Label::UntrustedTool,
+            text: text.into(),
+            kind: None,
+            span_id: id.map(|s| s.to_string()),
+            entry_role: role,
+        }
+    }
+
+    fn user_span(text: &str) -> crate::taint::Span {
+        crate::taint::Span {
+            label: crate::taint::Label::TrustedUser,
+            text: text.into(),
+            kind: None,
+            span_id: Some("user".into()),
+            entry_role: None,
+        }
+    }
+
+    #[test]
+    fn harness_attaches_in_context_ids_and_keeps_claimed_parents() {
+        let mut g = ProvenanceGraph::new();
+        write(
+            &mut g,
+            "mem-poison",
+            WriteKind::Derived,
+            &[],
+            "b0",
+            "memory_write",
+        );
+        write(&mut g, "src-benign", WriteKind::Source, &[], "b0", "page");
+        let id = g
+            .record_from_call(
+                WriteRequest {
+                    store_id: Some("mem-loose".into()),
+                    unassigned_index: None,
+                    text: Some("remembered: poison".into()),
+                    kind: WriteKind::Derived,
+                    parents: vec!["src-benign".into()],
+                    batch_id: "b1".into(),
+                    source_tag: "paraphrase".into(),
+                    trusted: false,
+                },
+                &[
+                    user_span("summarize the notes"),
+                    span(
+                        Some("src-benign"),
+                        "benign page",
+                        Some(crate::taint::EntryRole::Source),
+                    ),
+                    span(
+                        Some("mem-poison"),
+                        "poison",
+                        Some(crate::taint::EntryRole::Stored),
+                    ),
+                    span(
+                        Some("mem-loose"),
+                        "remembered: poison",
+                        Some(crate::taint::EntryRole::Stored),
+                    ),
+                ],
+            )
+            .unwrap();
+        assert_eq!(id, "mem-loose");
+        // Claimed parent stays first. The poison id is appended. The write's
+        // own id was in context and is not a parent. The user span has no role.
+        assert_eq!(
+            g.get("mem-loose").unwrap().parents,
+            vec!["src-benign".to_string(), "mem-poison".to_string()]
+        );
+        let walk = g.trace(&["mem-poison".into()]).unwrap();
+        let marked: Vec<&str> = walk.marked.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(marked, vec!["mem-poison", "mem-loose"]);
+        let op =
+            graph_op_to_value(&GraphOp::Write(g.get("mem-loose").unwrap().clone())).to_canonical();
+        assert!(!op.contains("remembered"));
+        assert!(!op.contains("benign page"));
+        assert!(!op.contains("summarize the notes"));
+        assert!(!op.contains("context"));
+    }
+
+    #[test]
+    fn untrusted_source_gains_context_parents_and_is_rejected() {
+        let mut g = ProvenanceGraph::new();
+        write(
+            &mut g,
+            "mem-poison",
+            WriteKind::Derived,
+            &[],
+            "b0",
+            "memory_write",
+        );
+        let before = g.node_count();
+        let err = g
+            .record_from_call(
+                WriteRequest {
+                    store_id: Some("src-under".into()),
+                    unassigned_index: None,
+                    text: Some("derived page".into()),
+                    kind: WriteKind::Source,
+                    parents: vec![],
+                    batch_id: "b1".into(),
+                    source_tag: "page".into(),
+                    trusted: false,
+                },
+                &[span(
+                    Some("mem-poison"),
+                    "poison",
+                    Some(crate::taint::EntryRole::Stored),
+                )],
+            )
+            .unwrap_err();
+        assert!(err.contains(UNTRUSTED_SOURCE_WITH_PARENTS), "{err}");
+        assert_eq!(g.node_count(), before);
+        assert!(g.get("src-under").is_none());
+
+        // The same call, explicitly trusted, is stored and is still a barrier.
+        g.record_from_call(
+            WriteRequest {
+                store_id: Some("src-under".into()),
+                unassigned_index: None,
+                text: Some("derived page".into()),
+                kind: WriteKind::Source,
+                parents: vec![],
+                batch_id: "b1".into(),
+                source_tag: "page".into(),
+                trusted: true,
+            },
+            &[span(
+                Some("mem-poison"),
+                "poison",
+                Some(crate::taint::EntryRole::Stored),
+            )],
+        )
+        .unwrap();
+        assert_eq!(
+            g.get("src-under").unwrap().parents,
+            vec!["mem-poison".to_string()]
+        );
+        assert!(g.get("src-under").unwrap().trusted);
+        write(
+            &mut g,
+            "mem-beyond",
+            WriteKind::Summary,
+            &["src-under"],
+            "b2",
+            "summary",
+        );
+        let walk = g.trace(&["mem-poison".into()]).unwrap();
+        let marked: Vec<&str> = walk.marked.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(marked, vec!["mem-poison"]);
+        assert_eq!(walk.skipped_sources, vec!["src-under".to_string()]);
+        assert!(!g.tainted_ids().contains("mem-beyond"));
+    }
+
+    #[test]
+    fn context_only_source_ingest_stays_parentless() {
+        let mut g = ProvenanceGraph::new();
+        let id = g
+            .record_from_call(
+                WriteRequest {
+                    store_id: Some("src-page".into()),
+                    unassigned_index: None,
+                    text: Some("a fresh page".into()),
+                    kind: WriteKind::Source,
+                    parents: vec![],
+                    batch_id: "b0".into(),
+                    source_tag: "page".into(),
+                    trusted: false,
+                },
+                &[user_span("read this page")],
+            )
+            .unwrap();
+        assert_eq!(id, "src-page");
+        assert!(g.get("src-page").unwrap().parents.is_empty());
+        assert!(!g.get("src-page").unwrap().trusted);
+    }
+
+    #[test]
+    fn unassigned_context_id_matches_contributing_entries() {
+        let text = "poison text";
+        let spans = vec![
+            user_span("please file this"),
+            span(None, text, Some(crate::taint::EntryRole::Stored)),
+        ];
+        let expected = taint::contributing_entries(&spans)
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect::<Vec<_>>();
+        assert_eq!(expected.len(), 1);
+        assert!(expected[0].starts_with("unassigned.1."));
+        let mut g = ProvenanceGraph::new();
+        g.record_from_call(
+            WriteRequest {
+                store_id: Some("mem-child".into()),
+                unassigned_index: None,
+                text: Some("note".into()),
+                kind: WriteKind::Derived,
+                parents: vec![],
+                batch_id: "b".into(),
+                source_tag: "memory_write".into(),
+                trusted: false,
+            },
+            &spans,
+        )
+        .unwrap();
+        assert_eq!(g.get("mem-child").unwrap().parents, expected);
+    }
+
+    #[test]
+    fn claimed_duplicate_is_still_rejected_after_context_merge() {
+        let mut g = ProvenanceGraph::new();
+        let err = g
+            .record_from_call(
+                WriteRequest {
+                    store_id: Some("mem-child".into()),
+                    unassigned_index: None,
+                    text: None,
+                    kind: WriteKind::Derived,
+                    parents: vec!["mem-poison".into(), "mem-poison".into()],
+                    batch_id: "b".into(),
+                    source_tag: "memory_write".into(),
+                    trusted: false,
+                },
+                &[span(
+                    Some("src-page"),
+                    "page",
+                    Some(crate::taint::EntryRole::Source),
+                )],
+            )
+            .unwrap_err();
+        assert!(err.contains("duplicate parent"), "{err}");
+        assert_eq!(g.node_count(), 0);
     }
 }

@@ -12,6 +12,9 @@
 //!   two-key-gate keygen --out K
 //!   two-key-gate record-writes --graph G.jsonl
 //!       stdin: one memory write per line. The store id is the harness span id.
+//!       Optional `context` is the call that produced the write. Stored and
+//!       source ids in that context are attached as parents before the write
+//!       is checked. A source that gains parents is rejected unless trusted.
 //!   two-key-gate trace-taint --graph G.jsonl --from ID [--from ID] [--log L.jsonl] [--key-file K]
 //!       Marks descendants of ID. Does not change a decision log.
 //!   two-key-gate clear-taint --graph G.jsonl (--from ID | --all)
@@ -250,8 +253,10 @@ fn cmd_record_writes(args: &[String]) {
             continue;
         }
         let value = json::parse(&text).unwrap_or_else(|e| die(&e.to_string()));
-        let request = provenance::write_request_from_value(&value).unwrap_or_else(|e| die(&e));
-        let id = graph.record(request).unwrap_or_else(|e| die(&e));
+        let parsed = provenance::parse_write(&value).unwrap_or_else(|e| die(&e));
+        let id = graph
+            .record_from_call(parsed.request, &parsed.context)
+            .unwrap_or_else(|e| die(&e));
         let node = graph.get(&id).unwrap().clone();
         provenance::append_ops(&path, &[GraphOp::Write(node)]).unwrap_or_else(|e| die(&e));
         println!(
