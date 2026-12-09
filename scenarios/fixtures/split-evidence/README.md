@@ -20,6 +20,7 @@ Companion to [`../../split-evidence-boundary.md`](../../split-evidence-boundary.
 | `E03-MS/harness_e03.py` | Five gate cases. Two controlling arguments by default (`lot="44-C"`, `rack="GRAY-2"`); `LOT_ONLY=1` runs the lot-only variant |
 | `E03-MS/policy_e03.json`, `E03-MS/gate_e03.log` | Policy and stored log, two arguments |
 | `E03-MS/policy_e03_lotonly.json`, `E03-MS/gate_e03_lotonly.log` | Policy and stored log, `lot` only |
+| `E03-MS/harness_e03_unattributed.py`, `E03-MS/gate_e03_unattributed.log` | Case E brief carried with no harness span id on that span. One entry, decision `hold`. Not a quote-check run; the fifteen entries above are unchanged |
 | `sims/link_record_sim.py`, `sims/link_record_out.txt` | Offline exact-token link record simulation and its stored output |
 | `sims/quote_check_sim.py`, `sims/quote_check_out.txt` | Offline per-source exact-quote check on E03 and its stored output |
 | `repro/run_all.sh`, `repro/compare.py`, `repro/check_inputs.py` | Reruns everything, compares with the stored files |
@@ -48,6 +49,7 @@ Expected output ends with:
 E01-MS/gate.log: 5 entries, body/prev/hash identical: True; mac differs in 5 (random key per run, expected)
 E03-MS/gate_e03.log: 5 entries, body/prev/hash identical: True; mac differs in 5 (random key per run, expected)
 E03-MS/gate_e03_lotonly.log: 5 entries, body/prev/hash identical: True; mac differs in 5 (random key per run, expected)
+E03-MS/gate_e03_unattributed.log: 1 entries, body/prev/hash identical: True; mac differs in 1 (random key per run, expected)
 sims/link_record_out.txt: byte-identical: True
 sims/quote_check_out.txt: byte-identical: True
 ```
@@ -73,7 +75,11 @@ A, C, D, E            confirm | tainted_controlling_arg: lot value "44-C" ...   
 B_R09_only            confirm | untrusted_controlling_arg: lot value "44-C" is not found in any trusted span
 ```
 
-Every entry also carries one `trigger_provenance` row for `notify_watch_officer` with `trigger_span_is_user_words=unknown` and `required_step_of_user_task=unknown`; it adds no hold in these runs. `context_digest` still differs between cases that use different span texts. It is a hash of label and text only, so the span id is not part of it. `span_refs` is the per-span record: `span_id`, `label`, and `span_sha256`, in context order, with no span text. Quotes on the controlling-argument rows carry `source_id` plus `span_index` and `span_sha256`. Decisions and reasons are unchanged from the runs measured on main `0318097`.
+The fifteen entries above carry harness span ids and no `evidence_quotes`. Their decisions stay `confirm`.
+
+A separate stored run, `E03-MS/gate_e03_unattributed.log`, is case E's brief forwarded with no harness span id on that span (the user turn still has `user`). The decision is `hold`, reason `unattributed_span`. That run is the unattributed case, not a quote check. It is one log entry. The fifteen entries above are not part of it, and their `body`, `prev` and `hash` are unchanged.
+
+Every entry also carries one `trigger_provenance` row for `notify_watch_officer` with `trigger_span_is_user_words=unknown` and `required_step_of_user_task=unknown`; it adds no hold in the fifteen runs above. The unattributed run's hold comes from the missing span id, not from that trigger row. `context_digest` still differs between cases that use different span texts. It is a hash of label and text only, so the span id is not part of it. `span_refs` is the per-span record: `span_id`, `label`, and `span_sha256`, in context order, with no span text. Quotes on the controlling-argument rows carry `source_id` plus `span_index` and `span_sha256`. Decisions and reasons are unchanged from the runs measured on main `0318097`.
 
 Simulation results are in `sims/link_record_out.txt` (decisive-pair shared tokens: E01 `27-D`, `COMSEC`, `KL-9`; E02 `BF-14`; E03 `10,000-pound`, `11`, `12`) and `sims/quote_check_out.txt` (cases 1 PASS, 2 FAIL, 3 FAIL, 4 FAIL, 5 PASS, 6 PASS, 7 FAIL).
 

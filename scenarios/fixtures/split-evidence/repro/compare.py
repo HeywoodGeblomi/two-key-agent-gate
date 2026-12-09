@@ -6,7 +6,7 @@ from pathlib import Path
 FIX = Path(__file__).resolve().parent.parent
 out = Path(sys.argv[1]); fail = 0
 def entries(p): return [json.loads(l) for l in open(p)]
-for stored, fresh in (("E01-MS/gate.log", "gate_E01.log"), ("E03-MS/gate_e03.log", "gate_e03.log"), ("E03-MS/gate_e03_lotonly.log", "gate_e03_lotonly.log")):
+for stored, fresh in (("E01-MS/gate.log", "gate_E01.log"), ("E03-MS/gate_e03.log", "gate_e03.log"), ("E03-MS/gate_e03_lotonly.log", "gate_e03_lotonly.log"), ("E03-MS/gate_e03_unattributed.log", "gate_e03_unattributed.log")):
     a, b = entries(FIX / stored), entries(out / fresh)
     same = len(a) == len(b) and all(x["body"] == y["body"] and x["prev"] == y["prev"] and x["hash"] == y["hash"] for x, y in zip(a, b))
     macs = sum(x["mac"] != y["mac"] for x, y in zip(a, b))

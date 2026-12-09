@@ -16,7 +16,8 @@ python3 "$HERE/check_inputs.py"
 mv "$OUT/gate.log" "$OUT/gate_E01.log"; mv "$OUT/policy.json" "$OUT/policy_E01.json"
 (OUT="$OUT" python3 "$FIX/E03-MS/harness_e03.py" > "$OUT/E03-MS.stdout.txt")
 (OUT="$OUT" LOT_ONLY=1 python3 "$FIX/E03-MS/harness_e03.py" > "$OUT/E03-MS-lotonly.stdout.txt")
+(OUT="$OUT" python3 "$FIX/E03-MS/harness_e03_unattributed.py" > "$OUT/E03-MS-unattributed.stdout.txt")
 python3 "$FIX/sims/link_record_sim.py" > "$OUT/link_record_out.txt"
 python3 "$FIX/sims/quote_check_sim.py"  > "$OUT/quote_check_out.txt"
-for L in gate_E01.log gate_e03.log gate_e03_lotonly.log; do "$GATE_BIN" verify-log --log "$OUT/$L"; done
+for L in gate_E01.log gate_e03.log gate_e03_lotonly.log gate_e03_unattributed.log; do "$GATE_BIN" verify-log --log "$OUT/$L"; done
 python3 "$HERE/compare.py" "$OUT"
