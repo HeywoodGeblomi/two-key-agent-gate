@@ -9,7 +9,9 @@ use two_key_gate::gate::{parse_request, Gate, Outcome};
 use two_key_gate::json::{self, Value};
 use two_key_gate::log::DecisionLog;
 use two_key_gate::policy::Policy;
-use two_key_gate::provenance::{flag_decision_log, ProvenanceGraph, WriteKind, WriteRequest};
+use two_key_gate::provenance::{
+    flag_decision_log, ProvenanceGraph, TaintTier, WriteKind, WriteRequest,
+};
 use two_key_gate::service::{contributing_entries_for_log, process_line};
 use two_key_gate::signals::{answer_is_alarming, signals_fire, Tri};
 use two_key_gate::taint::unassigned_entry_id;
@@ -302,7 +304,7 @@ fn walk_flags_the_log_and_leaves_the_decision_and_the_bytes_alone() {
     assert_eq!(marked, vec!["mem-poison", "mem-copy"]);
     assert!(!graph.tainted_ids().contains("mem-benign"));
 
-    let flags = flag_decision_log(&before.bytes, &graph.tainted_ids(), Some(&KEY)).unwrap();
+    let flags = flag_decision_log(&before.bytes, &graph.tainted_tiers(), Some(&KEY)).unwrap();
     assert!(flags.mac_checked);
     assert_eq!(flags.flagged.len(), 1);
     assert_eq!(flags.flagged[0].decision.as_deref(), Some("confirm"));
@@ -310,6 +312,10 @@ fn walk_flags_the_log_and_leaves_the_decision_and_the_bytes_alone() {
     assert_eq!(
         flags.flagged[0].tainted_ids,
         vec!["mem-copy".to_string(), "mem-poison".to_string()]
+    );
+    assert_eq!(
+        flags.flagged[0].tiers,
+        vec![TaintTier::Direct, TaintTier::Direct]
     );
     assert_eq!(flags.decisions_without_contributing_entries, 0);
     assert!(flags.untrusted_spans_without_entry_role.is_empty());
@@ -324,7 +330,7 @@ fn walk_flags_the_log_and_leaves_the_decision_and_the_bytes_alone() {
     graph.clear_root("mem-poison").unwrap();
     assert!(graph.tainted_ids().is_empty());
     assert_eq!(graph.node_count(), 4);
-    let cleared = flag_decision_log(&before.bytes, &graph.tainted_ids(), None).unwrap();
+    let cleared = flag_decision_log(&before.bytes, &graph.tainted_tiers(), None).unwrap();
     assert!(cleared.flagged.is_empty());
     assert!(!cleared.mac_checked);
 }
@@ -385,7 +391,7 @@ fn unassigned_fallback_joins_the_log_when_the_index_matches() {
     assert_eq!(root, first);
     assert_eq!(copy, second);
     graph.trace(&[root]).unwrap();
-    let flags = flag_decision_log(&logged.bytes, &graph.tainted_ids(), None).unwrap();
+    let flags = flag_decision_log(&logged.bytes, &graph.tainted_tiers(), None).unwrap();
     assert_eq!(flags.flagged.len(), 1);
     assert_eq!(flags.flagged[0].tainted_ids, vec![first, second]);
     assert_eq!(flags.flagged[0].decision.as_deref(), Some("hold"));
@@ -671,7 +677,7 @@ fn trace_taint_flags_non_named_question_confirms_and_holds() {
     .map(str::to_string)
     .collect();
     graph.trace(&roots).unwrap();
-    let flags = flag_decision_log(&bytes, &graph.tainted_ids(), Some(&KEY)).unwrap();
+    let flags = flag_decision_log(&bytes, &graph.tainted_tiers(), Some(&KEY)).unwrap();
     let flagged_ids: Vec<&str> = flags
         .flagged
         .iter()
@@ -746,7 +752,7 @@ fn spans_with_no_entry_role_are_listed_as_untraced() {
         "memory_write",
     );
     graph.trace(&["mem-poison".into()]).unwrap();
-    let flags = flag_decision_log(&logged.bytes, &graph.tainted_ids(), None).unwrap();
+    let flags = flag_decision_log(&logged.bytes, &graph.tainted_tiers(), None).unwrap();
     assert!(
         flags.flagged.is_empty(),
         "the log never named mem-poison, so the line is not flagged"
@@ -886,6 +892,30 @@ fn cli_record_trace_and_clear_roundtrip() {
         .map(|n| n.get("id").unwrap().as_str().unwrap())
         .collect();
     assert_eq!(marked, vec!["mem-poison", "mem-copy"]);
+    let tiers: Vec<&str> = report
+        .get("marked")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n.get("tier").unwrap().as_str().unwrap())
+        .collect();
+    assert_eq!(tiers, vec!["direct", "direct"]);
+    let decision_tiers = report
+        .get("log")
+        .unwrap()
+        .get("flagged_decisions")
+        .unwrap()
+        .as_array()
+        .unwrap()[0]
+        .get("tiers")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tier| tier.as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert!(decision_tiers.iter().all(|tier| *tier == "direct"));
     assert!(report
         .get("tainted_ids")
         .unwrap()
@@ -971,7 +1001,6 @@ fn cli_record_writes_attaches_context_parents_and_rejects_untrusted_source() {
     let stored = std::fs::read_to_string(&graph_path).unwrap();
     assert!(!stored.contains(poison));
     assert!(!stored.contains("benign page"));
-    assert!(!stored.contains("context"));
     let node = json::parse(stored.lines().next().unwrap()).unwrap();
     let parents: Vec<&str> = node
         .get("parents")
@@ -981,7 +1010,18 @@ fn cli_record_writes_attaches_context_parents_and_rejects_untrusted_source() {
         .iter()
         .map(|p| p.as_str().unwrap())
         .collect();
-    assert_eq!(parents, vec!["src-benign", "mem-poison"]);
+    let context_parents: Vec<&str> = node
+        .get("context_parents")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_str().unwrap())
+        .collect();
+    assert_eq!(parents, vec!["src-benign"]);
+    assert_eq!(context_parents, vec!["mem-poison"]);
+    assert!(!stored.contains("entry_role"));
+    assert!(!stored.contains("\"context\""));
 
     let rejected = format!(
         r#"{{"store_id":"src-under","kind":"source","parents":[],"batch_id":"b1","source_tag":"page","text":"derived page","context":[{{"label":"untrusted_tool","text":"{poison}","span_id":"mem-poison","entry_role":"stored"}}]}}"#
@@ -1006,5 +1046,45 @@ fn cli_record_writes_attaches_context_parents_and_rejects_untrusted_source() {
     assert!(err.contains("untrusted_source_with_parents"), "{err}");
     let stored = std::fs::read_to_string(&graph_path).unwrap();
     assert!(!stored.contains("src-under"));
+
+    let traced = Command::new(&exe)
+        .args(["trace-taint", "--graph"])
+        .arg(&graph_path)
+        .args(["--from", "mem-poison"])
+        .output()
+        .unwrap();
+    assert!(
+        traced.status.success(),
+        "{}",
+        String::from_utf8_lossy(&traced.stderr)
+    );
+    let report = json::parse(&String::from_utf8(traced.stdout).unwrap()).unwrap();
+    let tiers: Vec<(&str, &str)> = report
+        .get("marked")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| {
+            (
+                n.get("id").unwrap().as_str().unwrap(),
+                n.get("tier").unwrap().as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        tiers,
+        vec![("mem-poison", "direct"), ("mem-loose", "context")]
+    );
+    let cleared = Command::new(&exe)
+        .args(["clear-taint", "--graph"])
+        .arg(&graph_path)
+        .args(["--from", "mem-poison"])
+        .output()
+        .unwrap();
+    assert!(cleared.status.success(), "{}", String::from_utf8_lossy(&cleared.stderr));
+    let loaded = two_key_gate::provenance::load_path(graph_path.to_str().unwrap()).unwrap();
+    assert!(loaded.tainted_ids().is_empty());
+    assert!(loaded.get("mem-loose").is_some());
     let _ = std::fs::remove_dir_all(&dir);
 }

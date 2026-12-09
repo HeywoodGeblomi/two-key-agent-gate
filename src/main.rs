@@ -13,14 +13,17 @@
 //!   two-key-gate record-writes --graph G.jsonl
 //!       stdin: one memory write per line. The store id is the harness span id.
 //!       Optional `context` is the call that produced the write. Stored and
-//!       source ids in that context are attached as parents before the write
-//!       is checked. A source that gains parents is rejected unless trusted.
+//!       source ids in that context that the writer did not claim are stored
+//!       as `context_parents`. `parents` stays the writer's list. A source
+//!       with either list non-empty is rejected unless trusted.
 //!       `ingest: tool_output` classifies the row: source when the call read
-//!       no memory, cached_tool_output when it did. Tool outputs are not trusted.
+//!       no memory, cached_tool_output when it did, with those ids in
+//!       `context_parents`. Tool outputs are not trusted.
 //!   two-key-gate trace-taint --graph G.jsonl --from ID [--from ID] [--log L.jsonl] [--key-file K]
-//!       Marks descendants of ID. Does not change a decision log.
+//!       Marks descendants of ID through parents and context_parents.
+//!       Each mark is direct or context. Does not change a decision log.
 //!   two-key-gate clear-taint --graph G.jsonl (--from ID | --all)
-//!       Removes marks. Leaves every write in place.
+//!       Removes marks of both tiers. Leaves every write in place.
 //!
 //! Key file: 64+ hex chars (32+ bytes). Without --key-file, eval uses a fresh
 //! random key from /dev/urandom, so tokens are valid only for that process.
@@ -281,7 +284,7 @@ fn cmd_trace_taint(args: &[String]) {
         Some(log_path) => {
             let text = std::fs::read_to_string(&log_path).unwrap_or_else(|e| die(&format!("open log: {e}")));
             let key = arg_value(args, "--key-file").map(|p| load_key(&p));
-            let report = provenance::flag_decision_log(&text, &graph.tainted_ids(), key.as_deref()).unwrap_or_else(|e| die(&e));
+            let report = provenance::flag_decision_log(&text, &graph.tainted_tiers(), key.as_deref()).unwrap_or_else(|e| die(&e));
             Some(report)
         }
     };

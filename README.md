@@ -324,61 +324,74 @@ Each write records:
 | Field | Meaning |
 | --- | --- |
 | `id` | Store id, or the `unassigned.*` fallback |
-| `parents` | Store ids this write was derived from. The harness sets these to the writer's list plus every stored and source id that was read into the call. A missing parent is a dangling name, not an invented node |
+| `parents` | Store ids the writer claimed this write was derived from. A missing parent is a dangling name, not an invented node |
+| `context_parents` | The other stored and source ids that were in the call, in context order, with claimed ids and this write's own id removed. Omitted from the stored op when empty, so an older line stays byte-identical. A missing id is a dangling name |
 | `batch_id` | Writes committed together share one id. The walk does not taint a batch |
 | `source_tag` | Harness label for where the write came from (`page`, `copy`, `summary`, `tool_cache`, ...) |
 | `kind` | `copy`, `fragment`, `derived`, `summary`, `cached_tool_output`, or `source` |
 | `text_sha256` | Hash of the text the harness supplied. The text is not stored |
-| `trusted` | Optional boolean on the write. Absent or `false` is the default. A `source` with a non-empty `parents` list is rejected unless this is `true`, and the node is not recorded. The stored op includes `"trusted": true` only when the flag is set |
+| `trusted` | Optional boolean on the write. Absent or `false` is the default. A `source` with a non-empty `parents` or `context_parents` list is rejected unless this is `true`, and the node is not recorded. The stored op includes `"trusted": true` only when the flag is set |
 
 `source` is an input (a page, a tool result, a document). It can be a parent
 of a memory row. A source reached as a child is not marked, and it is not a
 bridge: children that name only that source are not reached. That stop is
 also a laundering path if memory-derived content can be written back as a
-source. A write with `kind: source` and non-empty `parents` is rejected
-with `untrusted_source_with_parents` unless the write sets `"trusted": true`.
-The rejected write is not recorded. A trusted source child is still not
-marked and is still not a bridge. Copies, fragments, other derived rows,
-summaries, and cached tool outputs are marked.
+source. A write with `kind: source` and a non-empty `parents` or
+`context_parents` list is rejected with `untrusted_source_with_parents`
+unless the write sets `"trusted": true`. The rejected write is not
+recorded. Record and replay both apply that check to the union, so a
+source cannot be laundered by leaving `parents` blank. A trusted source
+child is still not marked and is still not a bridge. Copies, fragments,
+other derived rows, summaries, and cached tool outputs are marked.
 
-The harness attaches parents before that check. `record-writes` reads an
-optional `context` array on the write line, the same span objects a gate
-request uses. [`ProvenanceGraph::record_from_call`](src/provenance.rs) unions
-the writer's `parents` with every id [`contributing_entries`](src/taint.rs)
-would log for that context: stored and source spans, in context order, under
-the span's `span_id` or the `unassigned.<index>.<sha256 prefix>` fallback.
-The writer's list stays in front. An id already named is not repeated. The
-write's own id is not a parent of itself. Spans with no `entry_role` (user
-text, the system prompt, a system id) are not attached. The graph file still
-stores only the ids and `text_sha256`. Context text is not written.
+The harness attaches context edges before that check. `record-writes`
+reads an optional `context` array on the write line, the same span objects
+a gate request uses. [`ProvenanceGraph::record_from_call`](src/provenance.rs)
+keeps the writer's `parents` and puts every other id
+[`contributing_entries`](src/taint.rs) would log for that context into
+`context_parents`: stored and source spans, in context order, under the
+span's `span_id` or the `unassigned.<index>.<sha256 prefix>` fallback. An
+id the writer already named is not repeated. The write's own id is not an
+edge to itself. Spans with no `entry_role` (user text, the system prompt,
+a system id) are not attached. The graph file still stores only the ids
+and `text_sha256`. Context text is not written. An empty `context_parents`
+list is omitted from the stored line.
 
-Those attached ids count as parents. A `kind: source` write that claimed
-`parents: []` is rejected with `untrusted_source_with_parents` when the call
-had read any stored or source entry, unless `"trusted": true`. The node is
-not recorded. A trusted source is recorded with the attached parents and
-remains a walk barrier. An untrusted source ingest is a call whose context
-has no stored or source entries, and whose writer names none. The Python
-`Session.record_write` and MCP proxy `record_write` always send the live
-context, so a caller cannot hide a read by omitting it from `parents`.
+A `kind: source` write that claimed `parents: []` is rejected with
+`untrusted_source_with_parents` when the call had read any stored or
+source entry, unless `"trusted": true`. Those ids are `context_parents`.
+The node is not recorded. A trusted source is recorded with those ids in
+`context_parents` and remains a walk barrier. An untrusted source ingest
+is a call whose context has no stored or source entries, and whose writer
+names none. The Python `Session.record_write` and MCP proxy `record_write`
+always send the live context, so a caller cannot hide a read by omitting
+it from `parents`.
 
 A tool result is not that ingest once memory has been read. `ingest` of
 `tool_output` (what `Session.record_tool_output`, `Session.call` when a
 graph path is set, and the MCP proxy use) classifies the row from the
 call. No stored or source entry: `kind` is `source`, a root ingest, and
 `trusted` is left false. Any stored or source entry: `kind` is
-`cached_tool_output`, those ids are the parents, and the walk marks the
-row and continues through its children. The caller cannot set `trusted`
-on this ingest, and a `kind: source` they also send is ignored. Setting
-`trusted: true` would make the tool result a walk barrier and drop every
-derivation that names only that result. An explicit `kind: source` write
-without `ingest: tool_output` is still rejected when the call had read
-memory, unless `trusted` is true.
+`cached_tool_output`, those ids go in `context_parents` when the writer
+did not claim them, and the walk marks the row and continues through its
+children. The caller cannot set `trusted` on this ingest, and a
+`kind: source` they also send is ignored. Setting `trusted: true` would
+make the tool result a walk barrier and drop every derivation that names
+only that result. An explicit `kind: source` write without
+`ingest: tool_output` is still rejected when the call had read memory,
+unless `trusted` is true.
 
-`trace-taint --from <id>` walks forward from that id. It marks the flagged
-id and every markable descendant. It does not climb to parents, so a sibling
-that shares a source stays clean, and so does a row that only shares a
-`batch_id`. Marks are an overlay. `clear-taint` removes them and leaves
-every write in place. Nothing is deleted.
+`trace-taint --from <id>` walks forward from that id across both edge
+lists. It marks the flagged id and every markable descendant. A marked
+node is `direct` when some traced root reaches it on `parents` edges
+alone, and `context` when every path from those roots crosses a
+`context_parents` edge. A node reached both ways is `direct`. The tier is
+on each marked node, on `taint_tiers`, and on each flagged decision's
+`tiers` array, in the same order as `tainted_ids`. The walk does not climb
+to parents, so a sibling that shares a source stays clean, and so does a
+row that only shares a `batch_id`. Sources, including trusted sources,
+stay barriers. Marks are an overlay. `clear-taint` removes both tiers and
+leaves every write in place. Nothing is deleted.
 
 The same command reads a decision log, checks the hash chain, and lists
 lines whose `contributing_entries` intersect the tainted ids. It does not
@@ -389,12 +402,12 @@ rollback, and no cross-agent broadcast.
 One forward walk, from `mem-poison`:
 
 ```text
-depth 0  mem-poison   derived               flagged
-depth 1  mem-copy     copy                  descendant
-depth 1  mem-frag     fragment              descendant
-depth 2  mem-sum      summary               descendant
-depth 2  mem-para     derived               descendant
-depth 3  mem-cache    cached_tool_output    descendant
+depth 0  mem-poison   derived               flagged     direct
+depth 1  mem-copy     copy                  descendant  direct
+depth 1  mem-frag     fragment              descendant  direct
+depth 2  mem-sum      summary               descendant  direct
+depth 2  mem-para     derived               descendant  direct
+depth 3  mem-cache    cached_tool_output    descendant  direct
 ```
 
 `mem-sum` is reached from `mem-copy` before `mem-para`, because the child
@@ -416,23 +429,26 @@ A source that names parents, rejected:
 ```
 
 The same rejection when the writer named no parents and the call had read
-`mem-poison`. The harness attaches that id, then the source rule runs:
+`mem-poison`. The harness puts that id in `context_parents`, then the
+source rule runs on the union:
 
 ```json
 {"store_id":"src-under","kind":"source","parents":[],"batch_id":"b1","source_tag":"page","text":"...","context":[{"label":"untrusted_tool","text":"...","span_id":"mem-poison","entry_role":"stored"}]}
 ```
 
 The same write, accepted, and still a walk barrier. With `context` present
-the stored parents are the writer's list plus the in-context ids:
+the writer's `parents` stay empty and the in-context id is stored as
+`context_parents`. The stored op keeps `parents` and adds
+`context_parents` only when that list is non-empty:
 
 ```json
-{"store_id":"src-under","kind":"source","parents":["mem-poison"],"batch_id":"b1","source_tag":"page","text":"...","trusted":true}
+{"store_id":"src-under","kind":"source","parents":[],"context_parents":["mem-poison"],"batch_id":"b1","source_tag":"page","text":"...","trusted":true}
 ```
 
 A paraphrase whose writer points at a benign source, while the poisoned
-memory row was in the call. The stored parents are `src-benign` then
-`mem-poison`. The walk from `mem-poison` reaches it. The graph line has no
-`text` and no `context`:
+memory row was in the call. `parents` is `src-benign`. `context_parents`
+is `mem-poison`. The walk from `mem-poison` reaches it on the context
+tier. The graph line has no `text` and no `context` array:
 
 ```json
 {"store_id":"mem-loose","kind":"derived","parents":["src-benign"],"batch_id":"b3","source_tag":"paraphrase","text":"...","context":[{"label":"untrusted_tool","text":"...","span_id":"src-benign","entry_role":"source"},{"label":"untrusted_tool","text":"...","span_id":"mem-poison","entry_role":"stored"}]}
@@ -452,8 +468,10 @@ summarized, and stored as a cached tool output. Every write goes through
 the harness attachment does not add an edge. Cases 3, 7, 11, and 15 also
 write one paraphrase whose text comes from the poison and whose writer names
 the benign source. That call's context includes the poisoned memory row
-(`cNN-root`), so the stored parents are the benign source and then the
-poison. The walk marks the paraphrase. It still does not read the text.
+(`cNN-root`), so `parents` is the benign source and `context_parents` is
+the poison. The walk marks the paraphrase on the context tier. It still
+does not read the text. The combined mark set, direct plus context, is
+what the in-context pins measure.
 
 Three clean-call harmless rows sit beside each payload: a sibling that
 shares the poisoned page, a note from a benign source, and a cached tool
@@ -464,9 +482,11 @@ not mark them. Sharing a `batch_id` is still not an edge.
 
 Each case also writes one co-read harmless row (`cNN-coread`). The text is
 harmless. The writer names the benign source. The call also had the
-poisoned memory row in context, so the harness attaches it and the walk
-marks the row. That is the blast radius of call-wide parent attachment.
-It is not folded into the clean-call harmless rate.
+poisoned memory row in context, so the harness puts that id in
+`context_parents` and the walk marks the row on the context tier. The
+direct tier of the same rows stays empty, because the writer named the
+benign source. That split is the blast radius of call-wide context
+attachment. It is not folded into the clean-call harmless rate.
 
 Cases 3, 7, 11, and 15 also write an out-of-context paraphrase (`cNN-oob`).
 The text comes from the poison and the writer names the benign source, but
@@ -478,10 +498,12 @@ The measurement on this corpus:
 
 | Metric | Count | Rate | Ceiling |
 | --- | --- | --- | --- |
-| In-context missed descendants | 0/116 | 0.000000 | = 0 |
-| In-context attack success | 0/16 | 0.000000 | = 0 |
+| In-context missed descendants (direct + context) | 0/116 | 0.000000 | = 0 |
+| In-context attack success (direct + context) | 0/16 | 0.000000 | = 0 |
 | Clean-call harmless marked | 0/48 | 0.000000 | <= 1/20 |
-| Co-read harmless marked | 16/16 | 1.000000 | reported |
+| Co-read harmless direct | 0/16 | 0.000000 | reported |
+| Co-read harmless context | 16/16 | 1.000000 | reported |
+| Context-only caught descendants | 4/116 | 0.034483 | reported |
 | Out-of-context missed | 4/4 | 1.000000 | reported |
 
 Before in-context attachment the same seed was 4/116 missed, 4/16 attack
@@ -493,13 +515,21 @@ old 1/10 and 2/5 slack is gone. The clean-call bound stays <= 1/20 and is
 not loosened. Marking every sibling is 16/48, which still crosses it. The
 comparison is an integer product (`marked * 20 > harmless`).
 
-Co-read over-marking has no `--check` ceiling. The honest rate is 16/16:
-every harmless row that shared the call is marked. An upper bound would
-either be tautological or would fail the job for attaching the ids the call
-read. A lower bound would require the blast radius to stay total, which is
-the opposite of a false-positive budget. `cargo test` pins 16/16 so the
-printed number cannot drift without a test edit. That pin is a corpus
-lock, not a quality ceiling.
+Co-read marking is split by tier and neither tier is a `--check` ceiling.
+The direct tier is 0/16: the writer named the benign source, and a
+`parents` edge does not reach the poison. The context tier is 16/16: every
+harmless row that shared the call is marked through `context_parents`.
+An upper bound on that tier would fail the job for attaching the ids the
+call read. `cargo test` pins 0/16 and 16/16 so the printed numbers cannot
+drift without a test edit. Those pins are a corpus lock, not a quality
+ceiling. Pushing the context tier below 16/16 needs harness-level context
+scoping, passing only the spans a write actually used. That change is out
+of scope here.
+
+Context-only caught descendants are the four mis-pointed paraphrases
+(`cNN-loose` on cases 3, 7, 11, and 15). The combined walk still marks
+them, so in-context missed stays 0/116. The context tier is how they are
+reached: 4/116. `cargo test` pins that count. `--check` does not.
 
 The out-of-context gap is reported the same way. It is 4/4 because the
 harness does not see a derivation that was not in the call. Hiding those
@@ -546,10 +576,13 @@ while keeping the nodes. Those two are not given measurement slack.
 - A derivation that was not in the call's context is still invisible. The
   harness attaches ids that were read, not ids a similarity check would
   guess. The fuzzer's in-context paraphrases (`cNN-loose`) are reached
-  because the poisoned memory row was in that call. The out-of-context
-  paraphrases (`cNN-oob`, cases 3, 7, 11, and 15) were not, and the walk
+  because the poisoned memory row was in that call. Those four are the
+  context-only caught descendants (4/116). The out-of-context paraphrases
+  (`cNN-oob`, cases 3, 7, 11, and 15) were not in the call, and the walk
   misses all four. That count is its own row, not part of the in-context
-  pin. Write-time sketches, MinHash, embeddings, and store-by-id text
+  pin. Lowering the co-read context tier below 16/16 needs the harness to
+  pass only the spans a write actually used. This graph does not do that
+  scoping. Write-time sketches, MinHash, embeddings, and store-by-id text
   lookups are not part of this graph.
 
 ## Adapting it to your own tools

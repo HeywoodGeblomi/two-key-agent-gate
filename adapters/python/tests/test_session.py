@@ -200,7 +200,8 @@ def test_record_write_attaches_in_context_ids_and_rejects_untrusted_source(gate,
     digest = hashlib.sha256(b"row with no harness id").hexdigest()
     unassigned = f"unassigned.4.{digest[:12]}"
     rows = [json.loads(line) for line in graph.read_text().splitlines() if line.strip()]
-    assert rows[0]["parents"] == ["src-benign", "mem-poison", unassigned]
+    assert rows[0]["parents"] == ["src-benign"]
+    assert rows[0]["context_parents"] == ["mem-poison", unassigned]
     raw = graph.read_text()
     assert "poison text" not in raw
     assert "remembered" not in raw
@@ -235,7 +236,8 @@ def test_record_write_attaches_in_context_ids_and_rejects_untrusted_source(gate,
     assert trusted == "src-under"
     rows = [json.loads(line) for line in graph.read_text().splitlines() if line.strip()]
     assert rows[-1]["trusted"] is True
-    assert rows[-1]["parents"] == ["mem-poison", "src-benign", unassigned]
+    assert rows[-1]["parents"] == []
+    assert rows[-1]["context_parents"] == ["mem-poison", "src-benign", unassigned]
     assert "derived page" not in graph.read_text()
 
 
@@ -252,6 +254,7 @@ def test_tool_output_is_source_at_root_and_cached_after_memory(gate, tmp_path):
     root = _rows(graph)[0]
     assert root["kind"] == "source"
     assert root["parents"] == []
+    assert "context_parents" not in root
     assert "trusted" not in root
     assert "a fresh page" not in graph.read_text()
 
@@ -283,7 +286,8 @@ def test_tool_output_is_source_at_root_and_cached_after_memory(gate, tmp_path):
     assert s.record_tool_output("tool said pay eve", store_id="span-tool") == "span-tool"
     tool = [row for row in _rows(graph) if row["id"] == "span-tool"][0]
     assert tool["kind"] == "cached_tool_output"
-    assert tool["parents"] == ["src-page", "mem-poison"]
+    assert tool["parents"] == []
+    assert tool["context_parents"] == ["src-page", "mem-poison"]
     assert "trusted" not in tool
 
     # A later row that names only the tool output. Its call does not also
