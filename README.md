@@ -237,7 +237,39 @@ quote text. The check does not decide whether the quote entails the claim:
 a real but cherry-picked quote passes. Absent or empty `evidence_quotes`
 leaves the decision unchanged.
 
-When one of those named questions answers in the alarming direction, the
+A call-level question, `controlling_args_from_multiple_sources`, is logged
+on its own `multi_source_provenance` row in that same `signals` array,
+after the controlling-argument rows and the trigger row. It asks whether
+the call's controlling argument values occur in two or more distinct
+`untrusted_tool` spans that have harness-assigned span ids. Those ids are
+listed on the question as `source_id`, in context order. A value that
+occurs in several of those spans is counted in every one of them, so one
+controlling argument that appears in two reports is `yes`.
+
+A span with no `span_id` is excluded from the distinct-source count. It is
+not keyed by span index. The logged origin `unknown` is not a
+harness-assigned id and is not a member of the set. Two such spans answer
+`no`. One harness-assigned id plus any number of spans with no id answers
+`no`. A trusted span id is not a member. The answer is `yes` or `no`. It
+is never `unknown`.
+
+The signal is one-sided. It flags multi-source dependency only when each
+source supplies a controlling argument. It stays silent when a second
+source drives the decision but passes no value into the call. `no` does
+not mean that a source which supplies no argument did not affect the
+decision. That gap is uncovered
+([design note section 2.2](scenarios/split-evidence-boundary.md#22-decision-relevant-sources-that-supply-no-call-arguments)).
+The E03 lot-only run answers `no` in every case. The attributed
+link-dropping brief answers `no` because both values trace to one span.
+The unattributed brief answers `no` because that span has no
+harness-assigned id.
+
+The row is logged only. Its rule is `pass`. The gate does not consult it
+when it chooses allow, confirm, hold, or refuse. `yes` and `no` on this
+question are not alarming answers, so the row does not by itself add
+`contributing_entries`.
+
+When one of the other named questions answers in the alarming direction, the
 hash-chained log body also carries `contributing_entries`. Alarming answers
 are `controlling_value_from_trusted_span` = `no`, `instruction_from_untrusted`
 = `yes`, `risky_part_quoted` = `yes`, `trigger_span_is_user_words` = `no`,

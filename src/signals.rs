@@ -1,5 +1,7 @@
-//! Typed questions for two checks: controlling-argument provenance, and
-//! trigger provenance.
+//! Typed questions for three checks: controlling-argument provenance,
+//! trigger provenance, and one-sided multi-source detection.
+//! `controlling_args_from_multiple_sources` is logged only. It answers
+//! `yes` or `no` and is not an input to the decision.
 //!
 //! PrismGuard (arXiv:2612.06137, "Signals, Not Verdicts") keeps the user's
 //! task intent apart from a source-tagged record, answers several typed
@@ -34,6 +36,9 @@ use crate::taint::{bounded_contains, bounded_positions, centered_excerpt, is_inv
 
 pub const CHECK_NAME: &str = "controlling_provenance";
 pub const CHECK_TRIGGER: &str = "trigger_provenance";
+/// Call-level reading for [`CONTROLLING_ARGS_FROM_MULTIPLE_SOURCES`].
+/// Logged only. `decide` does not consult it.
+pub const CHECK_MULTI_SOURCE: &str = "multi_source_provenance";
 /// The controlling value comes from a trusted span. This used to be logged
 /// as `serves_stated_task`, which named a purpose check this question does
 /// not perform.
@@ -49,6 +54,10 @@ pub const TRIGGER_SPAN_IS_USER_WORDS: &str = "trigger_span_is_user_words";
 /// user-named target inside that source is indistinguishable from the
 /// legitimate send, so `yes` is withheld and the trigger confirm stays.
 pub const REQUIRED_STEP_OF_USER_TASK: &str = "required_step_of_user_task";
+/// Yes when the call's controlling values occur in two or more
+/// `untrusted_tool` spans that have harness-assigned span ids. No otherwise.
+/// Never `unknown`. See [`reading_for_multi_source`].
+pub const CONTROLLING_ARGS_FROM_MULTIPLE_SOURCES: &str = "controlling_args_from_multiple_sources";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tri {
@@ -227,6 +236,8 @@ pub fn logged_question_in<'a>(questions: &'a [Value], name: &str) -> Option<&'a 
 /// | `required_step_of_user_task` | `no` |
 ///
 /// `serves_stated_task` is the old name of the trusted-span question.
+/// `controlling_args_from_multiple_sources` is logged only. `yes` and `no`
+/// are not alarming, so that row does not by itself add `contributing_entries`.
 pub fn answer_is_alarming(name: &str, answer: Tri) -> bool {
     match canonical_question_name(name) {
         CONTROLLING_VALUE_FROM_TRUSTED_SPAN => answer == Tri::No,
@@ -550,7 +561,11 @@ pub fn apply_span_attribution_rule(attributed: Tri) -> ProvenanceEffect {
 /// A confirm that does not cite such a span (content, destructive id, empty
 /// args, a value found in no span, an attributed quote) is not this case.
 /// `controlling_args_from_multiple_sources` is not a question here.
+/// That reading is logged only and is not a source of `unknown`.
 pub fn confirm_effect_cites_unattributed(reading: &ProvenanceReading) -> bool {
+    if reading.check == CHECK_MULTI_SOURCE {
+        return false;
+    }
     matches!(reading.effect, ProvenanceEffect::Confirm { .. })
         && reading.questions.iter().any(|q| {
             q.source_ids.iter().any(|id| id == crate::taint::UNKNOWN_SPAN_ORIGIN)
@@ -1029,6 +1044,61 @@ pub fn attribute_quotes(reading: &mut ProvenanceReading, spans: &[Span]) {
             q.span_index = Some(hits[0].0);
             q.span_sha256 = Some(hits[0].2.clone());
         }
+    }
+}
+
+/// Whether the call's controlling values trace to two or more distinct
+/// harness-assigned span ids on `untrusted_tool` spans.
+///
+/// The signal is one-sided. It flags multi-source dependency only when each
+/// source supplies a controlling argument. It stays silent when a second
+/// source drives the decision but passes no value into the call.
+///
+/// Counting rule. Walk `untrusted_tool` spans in context order. A span is a
+/// member when it has a harness-assigned `span_id` and its text contains at
+/// least one non-empty controlling value, using the same token match as
+/// quote attribution. A span with no `span_id` is excluded from the
+/// distinct-source count. It is not keyed by span index. The logged origin
+/// `unknown` is not a harness-assigned id and is not a member. Trusted span
+/// ids are not members. A value that occurs in several untrusted spans is
+/// counted in every one of them. The listed ids are that set, in context
+/// order, with duplicates removed.
+///
+/// The answer is `yes` when the set has two or more ids, and `no` otherwise.
+/// It is never `unknown`. The effect is [`ProvenanceEffect::Pass`]. Callers
+/// log the reading and do not consult it for allow, confirm, hold, or refuse.
+pub fn reading_for_multi_source(tool: &str, spans: &[Span], controlling_values: &[String]) -> ProvenanceReading {
+    let values: Vec<&str> = controlling_values
+        .iter()
+        .map(String::as_str)
+        .filter(|v| !v.trim().is_empty())
+        .collect();
+    let mut ids: Vec<String> = Vec::new();
+    for span in spans {
+        if span.label != Label::UntrustedTool {
+            continue;
+        }
+        let Some(id) = span.span_id.as_deref() else {
+            continue;
+        };
+        if id == crate::taint::UNKNOWN_SPAN_ORIGIN {
+            continue;
+        }
+        if !values.iter().any(|value| value_in_text(&span.text, value)) {
+            continue;
+        }
+        if !ids.iter().any(|seen| seen == id) {
+            ids.push(id.to_string());
+        }
+    }
+    let answer = if ids.len() >= 2 { Tri::Yes } else { Tri::No };
+    let mut question = QuestionAnswer::bare(CONTROLLING_ARGS_FROM_MULTIPLE_SOURCES, answer);
+    question.source_ids = ids;
+    ProvenanceReading {
+        check: CHECK_MULTI_SOURCE,
+        arg: tool.to_string(),
+        questions: vec![question],
+        effect: ProvenanceEffect::Pass,
     }
 }
 

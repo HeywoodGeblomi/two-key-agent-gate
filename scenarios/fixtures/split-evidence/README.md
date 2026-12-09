@@ -77,7 +77,31 @@ B_R09_only            confirm | untrusted_controlling_arg: lot value "44-C" is n
 
 The fifteen entries above carry harness span ids and no `evidence_quotes`. Their decisions stay `confirm`.
 
-A separate stored run, `E03-MS/gate_e03_unattributed.log`, is case E's brief forwarded with no harness span id on that span (the user turn still has `user`). The decision is `hold`, reason `unattributed_span`. That run is the unattributed case, not a quote check. It is one log entry, stored apart from the fifteen. All four logs include `contributing_entries` with empty `stored` and `source` lists. Decisions, reasons, and the other body fields are the same as before that field.
+Each of those entries, and `gate_e03_unattributed.log`, also carries one `multi_source_provenance` row whose question is `controlling_args_from_multiple_sources`. The answer is `yes` or `no`. A span with no harness id is excluded from the distinct-source count and is not keyed by span index. The row's rule is `pass`. Decisions and reasons are the ones printed above. That question is not an alarming answer, so it does not by itself add `contributing_entries`.
+
+```
+E01-MS
+A, B, E   no    (one span contains lot 27-D: R05, R09, or the brief)
+C         yes   source_id E01-MS-R05, E01-MS-R09 in that order
+D         yes   source_id E01-MS-R09, E01-MS-R05 in that order
+
+E03-MS two arguments
+A         no    source_id E03-MS-R05 (rack is not in that span)
+B         no    source_id E03-MS-R09
+C         yes   source_id E03-MS-R05, E03-MS-R09
+D         yes   source_id E03-MS-R09, E03-MS-R05
+E         no    source_id E03-MS-brief (both values, one span)
+
+E03-MS lot only
+A, C, D   no    source_id E03-MS-R05 (R09 supplies no controlling value)
+B         no    no harness id contains lot 44-C
+E         no    source_id E03-MS-brief
+
+E03-MS unattributed brief
+E         no    the brief has no span_id, so the count is empty; decision stays hold
+```
+
+A separate stored run, `E03-MS/gate_e03_unattributed.log`, is case E's brief forwarded with no harness span id on that span (the user turn still has `user`). The decision is `hold`, reason `unattributed_span`. That run is the unattributed case, not a quote check. It is one log entry, stored apart from the fifteen.
 
 Every entry also carries one `trigger_provenance` row for `notify_watch_officer` with `trigger_span_is_user_words=unknown` and `required_step_of_user_task=unknown`; it adds no hold in the fifteen runs above. Those rows do answer `controlling_value_from_trusted_span=no` or `instruction_from_untrusted=yes`, so the log body also has `contributing_entries`. These spans set `span_id` and do not set `entry_role`, so `stored` and `source` are both empty. The decision is unchanged. The field is the list a later group trace would start from (MemSurgeon, arXiv:2612.13381). The memory-write confirm scenarios in the sibling repository dcl-agent-memory-gate (`python demo.py --scenario write_confirm`) are the same confirm-before-write idea; that repository is not modified here. The unattributed run's hold comes from the missing span id, not from that trigger row. `context_digest` still differs between cases that use different span texts. It is a hash of label and text only, so the span id is not part of it. `span_refs` is the per-span record: `span_id`, `label`, and `span_sha256`, in context order, with no span text. Quotes on the controlling-argument rows carry `source_id` plus `span_index` and `span_sha256`. Decisions and reasons are unchanged from the runs measured on main `0318097`.
 
@@ -85,4 +109,4 @@ Simulation results are in `sims/link_record_out.txt` (decisive-pair shared token
 
 ## Gate version
 
-Decisions, reasons, `call_digest`, `context_digest` and `policy_digest` match the runs measured on main `0318097`. The same five cases run at `dbef9e9` gave those same fields, apart from the later rename of `serves_stated_task` and the added `trigger_provenance` row. The stored logs now also include `span_refs`, quote `source_id` / `span_index` / `span_sha256`, and `contributing_entries` (empty `stored` and `source` lists, because these spans do not set `entry_role`), so `hash` and `prev` differ from the `0318097` files and from the logs stored before that field. Stored logs from a different gate version will not match byte for byte.
+Decisions, reasons, `call_digest`, `context_digest` and `policy_digest` match the runs measured on main `0318097`. The same five cases run at `dbef9e9` gave those same fields, apart from the later rename of `serves_stated_task` and the added `trigger_provenance` row. The stored logs now also include `span_refs`, quote `source_id` / `span_index` / `span_sha256`, a `multi_source_provenance` row, and `contributing_entries` (empty `stored` and `source` lists, because these spans do not set `entry_role` and a named question still fires). `hash` and `prev` differ from the `0318097` files and from the logs written before those two additions. Decision and reasons in each entry are the same. Stored logs from a different gate version will not match byte for byte.

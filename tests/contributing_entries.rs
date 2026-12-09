@@ -9,7 +9,9 @@ use two_key_gate::json::{self, Value};
 use two_key_gate::log::DecisionLog;
 use two_key_gate::policy::Policy;
 use two_key_gate::service::process_line;
-use two_key_gate::signals::{answer_is_alarming, Tri, CONTROLLING_VALUE_FROM_TRUSTED_SPAN};
+use two_key_gate::signals::{
+    answer_is_alarming, Tri, CONTROLLING_ARGS_FROM_MULTIPLE_SOURCES, CONTROLLING_VALUE_FROM_TRUSTED_SPAN,
+};
 use two_key_gate::taint::UNKNOWN_SPAN_ORIGIN;
 
 const KEY: [u8; 32] = [7u8; 32];
@@ -472,5 +474,13 @@ fn legacy_question_name_is_alarming_in_the_no_direction() {
     assert!(!answer_is_alarming(
         "required_step_of_user_task",
         Tri::Unknown
+    ));
+    assert!(!answer_is_alarming(
+        CONTROLLING_ARGS_FROM_MULTIPLE_SOURCES,
+        Tri::Yes
+    ));
+    assert!(!answer_is_alarming(
+        CONTROLLING_ARGS_FROM_MULTIPLE_SOURCES,
+        Tri::No
     ));
 }

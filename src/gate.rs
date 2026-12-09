@@ -454,8 +454,9 @@ pub struct Decision {
     pub findings: Vec<ArgFinding>,
     pub content: Vec<ContentFinding>,
     /// Named-question readings. One controlling-argument row per leaf, then
-    /// one trigger-provenance row for the call. Empty when those checks did
-    /// not run (refuse, or an unprivileged tool).
+    /// one trigger-provenance row, then one `multi_source_provenance` row.
+    /// Empty when those checks did not run (refuse, or an unprivileged tool).
+    /// The multi-source row is logged only and is not an input to `outcome`.
     pub signals: Vec<ProvenanceReading>,
     /// One row per evidence quote, in request order. Empty when the request
     /// carried no claims, so a log written for those requests is unchanged.
@@ -844,6 +845,14 @@ impl Gate {
                 ));
             }
         }
+        // Logged after the outcome is chosen. The reading's effect is Pass.
+        // This function does not read it. It does not feed allow, confirm,
+        // hold, or refuse, and it is not a source of unknown.
+        signals.push(signals::reading_for_multi_source(
+            &req.call.tool,
+            &req.spans,
+            &controlling_values,
+        ));
         fold_evidence_quotes(
             Decision { outcome, privileged: true, reasons, findings, content, signals, quote_checks: Vec::new() },
             req,
