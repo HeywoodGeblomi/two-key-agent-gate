@@ -58,7 +58,7 @@ def find_binary(explicit: Optional[str] = None) -> str:
 class Decision:
     """One gate decision, as returned by ``two-key-gate eval``."""
 
-    outcome: str  # "allow", "confirm" or "refuse"
+    outcome: str  # "allow", "confirm", "hold" or "refuse"
     tool: str
     args: Dict[str, Any]
     reasons: List[str]
@@ -155,7 +155,7 @@ class GateClient:
         malformed input comes back as a refuse decision."""
         out = self._eval.ask({"context": context, "call": {"tool": tool, "args": args}})
         outcome = out.get("decision")
-        if outcome not in ("allow", "confirm", "refuse"):
+        if outcome not in ("allow", "confirm", "hold", "refuse"):
             raise GateError(f"unexpected gate output: {out!r}")
         return Decision(
             outcome=outcome,
@@ -169,7 +169,8 @@ class GateClient:
 
     def approve(self, decision: Decision, user_said_yes: bool) -> Optional[Dict[str, Any]]:
         """Resolve a CONFIRM. Returns a one-use capability on yes, else None.
-        Each pending item can be resolved once."""
+        Each pending item can be resolved once. A hold has no pending token,
+        so this returns None and does not ask the confirm desk."""
         if decision.outcome != "confirm" or not decision.pending:
             return None
         out = self._approve.ask(

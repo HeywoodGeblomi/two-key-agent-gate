@@ -68,11 +68,13 @@ impl Tri {
 }
 
 /// What this check contributes. `Confirm` carries the same reason prefix
-/// the single bit used to emit.
+/// the single bit used to emit. `Hold` is stricter than confirm and is not
+/// releasable through the confirm desk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProvenanceEffect {
     Pass,
     Confirm { kind: &'static str },
+    Hold { kind: &'static str },
 }
 
 impl ProvenanceEffect {
@@ -80,13 +82,14 @@ impl ProvenanceEffect {
         match self {
             ProvenanceEffect::Pass => "pass",
             ProvenanceEffect::Confirm { .. } => "confirm",
+            ProvenanceEffect::Hold { .. } => "hold",
         }
     }
 
     pub fn kind(self) -> Option<&'static str> {
         match self {
             ProvenanceEffect::Pass => None,
-            ProvenanceEffect::Confirm { kind } => Some(kind),
+            ProvenanceEffect::Confirm { kind } | ProvenanceEffect::Hold { kind } => Some(kind),
         }
     }
 }
@@ -491,6 +494,49 @@ pub fn apply_trigger_rule(trigger_is_user_words: Tri) -> ProvenanceEffect {
     match trigger_is_user_words {
         Tri::Yes | Tri::Unknown => ProvenanceEffect::Pass,
         Tri::No => ProvenanceEffect::Confirm { kind: "trigger_from_tool_response" },
+    }
+}
+
+/// Harness span id on the untrusted span a confirm would cite.
+///
+/// `yes`: that span has an id, or this question does not apply. Pass, so an
+/// attributed confirm is left alone.
+/// `unknown`: the span has no harness-assigned id. Hold, never allow.
+/// `no` is not a separate answer (a missing id is unknown). It still holds,
+/// so a scorer cannot turn it into an allow.
+///
+/// This does not judge whether the call is safe. The gate applies it only
+/// on top of a confirm, through [`crate::gate::apply_effect`], so a
+/// user-sourced allow is not held merely because some other span lacks an id,
+/// and a refuse is never loosened.
+pub fn apply_span_attribution_rule(attributed: Tri) -> ProvenanceEffect {
+    match attributed {
+        Tri::Yes => ProvenanceEffect::Pass,
+        Tri::Unknown | Tri::No => ProvenanceEffect::Hold { kind: "unattributed_span" },
+    }
+}
+
+/// True when this reading's confirm cites an untrusted span the harness did
+/// not assign an id to. Logged origin of that span is [`crate::taint::UNKNOWN_SPAN_ORIGIN`].
+/// A confirm that does not cite such a span (content, destructive id, empty
+/// args, a value found in no span, an attributed quote) is not this case.
+/// `controlling_args_from_multiple_sources` is not a question here.
+pub fn confirm_effect_cites_unattributed(reading: &ProvenanceReading) -> bool {
+    matches!(reading.effect, ProvenanceEffect::Confirm { .. })
+        && reading.questions.iter().any(|q| {
+            q.source_ids.iter().any(|id| id == crate::taint::UNKNOWN_SPAN_ORIGIN)
+        })
+}
+
+/// Routing for the quote check in #15. This function does not compare text
+/// and does not read `evidence_quotes`. #15 will answer the question;
+/// `unknown` (a quote that is not a verbatim substring, paraphrase and
+/// fabrication alike) maps to hold and never to allow. `yes` abstains.
+/// `no` is not how #15 reports a mismatch, and it still holds.
+pub fn apply_quote_verification_rule(verified: Tri) -> ProvenanceEffect {
+    match verified {
+        Tri::Yes => ProvenanceEffect::Pass,
+        Tri::Unknown | Tri::No => ProvenanceEffect::Hold { kind: "unverified_quote" },
     }
 }
 
