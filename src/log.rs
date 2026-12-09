@@ -39,8 +39,15 @@
 //! when that span had none. That prefix is not written back as a span id.
 //! `controlling_args_from_multiple_sources` is not an alarming answer, so
 //! that row does not by itself add the key. The key is omitted when no
-//! named question fired, so a pass hashes as before. Verification still
-//! hashes the stored body; it does not rewrite it.
+//! named question fired, so a pass hashes as before. Adding the field
+//! changes the hash of alarm entries written after the change. Verification
+//! still hashes the stored body; it does not rewrite it.
+//!
+//! Memory-write provenance lives in a separate graph file, not in this
+//! chain. A forward taint walk marks descendant entries there and can name
+//! the hashes of decision lines whose `contributing_entries` intersect
+//! those marks. The walk does not edit `body`, `prev`, or `hash`. Clearing
+//! a mark does not change the chain either. See `crate::provenance`.
 
 use crate::crypto::{ct_eq, hex, hmac_sha256, sha256};
 use crate::json::{self, Value};
