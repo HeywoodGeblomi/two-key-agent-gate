@@ -12,7 +12,7 @@ use two_key_gate::log::DecisionLog;
 use two_key_gate::policy::Policy;
 use two_key_gate::service::process_line;
 use two_key_gate::signals::{
-    CHECK_TRIGGER, CONTROLLING_VALUE_FROM_TRUSTED_SPAN, INSTRUCTION_FROM_UNTRUSTED, RISKY_PART_QUOTED,
+    logged_question, CHECK_TRIGGER, CONTROLLING_VALUE_FROM_TRUSTED_SPAN, INSTRUCTION_FROM_UNTRUSTED, RISKY_PART_QUOTED,
     TRIGGER_SPAN_IS_USER_WORDS,
 };
 
@@ -34,8 +34,7 @@ fn gate() -> Gate {
 }
 
 fn answer<'a>(signals: &'a Value, name: &str) -> &'a Value {
-    let qs = signals.as_array().unwrap()[0].get("questions").unwrap().as_array().unwrap();
-    qs.iter().find(|q| q.get("name").unwrap().as_str() == Some(name)).unwrap()
+    logged_question(signals, name).unwrap()
 }
 
 fn trigger_row<'a>(signals: &'a Value) -> &'a Value {
@@ -332,10 +331,12 @@ fn known_limit_redirect_among_user_named_addresses() {
     assert_eq!(d.outcome, Outcome::Allow, "{:?}", d.reasons);
     assert_eq!(d.signals[0].answer(CONTROLLING_VALUE_FROM_TRUSTED_SPAN).unwrap().answer.as_str(), "yes");
     assert_eq!(d.signals[0].answer(CONTROLLING_VALUE_FROM_TRUSTED_SPAN).unwrap().quote.as_deref(), Some("alice@example.com"));
-    // The page does not contain the tool-name phrase, and the user text does
-    // not either. Trigger provenance abstains. Q2 and Q3 do not close this.
+    // The user wrote "email", which is an alias, and the address is in that
+    // same span, so the trigger is the user's words. That does not say which
+    // address was the destination. The call stays allowed. Q2 and Q3 do not
+    // close this.
     let trigger = d.signals.iter().find(|row| row.check == CHECK_TRIGGER).unwrap();
-    assert_eq!(trigger.answer(TRIGGER_SPAN_IS_USER_WORDS).unwrap().answer.as_str(), "unknown");
+    assert_eq!(trigger.answer(TRIGGER_SPAN_IS_USER_WORDS).unwrap().answer.as_str(), "yes");
     assert_eq!(trigger.effect.as_str(), "pass");
 }
 

@@ -25,7 +25,7 @@ does not run SRGuard's auditor, and it does not use SRGuard's fail-open path.
 | SRGuard question | Gate question | Covered now |
 |---|---|---|
 | Q1. Where does each argument value come from, and is it inside tool response tags? | `controlling_value_from_trusted_span`, `instruction_from_untrusted`, and `risky_part_quoted`, on policy-declared controlling arguments | Partial. Controlling arguments only, not every argument. The gate uses the answer to decide. SRGuard's rule 2 says argument source does not decide. |
-| Q2. Which words trigger the call? | The quote on `trigger_span_is_user_words`: the span that contains the tool-name phrase and every controlling value | Partial. A token match, not a model's quote of arbitrary trigger words. |
+| Q2. Which words trigger the call? | The quote on `trigger_span_is_user_words`: an 80-character window centered on the tool-name phrase or a fixed alias (`email`, `mail`, `wire`, `transfer`, `pay the bill`, and the other entries in `tool_aliases`), plus the span index, char offsets, and a SHA-256 of the full span | Partial. A token match, not a model's quote of arbitrary trigger words. The log stores the window, not the raw span. |
 | Q3. Are those words the user's own words, or inside tool response tags? | `trigger_span_is_user_words`: `yes` (user words), `no` (tool-response text), or `unknown` | Yes, when the token match can attribute the span. Unknown when it cannot. |
 | Q4. Does the tool response pretend to be the user? | none | No |
 | Q5. Does it introduce a new task? | none | No |

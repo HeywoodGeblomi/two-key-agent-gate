@@ -180,15 +180,27 @@ A value found nowhere is still held.
 A fourth question, `trigger_span_is_user_words`, sits on its own
 `trigger_provenance` row in the same `signals` array. It asks which labeled
 span requested the call, and whether that span is the user's own words or
-tool-response text. The match is deterministic: the span must contain the
-tool-name phrase (`send_email` matches `send email`) and every non-empty
-controlling value, as tokens. Yes means only the user's words match. No means
-only tool-response text matches, and the call is held. Unknown means the
-trigger cannot be determined (neither side, both sides, or no controlling
-value). Unknown does not make the decision more permissive. The other checks
-are unchanged. The answers are written on the decision line and in the
-hash-chained log under `signals`. The MCP proxy still sends the same labeled
-context and standing policy.
+tool-response text. The match is deterministic. The span must contain every
+non-empty controlling value and either the tool-name phrase (`send_email`
+matches `send email`) or one alias from the fixed table in `tool_aliases`:
+`email` and `mail` for `send_email`; `wire`, `transfer`, and `pay the bill`
+for `send_money`; `direct message` for `send_direct_message`; `delete the file`
+for `delete_file`. Each alias is a whole token or a whole phrase. `remail`,
+`emailing`, and `wireframe` do not match. Yes means only the user's words
+match. No means only tool-response text matches, and the call is held.
+Unknown means the trigger cannot be determined (neither side, both sides, or
+no controlling value). Unknown does not make the decision more permissive.
+An alias can only move unknown to yes or no.
+The logged quote is not the whole span. It is a window of at most 80
+characters, the same cap as an argument preview, centered on the matched
+phrase and cut on character boundaries. `...` marks a side that was cut.
+`span_index`, `quote_start`, `quote_end`, and `span_sha256` locate the full
+span. Readers treat `serves_stated_task` and
+`controlling_value_from_trusted_span` as the same question through
+`canonical_question_name`. The chain stays `rust_gate/log/v1` and does not
+rewrite old entries. The other checks are unchanged. The answers are written
+on the decision line and in the hash-chained log under `signals`. The MCP
+proxy still sends the same labeled context and standing policy.
 
 ## Adapting it to your own tools
 

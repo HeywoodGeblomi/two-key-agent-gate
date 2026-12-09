@@ -13,6 +13,13 @@
 //! row, changes the hash of entries written after that change. It does not
 //! change this algorithm (`rust_gate/log/v1`) and it does not invalidate an
 //! older log: verification hashes the stored body, it does not rewrite names.
+//! Readers that look up a question by name use
+//! [`crate::signals::canonical_question_name`] and
+//! [`crate::signals::logged_question`]. That is the only place
+//! `serves_stated_task` and `controlling_value_from_trusted_span` are treated
+//! as the same question. A trigger quote is an 80-character window, not the
+//! raw span; `span_index`, `quote_start`, `quote_end`, and `span_sha256` on
+//! that question locate the span.
 
 use crate::crypto::{ct_eq, hex, hmac_sha256, sha256};
 use crate::json::{self, Value};
