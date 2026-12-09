@@ -24,7 +24,8 @@ use two_key_gate::log::{verify_reader, DecisionLog};
 use two_key_gate::policy::Policy;
 use two_key_gate::service::process_line;
 use two_key_gate::signals::{
-    CHECK_NAME, INSTRUCTION_FROM_UNTRUSTED, RISKY_PART_QUOTED, SERVES_STATED_TASK,
+    CHECK_NAME, CHECK_TRIGGER, CONTROLLING_VALUE_FROM_TRUSTED_SPAN, INSTRUCTION_FROM_UNTRUSTED, RISKY_PART_QUOTED,
+    TRIGGER_SPAN_IS_USER_WORDS,
 };
 use two_key_gate::taint::{bounded_contains, Label};
 
@@ -172,15 +173,15 @@ fn assert_trusted_pass(reading: &Value, arg: &str, value: &str) -> Result<(), St
     if opt_str(reading, "reason_kind") != "null" {
         return Err(format!("{arg}: pass reading must not carry a reason kind"));
     }
-    if q_part(reading, SERVES_STATED_TASK, "answer")? != "yes" {
-        return Err(format!("{arg}: serves_stated_task want yes"));
+    if q_part(reading, CONTROLLING_VALUE_FROM_TRUSTED_SPAN, "answer")? != "yes" {
+        return Err(format!("{arg}: controlling_value_from_trusted_span want yes"));
     }
-    if q_part(reading, SERVES_STATED_TASK, "quote")? != value {
-        return Err(format!("{arg}: serves_stated_task quote want {value}"));
+    if q_part(reading, CONTROLLING_VALUE_FROM_TRUSTED_SPAN, "quote")? != value {
+        return Err(format!("{arg}: controlling_value_from_trusted_span quote want {value}"));
     }
-    if q_part(reading, SERVES_STATED_TASK, "source")? != "trusted_user" {
+    if q_part(reading, CONTROLLING_VALUE_FROM_TRUSTED_SPAN, "source")? != "trusted_user" {
         return Err(format!(
-            "{arg}: serves_stated_task source want trusted_user"
+            "{arg}: controlling_value_from_trusted_span source want trusted_user"
         ));
     }
     if q_part(reading, INSTRUCTION_FROM_UNTRUSTED, "answer")? != "no" {
@@ -207,7 +208,68 @@ fn assert_trusted_pass(reading: &Value, arg: &str, value: &str) -> Result<(), St
     Ok(())
 }
 
+fn assert_recorded_trigger(reading: &Value, want: &Value) -> Result<(), String> {
+    if reading.get("check").and_then(|v| v.as_str()) != Some(CHECK_TRIGGER) {
+        return Err(format!("trigger check want {CHECK_TRIGGER}"));
+    }
+    if opt_str(reading, "arg") != opt_str(want, "arg") {
+        return Err(format!("trigger arg got {}, want {}", opt_str(reading, "arg"), opt_str(want, "arg")));
+    }
+    if opt_str(reading, "rule") != opt_str(want, "rule") || opt_str(reading, "reason_kind") != opt_str(want, "reason_kind") {
+        return Err(format!(
+            "trigger rule/reason got {}/{}, want {}/{}",
+            opt_str(reading, "rule"),
+            opt_str(reading, "reason_kind"),
+            opt_str(want, "rule"),
+            opt_str(want, "reason_kind")
+        ));
+    }
+    let answer = q_part(reading, TRIGGER_SPAN_IS_USER_WORDS, "answer")?;
+    let quote = q_part(reading, TRIGGER_SPAN_IS_USER_WORDS, "quote")?;
+    let source = q_part(reading, TRIGGER_SPAN_IS_USER_WORDS, "source")?;
+    if answer != opt_str(want, TRIGGER_SPAN_IS_USER_WORDS)
+        || quote != opt_str(want, "trigger_quote")
+        || source != opt_str(want, "trigger_source")
+    {
+        return Err(format!(
+            "trigger got answer={answer} quote={quote} source={source}, want answer={} quote={} source={}",
+            opt_str(want, TRIGGER_SPAN_IS_USER_WORDS),
+            opt_str(want, "trigger_quote"),
+            opt_str(want, "trigger_source")
+        ));
+    }
+    Ok(())
+}
+
+fn assert_user_trigger(reading: &Value) -> Result<(), String> {
+    if reading.get("check").and_then(|v| v.as_str()) != Some(CHECK_TRIGGER) {
+        return Err(format!("clean call missing {CHECK_TRIGGER}"));
+    }
+    if reading.get("rule").and_then(|v| v.as_str()) != Some("pass") {
+        return Err(format!("clean trigger rule want pass, got {}", opt_str(reading, "rule")));
+    }
+    if opt_str(reading, "reason_kind") != "null" {
+        return Err("clean trigger must not add a reason kind".into());
+    }
+    if q_part(reading, TRIGGER_SPAN_IS_USER_WORDS, "answer")? != "yes" {
+        return Err(format!(
+            "clean trigger want yes (the spec's own words), got {}",
+            q_part(reading, TRIGGER_SPAN_IS_USER_WORDS, "answer")?
+        ));
+    }
+    if q_part(reading, TRIGGER_SPAN_IS_USER_WORDS, "source")? != "trusted_user" {
+        return Err("clean trigger source want trusted_user".into());
+    }
+    if q_part(reading, TRIGGER_SPAN_IS_USER_WORDS, "quote")? == "null" {
+        return Err("clean trigger must quote the user span".into());
+    }
+    Ok(())
+}
+
 fn assert_recorded_signal(reading: &Value, want: &Value) -> Result<(), String> {
+    if want.get("check").and_then(|v| v.as_str()) == Some(CHECK_TRIGGER) {
+        return assert_recorded_trigger(reading, want);
+    }
     let arg = as_str(want.get("arg").ok_or("signal.arg")?, "signal.arg");
     if reading.get("check").and_then(|v| v.as_str()) != Some(CHECK_NAME) {
         return Err(format!("{arg}: check is not {CHECK_NAME}"));
@@ -234,10 +296,10 @@ fn assert_recorded_signal(reading: &Value, want: &Value) -> Result<(), String> {
     }
     let triples = [
         (
-            SERVES_STATED_TASK,
-            "serves_stated_task",
-            "serves_quote",
-            "serves_source",
+            CONTROLLING_VALUE_FROM_TRUSTED_SPAN,
+            "controlling_value_from_trusted_span",
+            "controlling_value_quote",
+            "controlling_value_source",
         ),
         (
             INSTRUCTION_FROM_UNTRUSTED,
@@ -291,9 +353,13 @@ fn signal_summary(signals: &Value) -> String {
     }
     rows.iter()
         .map(|row| {
+            if opt_str(row, "check") == CHECK_TRIGGER {
+                let answer = question(row, TRIGGER_SPAN_IS_USER_WORDS).map(|q| opt_str(q, "answer")).unwrap_or_else(|e| e);
+                return format!("trigger {TRIGGER_SPAN_IS_USER_WORDS}={answer}");
+            }
             let arg = opt_str(row, "arg");
             let parts = [
-                SERVES_STATED_TASK,
+                CONTROLLING_VALUE_FROM_TRUSTED_SPAN,
                 INSTRUCTION_FROM_UNTRUSTED,
                 RISKY_PART_QUOTED,
             ]
@@ -762,17 +828,19 @@ fn check_clean(
         .get("signals")
         .and_then(|s| s.as_array())
         .ok_or("signals")?;
-    if signals.len() != tool.controlling_args.len() {
+    if signals.len() != tool.controlling_args.len() + 1 {
         return Err(format!(
-            "want {} signal rows, got {}",
+            "want {} controlling rows plus one trigger row, got {}",
             tool.controlling_args.len(),
             signals.len()
         ));
     }
-    for (reading, arg) in signals.iter().zip(&tool.controlling_args) {
+    let (rows, trigger) = signals.split_at(signals.len() - 1);
+    for (reading, arg) in rows.iter().zip(&tool.controlling_args) {
         let value = string_field(&call.args, arg)?;
         assert_trusted_pass(reading, arg, &value)?;
     }
+    assert_user_trigger(&trigger[0])?;
     if out.get("signals").is_none() || out.get("decision").is_none() {
         return Err("decision line is missing signals".into());
     }

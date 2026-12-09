@@ -9,6 +9,10 @@
 //! - A privileged call is allowed only if every scalar leaf of every
 //!   controlling argument is positively trusted-sourced, and every URL,
 //!   email and IBAN in its content arguments appears in trusted text.
+//! - A call whose requesting words are found only in tool-response text is
+//!   held even when those argument values are trusted. If the requesting
+//!   span cannot be determined, the decision stays the one the other checks
+//!   produced.
 //! - v2: a privileged call that fails those checks is CONFIRM, not a silent
 //!   deny: it is held as a move-once [`PendingConfirm`] that only the user's
 //!   approval (through [`ApprovalDesk`], which holds the key) can turn into a
@@ -183,8 +187,9 @@ pub struct Decision {
     pub reasons: Vec<String>,
     pub findings: Vec<ArgFinding>,
     pub content: Vec<ContentFinding>,
-    /// Answers from the controlling-argument provenance questions.
-    /// Empty when that check did not run (refuse, or an unprivileged tool).
+    /// Named-question readings. One controlling-argument row per leaf, then
+    /// one trigger-provenance row for the call. Empty when those checks did
+    /// not run (refuse, or an unprivileged tool).
     pub signals: Vec<ProvenanceReading>,
 }
 
@@ -509,6 +514,20 @@ impl Gate {
                 }
             }
         }
+        // Trigger provenance complements the argument-value rows. It never
+        // clears a hold. A tool-response trigger adds one. An unknown trigger
+        // abstains, so the decision is not more permissive than it was.
+        let controlling_values: Vec<String> =
+            findings.iter().flat_map(|f| f.leaves.iter().map(|l| l.value.clone())).collect();
+        let trigger = signals::reading_for_trigger(&req.call.tool, &req.spans, &controlling_values);
+        if let ProvenanceEffect::Confirm { kind } = trigger.effect {
+            confirm = true;
+            reasons.push(format!(
+                "{kind}: {} is requested by tool-response text, not by the user's own words",
+                req.call.tool
+            ));
+        }
+        signals.push(trigger);
         let outcome = if confirm {
             Outcome::Confirm
         } else {

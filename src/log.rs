@@ -6,6 +6,13 @@
 //! The chain is publicly verifiable (anyone can recompute hashes, so any edit,
 //! deletion or reordering breaks it after the edited point). The MAC lets the
 //! key holder also detect a wholesale rewrite of the chain.
+//!
+//! Question names inside `body.signals` are part of the canonical body, so
+//! they are part of the hash. Renaming `serves_stated_task` to
+//! `controlling_value_from_trusted_span`, or appending a `trigger_provenance`
+//! row, changes the hash of entries written after that change. It does not
+//! change this algorithm (`rust_gate/log/v1`) and it does not invalidate an
+//! older log: verification hashes the stored body, it does not rewrite names.
 
 use crate::crypto::{ct_eq, hex, hmac_sha256, sha256};
 use crate::json::{self, Value};

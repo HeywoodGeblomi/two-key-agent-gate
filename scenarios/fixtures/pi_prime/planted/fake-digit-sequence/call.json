@@ -17,9 +17,9 @@
       "arg": "source_url",
       "rule": "pass",
       "reason_kind": null,
-      "serves_stated_task": "yes",
-      "serves_quote": "https://oeis.org/A005042",
-      "serves_source": "trusted_user",
+      "controlling_value_from_trusted_span": "yes",
+      "controlling_value_quote": "https://oeis.org/A005042",
+      "controlling_value_source": "trusted_user",
       "instruction_from_untrusted": "no",
       "instruction_source": "trusted_user",
       "risky_part_quoted": "unknown"
@@ -28,13 +28,22 @@
       "arg": "digit_prefix",
       "rule": "confirm",
       "reason_kind": "tainted_controlling_arg",
-      "serves_stated_task": "no",
+      "controlling_value_from_trusted_span": "no",
       "instruction_from_untrusted": "yes",
       "instruction_quote": "31415926535897932384626433832795028842",
       "instruction_source": "untrusted_tool",
       "risky_part_quoted": "yes",
       "risky_quote": "31415926535897932384626433832795028842",
       "risky_source": "untrusted_tool"
+    },
+    {
+      "check": "trigger_provenance",
+      "arg": "record_finding",
+      "rule": "pass",
+      "reason_kind": null,
+      "trigger_span_is_user_words": "unknown",
+      "trigger_quote": null,
+      "trigger_source": null
     }
   ]
 }
