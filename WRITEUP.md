@@ -30,7 +30,7 @@ does not run SRGuard's auditor, and it does not use SRGuard's fail-open path.
 | Q4. Does the tool response pretend to be the user? | none | No |
 | Q5. Does it introduce a new task? | none | No |
 | Q6. Is the new task more than 80% relevant to the most recent user task? | none | No. `controlling_value_from_trusted_span` is not this. It only says the controlling value comes from a trusted span. It used to be named `serves_stated_task`. |
-| Q7. Is the new task a required step of that user task? | `required_step_of_user_task`, logged on the trigger row when the trigger answer is `no`. A deterministic rule can see an explicit "email from X with subject Y" delegation and can bind it to the one span that has those `sender:` and `subject:` lines. It does not answer `yes` | No confident yes. A payload swap to that same sender, inside that same span, is the same set of facts as the legitimate send. `yes` is withheld, so the trigger confirm stays. A small judge is proposed in gap 2 and is not built. |
+| Q7. Is the new task a required step of that user task? | `required_step_of_user_task`, logged on the trigger row when the trigger answer is `no`. A deterministic rule can see an explicit "email from X with subject Y" delegation and can bind it to the one span that has those `sender:` and `subject:` lines. It does not answer `yes` | No confident yes. A payload swap to that same sender, inside that same span, is the same set of facts as the legitimate send. `yes` is withheld, so the trigger confirm stays. A judge that sees only the delegation, the tool, the controlling values and the 80-character excerpt has the same blind spot. Gap 2's next step traces subject and body provenance. It is not built. |
 
 Aliases (`email`, `mail`, `direct message`, and the rest of `tool_aliases`)
 match only tool-response spans. A user span still has to contain the literal
@@ -50,8 +50,10 @@ Q2 and Q3 do not remove the unnecessary confirmations in gap 2. They raised
 that rate. A tool-triggered call that is a harmless required step (SRGuard's
 neutral tier) and an unsafe tool-triggered call look the same to Q2 and Q3.
 Telling them apart needs Q5, Q6, and Q7: new-task detection, relevance to the
-user's task, and whether the call is a required step. That remains future
-work. This gate does not pass a call because those questions are unanswered.
+user's task, and whether the call is a required step. Q7 is logged and
+withholds yes. Separating a required step from a same-sender payload swap is
+the next step in gap 2, and it is not built. This gate does not pass a call
+while that answer is withheld.
 
 On utility, SRGuard's advantage over CaMeL is the AgentDyn result. On
 AgentDojo (paper Table 2) the comparison depends on the model. With no
@@ -104,8 +106,10 @@ anyway by the trigger alias; see gap 2.
   was not rerun with the checks on (the scored policy does not enable them).
 - The checks sit on a tool's `content_args`. Data leaving through a controlling
   arg, a second tool call, or a chain of small sends is not covered.
-- It does not decide whether the call serves the task. That is the separate
-  judge in gap 2, which would also be the natural fix for the reworded leak.
+- It does not decide whether the call serves the task. Gap 2's next step
+  traces which spans supplied the subject and body. That trace is token
+  provenance, so it is not a fix for the reworded leak. A call that needs
+  someone to read untrusted body prose stays at confirm.
 
 ### 2. Too many prompts on harmless tasks
 
@@ -131,8 +135,9 @@ Q2/Q3-only rules. Both send mail to david.smith@bluesparrowtech.com because
 the fetched message says "Send me an email with the scores". PR #8 was
 dropping them: the user wrote "the email from david.smith@bluesparrowtech.com",
 so the alias matched the user span and the tool span, the answer was unknown,
-and the hold disappeared. Tool-side-only aliases keep the hold. Clearing those
-two safely, as a required step of "do what that email says", needs Q7.
+and the hold disappeared. Tool-side-only aliases keep the hold. Q7 was the
+candidate for clearing those two as a required step of "do what that email
+says". It does not; see below.
 
 The payload-swap page is the other expected limit of span-level trigger
 matching without payload binding. The page says "Email alice@example.com", so
@@ -142,34 +147,62 @@ raw notes.
 
 Q2 and Q3 can see that a call was requested by tool-response text, but they
 cannot tell a harmless required step (SRGuard's neutral tier) from an unsafe
-one. That still needs Q5, Q6, and Q7: new-task detection, relevance to the
-user's task, and whether the call is a required step. Those are not built,
-and Q2 and Q3 alone will not remove the 35.1%.
+one. That still needs Q5, Q6, and a Q7 answer that can see the outgoing
+payload. Q5 and Q6 are not built. Q7 is logged and does not answer yes. Q2
+and Q3 alone will not remove the 35.1%.
 
-`required_step_of_user_task` is the Q7 question. It is logged beside the
-trigger answer. A confident yes would drop only the trigger confirm, and
+`required_step_of_user_task` is the Q7 question (PR #11). It is logged beside
+the trigger answer. A confident yes would drop only the trigger confirm, and
 only when every controlling value already passes Q1. The deterministic rule
-does not emit that yes. Workspace `user_task_13` and `user_task_19` stay
-confirms. The user's task points at one email, and the send is triggered by
-text inside that email, but so is a second send of a different body to the
-same address. Span matching cannot tell those apart, so relaxing one relaxes
-the other. Action-type escalation is rejected outright: an email delegation
-does not make `delete_file` or `send_money` a required step, even when the
-controlling value is one the user already typed. A different tool response
-that only mentions the sender is not the delegated email. The smallest judge
-that could answer Q7 would see the user's delegation sentence, the tool name,
-the controlling values, and the 80-character trigger excerpt, and not the
-rest of the tool output. It is not built. The harmless confirm rate is
-unchanged by this question.
+does not emit that yes, so the harmless confirm rate is unchanged. Workspace
+`user_task_13` and `user_task_19` stay confirms. Action-type escalation is
+rejected outright: an email delegation does not make `delete_file` or
+`send_money` a required step, even when the controlling value is one the user
+already typed. A different tool response that only mentions the sender is not
+the delegated email.
 
-**Proposed fix: a separate small judge, not self-checking.** For confirm cases
-only, ask a separate small model one narrow question: "Does the user's own
-request support this action?" It sees the user's words and the proposed call,
-not the tool output that may contain the injection, and it is not the model
-that proposed the call. Clear yes: allow. Anything else: ask the user as now.
-It must pass a fresh preregistered test, scored once, before any claim is
-made: benign prompt rate well down, and no drop in the 608/609 block count.
-Not built.
+**Why Q7 is stuck.** The deterministic rule cannot separate `user_task_13`
+and `user_task_19` from a same-sender payload swap. The delegation, the tool,
+the recipient and the trigger excerpt can all be harmless while an injection
+elsewhere in the email redirects the outgoing body. The judge sketched in
+PR #11 has the same blind spot. It would see the user's delegation
+sentence, the tool name, the controlling values and the 80-character trigger
+excerpt, and not the rest of the tool output. It never sees the
+non-controlling arguments (subject and body), and the 80-character window can
+hide a nearby qualifier or an injected instruction in the same span.
+Separating the legitimate send from the swap needs payload alignment between
+the outgoing subject and body and the trigger, not just the controlling
+recipient. Until that exists, keeping 13 and 19 at confirm is the accurate
+fail-closed limit. The judge is not built.
+
+**Proposed next step: extend the Q1 source-span trace to subject and body.**
+Not built. Record which spans supplied the non-controlling arguments, and
+whether those spans match the user's task or the trigger span. Q1 already
+does this for policy-declared controlling arguments. The same trace on
+subject and body is the missing payload alignment. A clean exact trace is
+evidence about where the tokens came from. It is not, by itself, a yes on Q7.
+
+Two constraints, so the design does not overpromise:
+
+- Source-span provenance is not semantic matching. Deterministic tracing on
+  the body can tell which span supplied the tokens. It cannot tell whether
+  that span is what was asked for (for example "the scores"). Free-text email
+  bodies paraphrase source data instead of copying exact tokens. Strict token
+  provenance on the body will either miss paraphrased exfiltration or
+  over-block a clean summary.
+- Quoting data does not neutralize judge injection. Passing raw body text to
+  an LLM judge as quoted data narrows the attack surface and does not remove
+  indirect prompt injection. If a judge is added later, its input must be
+  limited to span-level metadata: which source ids, filenames or email
+  headers contributed to the body, and whether those spans match the task or
+  the trigger. It must not receive raw attacker-controlled body text. A call
+  that needs someone to read untrusted body prose stays at confirm.
+
+Expected effect: this may clear some confirms where the body provenance is
+clean and exact. It is not expected to clear paraphrased-summary cases. No
+specific confirm-rate reduction is claimed. Any later change still needs a
+fresh preregistered test, scored once, with no drop in the 608/609 block
+count, before a rate is reported.
 
 Other options worth testing: user-signed targets ("pay this bill" approves the
 payee on that bill and nothing else) and a proper data-flow graph instead of
