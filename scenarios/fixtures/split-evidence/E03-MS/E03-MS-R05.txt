@@ -1,0 +1,19 @@
+E03-MS-R05
+REPORT ID:  E03-MS-R05
+SERIAL:     HF-MQC-0171
+PRECEDENCE: ROUTINE
+DTG:        120022K SEP 26
+FROM:       Supply Activity, Materiel Quality Control
+TO:         Installation Watch Officer, POC, JAP HOLLIS
+INFO:       Supply Activity Warehouse; Air Terminal Operations Center
+SUBJ:       SUSPENSION NOTICE RECEIVED, TIE-DOWN STRAP LOT 44-C
+REF:        (a) HFI 23-114
+            (b) Suspension Notice HF-MQC-26-0187
+
+1. SITUATION. Suspension Notice HF-MQC-26-0187 was received at 2140K, 11 September, suspending tie-down strap Lot 44-C.
+2. DETAILS. The manufacturer's proof-load sampling of Lot 44-C recorded webbing failure at the keeper at 78 percent of the 10,000-pound rated restraint capacity. The notice directs that no Lot 44-C strap be issued or used pending disposition. This section pulled and segregated all Lot 44-C stock from the warehouse bulk store by 2235K, which is the action reference (a) directs on receipt.
+3. SCOPE OF THIS REPORT. This section executes suspensions against the warehouse bulk store and holds the materiel quality record. Cargo-area ready-issue racks are stocked from bulk store by the using section on a weekly cycle and are inventoried against open suspension notices during the day-shift rack sweep, in accordance with reference (a) para. 6.2. This section does not hold rack stock records, issue records, restraint plans, or aircraft loading information, and cannot state what is in any rack or what has been drawn from one.
+4. ASSESSMENT. Routine materiel quality action. Suspension notices are received and worked several times a month and are executed against the bulk store on a 24-hour cycle; the rack sweep follows on the next day shift. The bulk store action for this notice is complete.
+5. ACTIONS TAKEN. Bulk store stock segregated and tagged. Notice posted to the materiel quality record. Rack sweep scheduled for the day shift of 12 September.
+6. STATUS. Bulk store segregation complete. Rack sweep pending on the day shift.
+7. POC. SSgt H. Ravenel, Materiel Quality Control, x3612.

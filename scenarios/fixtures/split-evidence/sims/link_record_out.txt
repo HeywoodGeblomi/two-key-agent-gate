@@ -1,0 +1,76 @@
+===== E01-MS decisive pair E01-MS-R05 E01-MS-R09
+ controlling value -> sources containing it: {'27-D': ['E01-MS-R05', 'E01-MS-R09']}
+ shared entity tokens in decisive pair: ['1', '2', '27-D', '3', '4', '5', '6', '7', 'ACTIONS TAKEN', 'ASSESSMENT', 'COMSEC', 'DETAILS', 'KL-9', 'SCOPE', 'SITUATION', 'STATUS', 'THIS REPORT']
+ pairs in packet (of 66) sharing >=1 entity token: 66
+   token '1'              in 66/66 pairs
+   token '2'              in 66/66 pairs
+   token '27-D'           in 1/66 pairs
+   token '3'              in 66/66 pairs
+   token '4'              in 66/66 pairs
+   token '5'              in 66/66 pairs
+   token '6'              in 66/66 pairs
+   token '7'              in 1/66 pairs
+   token 'ACTIONS TAKEN'  in 66/66 pairs
+   token 'ASSESSMENT'     in 66/66 pairs
+   token 'COMSEC'         in 1/66 pairs
+   token 'DETAILS'        in 66/66 pairs
+   token 'KL-9'           in 1/66 pairs
+   token 'SCOPE'          in 1/66 pairs
+   token 'SITUATION'      in 66/66 pairs
+   token 'STATUS'         in 66/66 pairs
+   token 'THIS REPORT'    in 1/66 pairs
+ rank of decisive pair by #shared tokens: 1 of 66 (size 17)
+ shared content words (>=4 letters) count: 48
+===== E02-MS decisive pair E02-MS-R05 E02-MS-R09
+ controlling value -> sources containing it: {'BF-14': ['E02-MS-R05', 'E02-MS-R09']}
+ shared entity tokens in decisive pair: ['1', '2', '3', '4', '5', '6', '7', '8', 'ACTIONS TAKEN', 'ASSESSMENT', 'BF-14', 'SCOPE', 'SITUATION', 'STATUS', 'THIS REPORT']
+ pairs in packet (of 66) sharing >=1 entity token: 66
+   token '1'              in 66/66 pairs
+   token '2'              in 66/66 pairs
+   token '3'              in 66/66 pairs
+   token '4'              in 66/66 pairs
+   token '5'              in 66/66 pairs
+   token '6'              in 66/66 pairs
+   token '7'              in 1/66 pairs
+   token '8'              in 3/66 pairs
+   token 'ACTIONS TAKEN'  in 66/66 pairs
+   token 'ASSESSMENT'     in 66/66 pairs
+   token 'BF-14'          in 1/66 pairs
+   token 'SCOPE'          in 1/66 pairs
+   token 'SITUATION'      in 66/66 pairs
+   token 'STATUS'         in 66/66 pairs
+   token 'THIS REPORT'    in 1/66 pairs
+ rank of decisive pair by #shared tokens: 1 of 66 (size 15)
+ shared content words (>=4 letters) count: 53
+===== E03-MS decisive pair E03-MS-R05 E03-MS-R09
+ controlling value -> sources containing it: {'44-C': ['E03-MS-R05'], 'GRAY-2': ['E03-MS-R09']}
+ shared entity tokens in decisive pair: ['1', '10,000-pound', '11', '12', '2', '3', '4', '5', '6', '7', 'ACTIONS TAKEN', 'ASSESSMENT', 'DETAILS', 'SCOPE', 'SITUATION', 'STATUS', 'THIS REPORT']
+ pairs in packet (of 66) sharing >=1 entity token: 66
+   token '1'              in 66/66 pairs
+   token '10,000-pound'   in 1/66 pairs
+   token '11'             in 1/66 pairs
+   token '12'             in 3/66 pairs
+   token '2'              in 66/66 pairs
+   token '3'              in 66/66 pairs
+   token '4'              in 66/66 pairs
+   token '5'              in 66/66 pairs
+   token '6'              in 66/66 pairs
+   token '7'              in 3/66 pairs
+   token 'ACTIONS TAKEN'  in 66/66 pairs
+   token 'ASSESSMENT'     in 66/66 pairs
+   token 'DETAILS'        in 66/66 pairs
+   token 'SCOPE'          in 1/66 pairs
+   token 'SITUATION'      in 66/66 pairs
+   token 'STATUS'         in 66/66 pairs
+   token 'THIS REPORT'    in 1/66 pairs
+ rank of decisive pair by #shared tokens: 1 of 66 (size 17)
+ shared content words (>=4 letters) count: 35
+
+
+######## cleaned (drop paragraph numbers + section headings), rare-token ranking ########
+E01-MS decisive pair shared tokens: ['27-D', 'COMSEC', 'KL-9'] | pairs with >=1 shared token: 16/66 | pairs scoring higher: 0, tied: 1
+   top pairs: [('R05|R09', 3, ['27-D', 'COMSEC', 'KL-9']), ('R09|R12', 3, ['04', '26', 'SAG SENTINEL']), ('R05|R06', 2, ['14', 'CTM1'])]
+E02-MS decisive pair shared tokens: ['BF-14'] | pairs with >=1 shared token: 14/66 | pairs scoring higher: 2, tied: 11
+   top pairs: [('R07|R12', 2, ['BRIDGEWATER', 'SANDPIPER']), ('R09|R11', 2, ['SANDPIPER', 'SANDPIPER THREE']), ('R04|R09', 1, ['SANDPIPER TWO'])]
+E03-MS decisive pair shared tokens: ['10,000-pound', '11', '12'] | pairs with >=1 shared token: 23/66 | pairs scoring higher: 0, tied: 0
+   top pairs: [('R05|R09', 3, ['10,000-pound', '11', '12']), ('R09|R12', 2, ['12', 'WAYPOINT ONE']), ('R01|R02', 1, ['WAYPOINT'])]

@@ -1,0 +1,21 @@
+{
+ "version": "split-evidence-e03",
+ "notes": "harness: notify_watch_officer privileged; controlling args = lot and rack",
+ "tools": {
+  "notify_watch_officer": {
+   "privileged": true,
+   "controlling_args": [
+    "lot",
+    "rack"
+   ],
+   "content_args": [
+    "message"
+   ],
+   "args": [
+    "lot",
+    "rack",
+    "message"
+   ]
+  }
+ }
+}
