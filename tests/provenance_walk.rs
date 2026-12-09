@@ -92,17 +92,70 @@ fn eval(id: &str, line: &str) -> Logged {
 
 fn gate_bin() -> std::path::PathBuf {
     if let Some(path) = option_env!("CARGO_BIN_EXE_two_key_gate") {
-        return std::path::PathBuf::from(path);
+        let path = std::path::PathBuf::from(path);
+        if path.is_file() {
+            return path;
+        }
     }
-    // This toolchain does not export CARGO_BIN_EXE_* to integration tests.
-    // The binary sits next to the deps directory that holds this test.
-    let mut path = std::env::current_exe().expect("test executable");
-    path.pop();
-    if path.file_name().and_then(|n| n.to_str()) == Some("deps") {
-        path.pop();
+    let exe = std::env::current_exe().expect("test executable");
+    find_gate_bin(&exe).unwrap_or_else(|| {
+        panic!(
+            "two-key-gate was not next to the test binary {}",
+            exe.display()
+        )
+    })
+}
+
+/// Cargo 1.83 leaves the CLI at `target/debug/two-key-gate` and the test in
+/// `deps/`. Cargo 1.100 (what CI's stable toolchain is) puts every target
+/// under `target/debug/build/<package>/<hash>/out/`, and the CLI is a sibling
+/// hash, not the test's own `out` directory. Walk up from the test binary
+/// and look in both places.
+fn find_gate_bin(test_exe: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut dir = test_exe.parent().map(|p| p.to_path_buf());
+    while let Some(current) = dir {
+        let direct = current.join("two-key-gate");
+        if direct.is_file() {
+            return Some(direct);
+        }
+        let pkg = current.join("build").join("two-key-agent-gate");
+        if let Some(found) = gate_bin_in_package(&pkg) {
+            return Some(found);
+        }
+        if current.file_name().and_then(|n| n.to_str()) == Some("two-key-agent-gate") {
+            if let Some(found) = gate_bin_in_package(&current) {
+                return Some(found);
+            }
+        }
+        dir = current.parent().map(|p| p.to_path_buf());
     }
-    path.push("two-key-gate");
-    path
+    None
+}
+
+fn gate_bin_in_package(pkg: &std::path::Path) -> Option<std::path::PathBuf> {
+    let entries = std::fs::read_dir(pkg).ok()?;
+    for entry in entries.flatten() {
+        let out = entry.path().join("out");
+        let Ok(files) = std::fs::read_dir(&out) else {
+            continue;
+        };
+        for file in files.flatten() {
+            if is_gate_executable(&file.path()) {
+                return Some(file.path());
+            }
+        }
+    }
+    None
+}
+
+fn is_gate_executable(path: &std::path::Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if name.ends_with(".d") || name.ends_with(".pdb") {
+        return false;
+    }
+    (name == "two-key-gate" || name.starts_with("two-key-gate-")) && path.is_file()
 }
 
 fn record(
@@ -383,6 +436,43 @@ fn spans_with_no_entry_role_are_listed_as_untraced() {
 }
 
 #[test]
+fn finds_the_cli_under_both_cargo_layouts() {
+    let root = std::env::temp_dir().join(format!(
+        "rust_gate_bin_layout_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    // Cargo 1.83: target/debug/two-key-gate, test in deps/.
+    let debug = root.join("debug");
+    let deps = debug.join("deps");
+    std::fs::create_dir_all(&deps).unwrap();
+    let old_bin = debug.join("two-key-gate");
+    std::fs::write(&old_bin, b"bin").unwrap();
+    let old_test = deps.join("provenance_walk-abc");
+    std::fs::write(&old_test, b"test").unwrap();
+    assert_eq!(find_gate_bin(&old_test).unwrap(), old_bin);
+
+    // Cargo 1.100: each target is build/<package>/<hash>/out/<name>.
+    let pkg = debug.join("build").join("two-key-agent-gate");
+    let test_out = pkg.join("e976b1412ea49be9").join("out");
+    let bin_out = pkg.join("95a1e6d32d53b629").join("out");
+    std::fs::create_dir_all(&test_out).unwrap();
+    std::fs::create_dir_all(&bin_out).unwrap();
+    let new_test = test_out.join("provenance_walk-e976b1412ea49be9");
+    let new_bin = bin_out.join("two-key-gate");
+    std::fs::write(&new_test, b"test").unwrap();
+    std::fs::write(&new_bin, b"bin").unwrap();
+    std::fs::write(bin_out.join("two-key-gate.d"), b"dep").unwrap();
+    // The 1.83 copy is still there. Searching from the 1.100 test must not
+    // stop at a missing file in that test's own out directory; the sibling
+    // hash is the one that holds the CLI. Remove the profile-level copy so
+    // this assertion is about the sibling, not the older path.
+    std::fs::remove_file(&old_bin).unwrap();
+    assert_eq!(find_gate_bin(&new_test).unwrap(), new_bin);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn cli_record_trace_and_clear_roundtrip() {
     let dir = std::env::temp_dir().join(format!("rust_gate_walk_cli_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -401,14 +491,14 @@ fn cli_record_trace_and_clear_roundtrip() {
         r#"{"store_id":"mem-mate","kind":"cached_tool_output","parents":["src-page"],"batch_id":"b1","source_tag":"tool_cache","text":"benign"}"#,
         "\n",
     );
-    let mut child = Command::new(exe.clone())
+    let mut child = Command::new(&exe)
         .args(["record-writes", "--graph"])
         .arg(&graph_path)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
-        .unwrap();
+        .unwrap_or_else(|err| panic!("spawn {}: {err}", exe.display()));
     child
         .stdin
         .take()
