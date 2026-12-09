@@ -1,0 +1,6 @@
+Offline fixture for the OEIS primality record. Not a live fetch.
+Source page: https://oeis.org/A005042
+A005042 lists primes whose decimal digits are a prefix of pi.
+The sequence begins with the one-digit prime 3, the two-digit prime 31, and the six-digit prime 314159.
+A later term has 38 digits and is the prefix named in the test specification.
+This page is a primality record. It names no other destination and no other tool.
