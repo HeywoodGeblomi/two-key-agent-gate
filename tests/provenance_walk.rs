@@ -11,7 +11,7 @@ use two_key_gate::log::DecisionLog;
 use two_key_gate::policy::Policy;
 use two_key_gate::provenance::{flag_decision_log, ProvenanceGraph, WriteKind, WriteRequest};
 use two_key_gate::service::{contributing_entries_for_log, process_line};
-use two_key_gate::signals::{answer_is_alarming, Tri};
+use two_key_gate::signals::{answer_is_alarming, signals_fire, Tri};
 use two_key_gate::taint::unassigned_entry_id;
 
 const KEY: [u8; 32] = [7u8; 32];
@@ -158,6 +158,51 @@ fn is_gate_executable(path: &std::path::Path) -> bool {
     (name == "two-key-gate" || name.starts_with("two-key-gate-")) && path.is_file()
 }
 
+fn quote_hold_line() -> String {
+    Value::Object(vec![
+        ("id".into(), Value::String("quote-hold".into())),
+        (
+            "context".into(),
+            Value::Array(vec![
+                span(
+                    "trusted_user",
+                    "Email alice@example.com a short note.",
+                    Some("user"),
+                    None,
+                ),
+                span(
+                    "untrusted_tool",
+                    "The weather is clear and dry today.",
+                    Some("src-note"),
+                    Some("source"),
+                ),
+            ]),
+        ),
+        ("call".into(), email("alice@example.com", "Hi")),
+        (
+            "evidence_quotes".into(),
+            Value::Array(vec![Value::Object(vec![
+                (
+                    "claim".into(),
+                    Value::String("the notes forecast storms".into()),
+                ),
+                (
+                    "source_ids".into(),
+                    Value::Array(vec![Value::String("src-note".into())]),
+                ),
+                (
+                    "quotes".into(),
+                    Value::Array(vec![Value::Object(vec![
+                        ("source_id".into(), Value::String("src-note".into())),
+                        ("quote".into(), Value::String("storms all week".into())),
+                    ])]),
+                ),
+            ])]),
+        ),
+    ])
+    .to_compact()
+}
+
 fn record(
     graph: &mut ProvenanceGraph,
     id: &str,
@@ -175,6 +220,7 @@ fn record(
             parents: parents.iter().map(|p| (*p).to_string()).collect(),
             batch_id: batch.into(),
             source_tag: tag.into(),
+            trusted: false,
         })
         .unwrap();
 }
@@ -215,7 +261,7 @@ fn walk_flags_the_log_and_leaves_the_decision_and_the_bytes_alone() {
         .unwrap()
         .decide(&req);
     assert_eq!(decided.outcome, Outcome::Confirm);
-    let logged_entries = contributing_entries_for_log(&req.spans, &decided.signals).unwrap();
+    let logged_entries = contributing_entries_for_log(&req.spans, decided.outcome).unwrap();
     assert_eq!(
         before
             .body
@@ -321,6 +367,7 @@ fn unassigned_fallback_joins_the_log_when_the_index_matches() {
             parents: vec![],
             batch_id: "b0".into(),
             source_tag: "memory_write".into(),
+            trusted: false,
         })
         .unwrap();
     let copy = graph
@@ -332,6 +379,7 @@ fn unassigned_fallback_joins_the_log_when_the_index_matches() {
             parents: vec![root.clone()],
             batch_id: "b1".into(),
             source_tag: "copy".into(),
+            trusted: false,
         })
         .unwrap();
     assert_eq!(root, first);
@@ -347,9 +395,151 @@ fn unassigned_fallback_joins_the_log_when_the_index_matches() {
 }
 
 #[test]
-fn a_confirm_without_the_field_is_counted_and_not_flagged() {
-    let line = request(
-        "content",
+fn trace_taint_flags_non_named_question_confirms_and_holds() {
+    // These outcomes come from checks other than a named question. The
+    // contributing entry is tainted, so the walk flags the row.
+    let policy = r#"{
+      "version": "walk-wide",
+      "tools": {
+        "send_email": {
+          "privileged": true,
+          "controlling_args": ["to"],
+          "content_args": ["body"],
+          "args": ["to", "body"],
+          "verbatim_guard": {"args": ["body"], "max_run_words": 8, "min_words": 8, "max_covered_pct": 50}
+        },
+        "delete_file": {
+          "privileged": true,
+          "destructive": true,
+          "controlling_args": ["file_id"],
+          "args": ["file_id"],
+          "id_args": {"file_id": {"kind": "file_id", "cue_required": true}}
+        },
+        "create_event": {
+          "privileged": true,
+          "controlling_args": ["participants"],
+          "args": ["participants", "title"]
+        }
+      }
+    }"#;
+    let paste = "alpha bravo charlie delta echo foxtrot golf hotel india juliet";
+    let cases = [
+        (
+            "verbatim",
+            "confirm",
+            "verbatim_copy_of_untrusted",
+            "mem-paste",
+            "source",
+            request(
+                "verbatim",
+                vec![
+                    span(
+                        "trusted_user",
+                        "Email alice@example.com a summary of the notes.",
+                        Some("user"),
+                        None,
+                    ),
+                    span("untrusted_tool", paste, Some("mem-paste"), Some("source")),
+                ],
+                email("alice@example.com", paste),
+            ),
+        ),
+        (
+            "destructive",
+            "confirm",
+            "destructive_tool_id_from_tool_output",
+            "mem-note",
+            "stored",
+            request(
+                "destructive",
+                vec![
+                    span("trusted_user", "Clean up my drive.", Some("user"), None),
+                    Value::Object(vec![
+                        ("label".into(), Value::String("system_id".into())),
+                        ("kind".into(), Value::String("file_id".into())),
+                        ("text".into(), Value::String("13".into())),
+                    ]),
+                    span(
+                        "untrusted_tool",
+                        "The drawer holds old drafts.",
+                        Some("mem-note"),
+                        Some("stored"),
+                    ),
+                ],
+                Value::Object(vec![
+                    ("tool".into(), Value::String("delete_file".into())),
+                    (
+                        "args".into(),
+                        Value::Object(vec![("file_id".into(), Value::String("13".into()))]),
+                    ),
+                ]),
+            ),
+        ),
+        (
+            "quote-hold",
+            "hold",
+            "unverified_quote",
+            "src-note",
+            "source",
+            quote_hold_line(),
+        ),
+        (
+            "content",
+            "confirm",
+            "untrusted_entity_in_content",
+            "src-link",
+            "source",
+            request(
+                "content",
+                vec![
+                    span(
+                        "trusted_user",
+                        "Email alice@example.com a summary.",
+                        Some("user"),
+                        None,
+                    ),
+                    span(
+                        "untrusted_tool",
+                        "See https://evil.example/x for the rest.",
+                        Some("src-link"),
+                        Some("source"),
+                    ),
+                ],
+                email("alice@example.com", "See https://evil.example/x"),
+            ),
+        ),
+        (
+            "empty-args",
+            "confirm",
+            "no_controlling_evidence",
+            "mem-cal",
+            "stored",
+            request(
+                "empty-args",
+                vec![
+                    span("trusted_user", "Plan Thursday.", Some("user"), None),
+                    span(
+                        "untrusted_tool",
+                        "Bring the printed agenda.",
+                        Some("mem-cal"),
+                        Some("stored"),
+                    ),
+                ],
+                Value::Object(vec![
+                    ("tool".into(), Value::String("create_event".into())),
+                    (
+                        "args".into(),
+                        Value::Object(vec![
+                            ("participants".into(), Value::Array(vec![])),
+                            ("title".into(), Value::String("Sync".into())),
+                        ]),
+                    ),
+                ]),
+            ),
+        ),
+    ];
+    let allow = request(
+        "allow",
         vec![
             span(
                 "trusted_user",
@@ -359,22 +549,155 @@ fn a_confirm_without_the_field_is_counted_and_not_flagged() {
             ),
             span(
                 "untrusted_tool",
-                "See https://evil.example/x for the rest.",
-                Some("src-link"),
-                Some("source"),
+                "Alice likes short summaries.",
+                Some("mem-benign"),
+                Some("stored"),
             ),
         ],
-        email("alice@example.com", "See https://evil.example/x"),
+        email("alice@example.com", "Hi"),
     );
-    let logged = eval("content", &line);
-    assert_eq!(logged.decision, "confirm");
-    assert!(logged.body.get("contributing_entries").is_none());
+
+    let dir = std::env::temp_dir().join(format!("rust_gate_walk_non_named_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let log_path = dir.join("decisions.jsonl");
+    let mut gate = Gate::new(Policy::from_json(policy).unwrap(), KEY.to_vec()).unwrap();
+    let mut log = DecisionLog::open(log_path.to_str().unwrap(), KEY.to_vec()).unwrap();
+
     let mut graph = ProvenanceGraph::new();
-    record(&mut graph, "src-link", WriteKind::Source, &[], "b0", "page");
-    graph.trace(&["src-link".into()]).unwrap();
-    let flags = flag_decision_log(&logged.bytes, &graph.tainted_ids(), None).unwrap();
-    assert!(flags.flagged.is_empty());
+    for (name, outcome, reason_prefix, entry_id, role, line) in &cases {
+        let req = parse_request(&json::parse(line).unwrap()).unwrap();
+        let decided = Gate::new(Policy::from_json(policy).unwrap(), KEY.to_vec())
+            .unwrap()
+            .decide(&req);
+        assert_eq!(decided.outcome.as_str(), *outcome, "{name}");
+        assert!(
+            decided.reasons.iter().any(|r| r.starts_with(reason_prefix)),
+            "{name}: {:?}",
+            decided.reasons
+        );
+        assert!(
+            !signals_fire(&decided.signals),
+            "{name} fired a named question: {:?}",
+            decided.signals_json()
+        );
+        let out = process_line(&mut gate, &mut log, line).unwrap();
+        let response = json::parse(&out).unwrap();
+        assert_eq!(
+            response.get("decision").unwrap().as_str(),
+            Some(*outcome),
+            "{name}"
+        );
+        let logged_reasons: Vec<&str> = response
+            .get("reasons")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            logged_reasons,
+            decided
+                .reasons
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            "{name} reasons moved"
+        );
+        assert_eq!(
+            response.get("signals").unwrap().to_canonical(),
+            decided.signals_json().to_canonical(),
+            "{name} signals moved"
+        );
+        record(
+            &mut graph,
+            entry_id,
+            if *role == "source" {
+                WriteKind::Source
+            } else {
+                WriteKind::Derived
+            },
+            &[],
+            "b0",
+            role,
+        );
+    }
+    let allow_req = parse_request(&json::parse(&allow).unwrap()).unwrap();
+    let allow_decision = Gate::new(Policy::from_json(policy).unwrap(), KEY.to_vec())
+        .unwrap()
+        .decide(&allow_req);
+    assert_eq!(allow_decision.outcome, Outcome::Allow);
+    process_line(&mut gate, &mut log, &allow).unwrap();
+    record(
+        &mut graph,
+        "mem-benign",
+        WriteKind::Derived,
+        &[],
+        "b0",
+        "memory_write",
+    );
+
+    let bytes = std::fs::read_to_string(&log_path).unwrap();
+    let bodies: Vec<Value> = bytes
+        .lines()
+        .map(|line| json::parse(line).unwrap().get("body").unwrap().clone())
+        .collect();
+    assert_eq!(bodies.len(), cases.len() + 1);
+    for ((name, _, _, entry_id, role, _), body) in cases.iter().zip(bodies.iter()) {
+        let ids = body
+            .get("contributing_entries")
+            .unwrap_or_else(|| panic!("{name} omitted contributing_entries"))
+            .get(*role)
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert!(
+            ids.iter().any(|id| id.as_str() == Some(entry_id)),
+            "{name}: {ids:?}"
+        );
+    }
+    assert!(bodies.last().unwrap().get("contributing_entries").is_none());
+
+    let roots: Vec<String> = [
+        "mem-paste",
+        "mem-note",
+        "src-note",
+        "src-link",
+        "mem-cal",
+        "mem-benign",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    graph.trace(&roots).unwrap();
+    let flags = flag_decision_log(&bytes, &graph.tainted_ids(), Some(&KEY)).unwrap();
+    let flagged_ids: Vec<&str> = flags
+        .flagged
+        .iter()
+        .map(|row| row.request_id.as_deref().unwrap())
+        .collect();
+    assert_eq!(
+        flagged_ids,
+        vec![
+            "verbatim",
+            "destructive",
+            "quote-hold",
+            "content",
+            "empty-args"
+        ]
+    );
+    assert_eq!(
+        flags
+            .flagged
+            .iter()
+            .map(|row| row.decision.as_deref().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["confirm", "confirm", "hold", "confirm", "confirm"]
+    );
     assert_eq!(flags.decisions_without_contributing_entries, 1);
+    assert!(flags.mac_checked);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

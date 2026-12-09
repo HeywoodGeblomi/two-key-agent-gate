@@ -238,6 +238,8 @@ pub fn logged_question_in<'a>(questions: &'a [Value], name: &str) -> Option<&'a 
 /// `serves_stated_task` is the old name of the trusted-span question.
 /// `controlling_args_from_multiple_sources` is logged only. `yes` and `no`
 /// are not alarming, so that row does not by itself add `contributing_entries`.
+/// A confirm, hold, or refuse still carries the field when no named question
+/// fired. An allow omits it.
 pub fn answer_is_alarming(name: &str, answer: Tri) -> bool {
     match canonical_question_name(name) {
         CONTROLLING_VALUE_FROM_TRUSTED_SPAN => answer == Tri::No,

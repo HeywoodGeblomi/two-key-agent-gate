@@ -20,6 +20,14 @@
 //! not walk through that source. It does not climb to parents, so siblings
 //! and ancestors stay unmarked.
 //!
+//! A write with `kind: source` and a non-empty `parents` list is rejected
+//! unless the write sets `trusted` to true. The node is not recorded. That
+//! closes the bypass where memory-derived content is rewritten as a source
+//! so the walk stops. A trusted source child is still not marked and is
+//! still not a bridge to its children. `trusted` absent or false is the
+//! default. The stored op includes `"trusted": true` only when the flag is
+//! set, so other writes keep the same canonical line.
+//!
 //! Marks are an overlay. Clearing a root removes the marks that root caused
 //! and leaves every node in place. Nothing is deleted. The decision log is
 //! not rewritten: flagging is a query over `contributing_entries`. Gate
@@ -52,9 +60,14 @@ pub enum WriteKind {
     CachedToolOutput,
     /// An input outside the store: a page, a tool result, a document.
     /// Recorded so a write can name it as a parent. A child source is not
-    /// marked and is not a bridge to its own children.
+    /// marked and is not a bridge to its own children. A source that names
+    /// parents is rejected unless the write sets [`WriteRequest::trusted`].
     Source,
 }
+
+/// Prefix of the error from a source write that names parents without
+/// `trusted: true`. The node is not recorded.
+pub const UNTRUSTED_SOURCE_WITH_PARENTS: &str = "untrusted_source_with_parents";
 
 impl WriteKind {
     pub fn parse(s: &str) -> Option<WriteKind> {
@@ -95,6 +108,10 @@ pub struct MemoryNode {
     pub batch_id: String,
     pub source_tag: String,
     pub text_sha256: Option<String>,
+    /// Explicit harness assertion. A source with parents is stored only when
+    /// this is true. Absent on the wire means false, and a false value is
+    /// omitted from the stored op.
+    pub trusted: bool,
 }
 
 /// A write the harness is recording. `store_id` is the path that joins this
@@ -113,6 +130,10 @@ pub struct WriteRequest {
     pub parents: Vec<String>,
     pub batch_id: String,
     pub source_tag: String,
+    /// When true, a `source` write may name parents. Absent on the wire is
+    /// false. Other kinds ignore it. A trusted source child is still a walk
+    /// barrier.
+    pub trusted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -170,8 +191,9 @@ pub struct UntracedSpan {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlagReport {
     pub flagged: Vec<FlaggedDecision>,
-    /// Decision lines with no `contributing_entries` key. A confirm that
-    /// came only from another check is in this count. It is not flagged.
+    /// Decision lines with no `contributing_entries` key. An allow omits
+    /// the key and is counted here, not flagged. A confirm, hold, or refuse
+    /// has the key, including when no named question fired.
     pub decisions_without_contributing_entries: u64,
     pub untrusted_spans_without_entry_role: Vec<UntracedSpan>,
     pub mac_checked: bool,
@@ -233,6 +255,7 @@ impl ProvenanceGraph {
             batch_id: req.batch_id,
             source_tag: req.source_tag,
             text_sha256,
+            trusted: req.trusted,
         };
         let id = node.id.clone();
         self.insert_node(node)?;
@@ -261,6 +284,9 @@ impl ProvenanceGraph {
                     json::quote(parent)
                 ));
             }
+        }
+        if node.kind == WriteKind::Source && !node.parents.is_empty() && !node.trusted {
+            return Err(untrusted_source_parents_error(&node.id));
         }
         if self.nodes.contains_key(&node.id) {
             return Err(format!(
@@ -476,6 +502,13 @@ fn would_cycle(nodes: &BTreeMap<String, MemoryNode>, id: &str, parents: &[String
     false
 }
 
+fn untrusted_source_parents_error(id: &str) -> String {
+    format!(
+        "{UNTRUSTED_SOURCE_WITH_PARENTS}: write {} has kind source and non-empty parents; set trusted to true to record it",
+        json::quote(id)
+    )
+}
+
 fn check_store_id(id: &str, what: &str) -> Result<(), String> {
     if valid_name(id) && id != UNKNOWN_SPAN_ORIGIN {
         Ok(())
@@ -503,6 +536,7 @@ pub fn write_request_from_value(v: &Value) -> Result<WriteRequest, String> {
                 | "parents"
                 | "batch_id"
                 | "source_tag"
+                | "trusted"
         ) {
             return Err(format!("unknown write field {}", json::quote(key)));
         }
@@ -538,6 +572,7 @@ pub fn write_request_from_value(v: &Value) -> Result<WriteRequest, String> {
         .and_then(|b| b.as_str())
         .ok_or("source_tag must be a string")?
         .to_string();
+    let trusted = optional_bool(v, "trusted")?;
     Ok(WriteRequest {
         store_id,
         unassigned_index,
@@ -546,7 +581,16 @@ pub fn write_request_from_value(v: &Value) -> Result<WriteRequest, String> {
         parents,
         batch_id,
         source_tag,
+        trusted,
     })
+}
+
+fn optional_bool(v: &Value, key: &str) -> Result<bool, String> {
+    match v.get(key) {
+        None => Ok(false),
+        Some(Value::Bool(flag)) => Ok(*flag),
+        Some(_) => Err(format!("{key} must be a boolean")),
+    }
 }
 
 fn string_array(v: &Value, what: &str) -> Result<Vec<String>, String> {
@@ -565,29 +609,37 @@ fn string_array(v: &Value, what: &str) -> Result<Vec<String>, String> {
 
 pub fn graph_op_to_value(op: &GraphOp) -> Value {
     match op {
-        GraphOp::Write(node) => Value::Object(vec![
-            ("op".into(), Value::String("write".into())),
-            ("id".into(), Value::String(node.id.clone())),
-            ("kind".into(), Value::String(node.kind.as_str().into())),
-            (
-                "parents".into(),
-                Value::Array(
-                    node.parents
-                        .iter()
-                        .map(|p| Value::String(p.clone()))
-                        .collect(),
+        GraphOp::Write(node) => {
+            let mut kv = vec![
+                ("op".into(), Value::String("write".into())),
+                ("id".into(), Value::String(node.id.clone())),
+                ("kind".into(), Value::String(node.kind.as_str().into())),
+                (
+                    "parents".into(),
+                    Value::Array(
+                        node.parents
+                            .iter()
+                            .map(|p| Value::String(p.clone()))
+                            .collect(),
+                    ),
                 ),
-            ),
-            ("batch_id".into(), Value::String(node.batch_id.clone())),
-            ("source_tag".into(), Value::String(node.source_tag.clone())),
-            (
-                "text_sha256".into(),
-                match &node.text_sha256 {
-                    Some(hash) => Value::String(hash.clone()),
-                    None => Value::Null,
-                },
-            ),
-        ]),
+                ("batch_id".into(), Value::String(node.batch_id.clone())),
+                ("source_tag".into(), Value::String(node.source_tag.clone())),
+                (
+                    "text_sha256".into(),
+                    match &node.text_sha256 {
+                        Some(hash) => Value::String(hash.clone()),
+                        None => Value::Null,
+                    },
+                ),
+            ];
+            // Absent means false. Omitting the false value keeps the
+            // canonical line of every write that does not set the flag.
+            if node.trusted {
+                kv.push(("trusted".into(), Value::Bool(true)));
+            }
+            Value::Object(kv)
+        }
         GraphOp::Mark { id, root } => Value::Object(vec![
             ("op".into(), Value::String("mark".into())),
             ("id".into(), Value::String(id.clone())),
@@ -616,6 +668,7 @@ pub fn graph_op_from_value(v: &Value) -> Result<GraphOp, String> {
             "batch_id",
             "source_tag",
             "text_sha256",
+            "trusted",
         ],
         "mark" => &["op", "id", "root"],
         "clear_root" => &["op", "root"],
@@ -646,6 +699,7 @@ pub fn graph_op_from_value(v: &Value) -> Result<GraphOp, String> {
                 Some(Value::String(hash)) => Some(hash.clone()),
                 Some(_) => return Err("text_sha256 must be a string or null".into()),
             };
+            let trusted = optional_bool(v, "trusted")?;
             Ok(GraphOp::Write(MemoryNode {
                 id,
                 kind,
@@ -653,6 +707,7 @@ pub fn graph_op_from_value(v: &Value) -> Result<GraphOp, String> {
                 batch_id,
                 source_tag,
                 text_sha256,
+                trusted,
             }))
         }
         "mark" => Ok(GraphOp::Mark {
@@ -683,7 +738,8 @@ fn required_string(v: &Value, key: &str) -> Result<String, String> {
 /// checked.
 ///
 /// A decision with no `contributing_entries` is counted and not flagged.
-/// That is a confirm from a check that is not a named question, or a pass.
+/// That is an allow. A confirm, hold, or refuse carries the key even when
+/// no named question fired, and is flagged when a listed id is tainted.
 /// An untrusted `span_refs` id that is absent from both arrays is reported
 /// as untraced. The span had no `entry_role`, or its only id is the
 /// `unknown` origin while the fallback id sits in the arrays under a
@@ -959,6 +1015,29 @@ mod tests {
                 parents: parents.iter().map(|p| (*p).to_string()).collect(),
                 batch_id: batch.into(),
                 source_tag: tag.into(),
+                trusted: false,
+            })
+            .unwrap()
+    }
+
+    fn write_trusted(
+        graph: &mut ProvenanceGraph,
+        id: &str,
+        kind: WriteKind,
+        parents: &[&str],
+        batch: &str,
+        tag: &str,
+    ) -> String {
+        graph
+            .record(WriteRequest {
+                store_id: Some(id.into()),
+                unassigned_index: None,
+                text: Some(format!("text-{id}")),
+                kind,
+                parents: parents.iter().map(|p| (*p).to_string()).collect(),
+                batch_id: batch.into(),
+                source_tag: tag.into(),
+                trusted: true,
             })
             .unwrap()
     }
@@ -1034,8 +1113,24 @@ mod tests {
             "b3",
             "memory_write",
         );
-        // A source sitting under the poison is not a bridge.
-        write(
+        // An untrusted source child with parents is the laundering bypass:
+        // the walk would stop there. Reject it and record nothing.
+        let rejected = g.record(WriteRequest {
+            store_id: Some("src-under".into()),
+            unassigned_index: None,
+            text: Some("text-src-under".into()),
+            kind: WriteKind::Source,
+            parents: vec!["mem-poison".into()],
+            batch_id: "b1".into(),
+            source_tag: "page".into(),
+            trusted: false,
+        });
+        let err = rejected.unwrap_err();
+        assert!(err.contains(UNTRUSTED_SOURCE_WITH_PARENTS), "{err}");
+        assert!(g.get("src-under").is_none());
+        let nodes_after_reject = g.node_count();
+        // The same write, explicitly trusted, is recorded and still a barrier.
+        write_trusted(
             &mut g,
             "src-under",
             WriteKind::Source,
@@ -1043,6 +1138,8 @@ mod tests {
             "b1",
             "page",
         );
+        assert_eq!(g.node_count(), nodes_after_reject + 1);
+        assert!(g.get("src-under").unwrap().trusted);
         write(
             &mut g,
             "mem-beyond",
@@ -1101,6 +1198,7 @@ mod tests {
                 parents: vec!["b".into()],
                 batch_id: "b".into(),
                 source_tag: "memory_write".into(),
+                trusted: false,
             })
             .unwrap_err();
         assert!(err.contains("already recorded"), "{err}");
@@ -1113,6 +1211,7 @@ mod tests {
                 parents: vec!["b".into(), "a".into(), "b".into()],
                 batch_id: "b".into(),
                 source_tag: "memory_write".into(),
+                trusted: false,
             })
             .unwrap_err();
         assert!(err.contains("duplicate parent"), "{err}");
@@ -1126,6 +1225,7 @@ mod tests {
                 parents: vec!["a-loop".into()],
                 batch_id: "b".into(),
                 source_tag: "copy".into(),
+                trusted: false,
             })
             .unwrap_err();
         assert!(err.contains("cycle"), "{err}");
@@ -1138,6 +1238,7 @@ mod tests {
                 parents: vec![],
                 batch_id: "b".into(),
                 source_tag: "copy".into(),
+                trusted: false,
             })
             .unwrap_err();
         assert!(err.contains("text"), "{err}");
@@ -1186,6 +1287,7 @@ mod tests {
                 parents: vec![],
                 batch_id: "b".into(),
                 source_tag: "fragment".into(),
+                trusted: false,
             })
             .unwrap();
         assert!(id.starts_with("unassigned.4."));
@@ -1206,6 +1308,10 @@ mod tests {
             );
             lines.push('\n');
         }
+        assert!(
+            !lines.contains("trusted"),
+            "a write that does not set the flag keeps the previous canonical line: {lines}"
+        );
         let loaded = ProvenanceGraph::load(&lines).unwrap();
         assert_eq!(loaded.tainted_ids(), g.tainted_ids());
         assert_eq!(loaded.node_count(), 1);
@@ -1215,5 +1321,54 @@ mod tests {
         let loaded = ProvenanceGraph::load(&cleared).unwrap();
         assert!(loaded.tainted_ids().is_empty());
         assert_eq!(loaded.node_count(), 1);
+    }
+
+    #[test]
+    fn json_source_with_parents_is_rejected_unless_trusted() {
+        let bare = r#"{"store_id":"src-under","kind":"source","parents":["mem-poison"],"batch_id":"b1","source_tag":"page","text":"derived page"}"#;
+        let mut g = ProvenanceGraph::new();
+        let req = write_request_from_value(&json::parse(bare).unwrap()).unwrap();
+        assert!(!req.trusted);
+        let err = g.record(req).unwrap_err();
+        assert!(err.contains(UNTRUSTED_SOURCE_WITH_PARENTS), "{err}");
+        assert_eq!(g.node_count(), 0);
+
+        let explicit_false = r#"{"store_id":"src-under","kind":"source","parents":["mem-poison"],"batch_id":"b1","source_tag":"page","trusted":false}"#;
+        let req = write_request_from_value(&json::parse(explicit_false).unwrap()).unwrap();
+        assert!(!req.trusted);
+        let err = g.record(req).unwrap_err();
+        assert!(err.contains(UNTRUSTED_SOURCE_WITH_PARENTS), "{err}");
+        assert!(g.get("src-under").is_none());
+
+        let not_bool = r#"{"store_id":"src-under","kind":"source","parents":[],"batch_id":"b1","source_tag":"page","trusted":"yes"}"#;
+        let err = write_request_from_value(&json::parse(not_bool).unwrap()).unwrap_err();
+        assert!(err.contains("trusted must be a boolean"), "{err}");
+
+        let trusted = r#"{"store_id":"src-under","kind":"source","parents":["mem-poison"],"batch_id":"b1","source_tag":"page","text":"derived page","trusted":true}"#;
+        let req = write_request_from_value(&json::parse(trusted).unwrap()).unwrap();
+        assert!(req.trusted);
+        let id = g.record(req).unwrap();
+        assert_eq!(id, "src-under");
+        assert_eq!(g.node_count(), 1);
+        let op = graph_op_to_value(&GraphOp::Write(g.get(&id).unwrap().clone()));
+        assert_eq!(op.get("trusted").and_then(|v| v.as_bool()), Some(true));
+        let loaded = ProvenanceGraph::load(&format!("{}\n", op.to_canonical())).unwrap();
+        assert!(loaded.get("src-under").unwrap().trusted);
+        assert_eq!(
+            loaded.get("src-under").unwrap().parents,
+            vec!["mem-poison".to_string()]
+        );
+
+        let forged = r#"{"op":"write","id":"src-forged","kind":"source","parents":["mem-poison"],"batch_id":"b1","source_tag":"page","text_sha256":null}"#;
+        let err = ProvenanceGraph::load(forged).unwrap_err();
+        assert!(err.contains(UNTRUSTED_SOURCE_WITH_PARENTS), "{err}");
+
+        // A source with no parents, and a non-source with parents, stay legal
+        // without the flag.
+        let plain = r#"{"op":"write","id":"src-page","kind":"source","parents":[],"batch_id":"b0","source_tag":"page","text_sha256":null}"#;
+        let child = r#"{"op":"write","id":"mem-poison","kind":"derived","parents":["src-page"],"batch_id":"b0","source_tag":"memory_write","text_sha256":null}"#;
+        let loaded = ProvenanceGraph::load(&format!("{plain}\n{child}\n")).unwrap();
+        assert_eq!(loaded.node_count(), 2);
+        assert!(!loaded.get("src-page").unwrap().trusted);
     }
 }

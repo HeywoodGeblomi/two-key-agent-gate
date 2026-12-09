@@ -31,16 +31,21 @@
 //! changes the canonical body, and therefore the hash, of entries written
 //! after the change. Appending a `multi_source_provenance` row
 //! (`controlling_args_from_multiple_sources`) does the same. That row is
-//! `yes` or `no` and is not an input to the decision. When a named question
-//! answers in the alarming direction, `body.contributing_entries` lists the
-//! ids of every stored memory entry and every source entry that fed the
-//! call, under `stored` and `source`, in context order. The id is the
-//! harness `span_id`, or a log-only `unassigned.<index>.<sha256 prefix>`
-//! when that span had none. That prefix is not written back as a span id.
-//! `controlling_args_from_multiple_sources` is not an alarming answer, so
-//! that row does not by itself add the key. The key is omitted when no
-//! named question fired, so a pass hashes as before. Adding the field
-//! changes the hash of alarm entries written after the change. Verification
+//! `yes` or `no` and is not an input to the decision. When the decision
+//! is not `allow`, `body.contributing_entries` lists the ids of every stored
+//! memory entry and every source entry that fed the call, under `stored`
+//! and `source`, in context order. That is every `confirm`, `hold`, and
+//! `refuse`, including a confirm or hold that did not fire a named question
+//! (an empty controlling argument, a destructive id, a content entity, a
+//! verbatim copy, an evidence-quote hold). The id is the harness `span_id`,
+//! or a log-only `unassigned.<index>.<sha256 prefix>` when that span had
+//! none. That prefix is not written back as a span id.
+//! `controlling_args_from_multiple_sources` is not an alarming answer and
+//! does not change the decision, so that row does not by itself add the
+//! key. The key is omitted on `allow`, so a pass hashes as before. A parse
+//! failure is `kind: invalid_input` and has no `contributing_entries`.
+//! Adding the field to non-allow entries that previously omitted it changes
+//! their hash and the hash of every later entry in that chain. Verification
 //! still hashes the stored body; it does not rewrite it.
 //!
 //! Memory-write provenance lives in a separate graph file, not in this

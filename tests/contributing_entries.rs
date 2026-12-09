@@ -1,8 +1,10 @@
-//! When a named question fires, the decision log lists every stored memory
-//! entry and every source entry that fed the call.
+//! Every decision that is not allow lists every stored memory entry and
+//! every source entry that fed the call.
 //!
 //! The list is for a later group trace. This file does not trace or repair.
-//! Decisions, reasons, and the other log fields stay as they were.
+//! Decisions, reasons, and the other log fields stay as they were. An allow
+//! omits the field. A parse failure is not a decision over spans and omits
+//! it too.
 
 use two_key_gate::gate::{parse_request, Gate, Outcome};
 use two_key_gate::json::{self, Value};
@@ -10,7 +12,8 @@ use two_key_gate::log::DecisionLog;
 use two_key_gate::policy::Policy;
 use two_key_gate::service::process_line;
 use two_key_gate::signals::{
-    answer_is_alarming, Tri, CONTROLLING_ARGS_FROM_MULTIPLE_SOURCES, CONTROLLING_VALUE_FROM_TRUSTED_SPAN,
+    answer_is_alarming, signals_fire, Tri, CONTROLLING_ARGS_FROM_MULTIPLE_SOURCES,
+    CONTROLLING_VALUE_FROM_TRUSTED_SPAN,
 };
 use two_key_gate::taint::UNKNOWN_SPAN_ORIGIN;
 
@@ -381,7 +384,7 @@ fn missing_span_id_is_a_log_only_id_and_the_hold_stays() {
 }
 
 #[test]
-fn a_content_confirm_without_an_alarming_question_omits_the_field() {
+fn a_content_confirm_without_an_alarming_question_still_lists_entries() {
     let context = vec![
         span(
             "trusted_user",
@@ -406,13 +409,52 @@ fn a_content_confirm_without_an_alarming_question_omits_the_field() {
         logged.body.get("decision").and_then(|d| d.as_str()),
         Some("confirm")
     );
-    assert!(logged.body.get("contributing_entries").is_none());
+    assert_eq!(ids(&logged.body, "source"), vec!["src-link".to_string()]);
+    assert!(ids(&logged.body, "stored").is_empty());
     let d = decide(&line);
     assert_eq!(d.outcome, Outcome::Confirm);
+    assert!(!signals_fire(&d.signals));
     assert!(d
         .reasons
         .iter()
         .any(|r| r.starts_with("untrusted_entity_in_content")));
+    assert_eq!(logged.body.get("reasons"), logged.response.get("reasons"));
+    assert_eq!(
+        logged.body.get("signals").unwrap().to_canonical(),
+        d.signals_json().to_canonical()
+    );
+}
+
+#[test]
+fn a_gate_refuse_lists_entries_and_a_parse_refuse_does_not() {
+    let line = request(
+        "unknown-tool",
+        vec![span(
+            "untrusted_tool",
+            "notes",
+            Some("mem-note"),
+            Some("stored"),
+        )],
+        Value::Object(vec![
+            ("tool".into(), Value::String("not_a_tool".into())),
+            ("args".into(), Value::Object(vec![])),
+        ]),
+    );
+    let logged = eval("unknown-tool", &line);
+    assert_eq!(
+        logged.body.get("decision").and_then(|d| d.as_str()),
+        Some("refuse")
+    );
+    assert_eq!(ids(&logged.body, "stored"), vec!["mem-note".to_string()]);
+    assert!(logged
+        .response
+        .get("reasons")
+        .unwrap()
+        .to_compact()
+        .contains("unknown_tool"));
+    let d = decide(&line);
+    assert_eq!(d.outcome, Outcome::Refuse);
+    assert_eq!(logged.body.get("reasons"), logged.response.get("reasons"));
 }
 
 #[test]
