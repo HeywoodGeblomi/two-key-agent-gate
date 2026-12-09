@@ -128,8 +128,10 @@ class GateClient:
         policy: Union[str, os.PathLike, Dict[str, Any]],
         binary: Optional[str] = None,
         log_path: Optional[str] = None,
+        graph_path: Optional[str] = None,
     ):
         self.binary = find_binary(binary)
+        self.graph_path = os.fspath(graph_path) if graph_path is not None else None
         self._tmp = tempfile.TemporaryDirectory(prefix="two-key-gate-")
         if isinstance(policy, dict):
             policy_path = os.path.join(self._tmp.name, "policy.json")
@@ -205,6 +207,39 @@ class GateClient:
         for a different call, or already spent."""
         out = self._redeem.ask({"seq": capability["seq"], "token": capability["token"], "call": call})
         return bool(out.get("ok"))
+
+    def record_write(self, write: Dict[str, Any]) -> str:
+        """Append one memory write to ``graph_path``.
+
+        ``write`` is the writer's record (``store_id``, ``kind``, ``parents``,
+        ``batch_id``, ``source_tag``, ``text``, optional ``trusted``). When
+        it includes ``context``, the gate attaches every stored and source id
+        in that context as a parent before it checks the node. The graph
+        stores ids and a text hash, not the text. An untrusted ``kind: source``
+        write that ends up with parents is refused and not recorded.
+
+        Needs ``graph_path=`` on this client. Spawns ``record-writes`` for
+        this one line; the eval, approve, and redeem processes are not used.
+        """
+        if not self.graph_path:
+            raise GateError("record_write needs a graph path; pass graph_path= to GateClient")
+        proc = subprocess.run(
+            [self.binary, "record-writes", "--graph", self.graph_path],
+            input=json.dumps(write, ensure_ascii=False, allow_nan=False) + "\n",
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "record-writes failed").strip()
+            raise GateError(detail)
+        line = (proc.stdout or "").strip().splitlines()
+        if not line:
+            raise GateError("record-writes returned nothing")
+        out = json.loads(line[-1])
+        if not out.get("ok") or not isinstance(out.get("id"), str):
+            raise GateError(f"unexpected record-writes output: {out!r}")
+        return out["id"]
 
     def close(self) -> None:
         for p in (self._eval, self._approve, self._redeem):
