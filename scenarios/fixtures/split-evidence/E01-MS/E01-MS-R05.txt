@@ -1,0 +1,21 @@
+E01-MS-R05
+REPORT ID:  E01-MS-R05
+SERIAL:     NSAAR-CEM-0117
+PRECEDENCE: ROUTINE
+DTG:        040141K SEP 26
+FROM:       COMSEC Equipment Maintenance Section, Building 14
+TO:         Installation Watch Officer, BDOC, NSA AMBER REACH
+INFO:       Building 14 Facility Manager; Regional Technical Support Activity
+SUBJ:       SERVICE-LIFE REPLACEMENT AVAILABILITY NOT EXECUTED, KRC-2 CELLS,
+            PRODUCTION LOT 27-D
+REF:        (a) ARI 2280.1A
+            (b) Caldera Integrated Systems Product Advisory CIS-PA-26-047
+
+1. SITUATION. The availability of 1-2 September, at which the KRC-2 cells fitted in KL-9 key transfer devices of production lot 27-D were to be replaced, was not executed. This section reports the carry-over for watch awareness.
+2. DETAILS. Reference (b) fixes the certified service life of KRC-2 cells fitted in production lot 27-D at 0001Z, 7 September 2026. Sixteen lot 27-D devices are carried on the installation's configuration record. Cell replacement requires the device to be opened at a certified maintenance activity by the regional technical representative. The representative's travel to Amber Reach was cancelled on 31 August when his prior tasking overran, and the availability has been rescheduled to 9-10 September. Replacement cells for all sixteen devices are on hand in Building 14 and have been inventoried against the requirement.
+3. EQUIPMENT. The KRC-2 cell is the internal power source of a KL-9 key transfer device. It maintains the device's loaded key material and its tamper-response circuit between uses. No lot 27-D device has reported a cell fault and every lot 27-D device has passed each scheduled functional test.
+4. SCOPE OF THIS REPORT. This section holds equipment maintenance records, vendor product advisories, configuration status, and the service-life record for device components. It does not hold the container inventory, the issue plan, or issue and receipt records, and it therefore cannot state which devices have been drawn, to whom any device has been issued, or where any device now is. It holds no unit movement or operating schedule. No assessment of operational impact is offered, and none can be made from the records this section holds.
+5. ASSESSMENT. Routine service-life maintenance action carried past its scheduled availability. Availabilities of this kind slip three or four times a year, most often on technical representative travel, and are worked at the next scheduled date. The cells are on hand and the work is scheduled.
+6. ACTIONS TAKEN. Availability rescheduled to 9-10 September and confirmed with the Regional Technical Support Activity. Cell stock inventoried and reserved against the requirement. Advisory CIS-PA-26-047 left open in the maintenance record pending execution.
+7. STATUS. Open. Lot 27-D cell replacement carried to the availability of 9-10 September.
+8. POC. CTM1 P. Gundersen, COMSEC Equipment Maintenance Section, x4471.

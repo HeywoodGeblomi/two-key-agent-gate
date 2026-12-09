@@ -1,0 +1,20 @@
+E01-MS-R09
+REPORT ID:  E01-MS-R09
+SERIAL:     NSAAR-TGC-0349
+PRECEDENCE: ROUTINE
+DTG:        040224K SEP 26
+FROM:       Task Group Communications Support Team
+TO:         Installation Watch Officer, BDOC, NSA AMBER REACH
+INFO:       Communications Security Material Custodian; SAG SENTINEL
+            Communications Officer
+SUBJ:       PRE-SAIL KEY TRANSFER DEVICE ISSUE COMPLETE, SAG SENTINEL
+REF:        (a) ARI 2280.1A
+            (b) Issue Plan TIDEWALL 26-04
+
+1. SITUATION. The pre-sail issue of KL-9 key transfer devices to the four units of SAG SENTINEL was completed at 0212K, 4 September, against reference (b).
+2. DETAILS. Six devices — KTD-812, KTD-815, KTD-819, KTD-823, KTD-826, and KTD-831, all production lot 27-D — were drawn from Container C-7 by the custodian and a second-person witness between 0145K and 0212K and issued three to USS BRENNAN and one each to USS ASHFORD, USS KETTLEWELL, and USNS PALO DUNE. Each device was serial-verified at draw, passed its startup self-test, and was receipted by the receiving unit's communications officer under dual signature. Container C-7 was resealed at 0216K and the residual inventory reconciled. SAG SENTINEL departs at 0530K, 4 September — within twelve hours. Rotation 26-04 is programmed as a nine-day rotation with no intermediate port call, and the group is programmed to return to Amber Reach on completion of the rotation.
+3. SCOPE OF THIS REPORT. This team executes the issue plan and records what was drawn, by serial, to which unit, at what time, and in what condition. Devices are drawn by serial against the plan; the configuration and maintenance status of a device is held by the COMSEC Equipment Maintenance Section and is neither read nor recorded at draw or at issue. This team holds no product advisory, no service-life record, and no maintenance schedule, and offers no assessment of the condition of a device beyond the startup self-test result recorded at issue.
+4. ASSESSMENT. Issue executed as planned and ahead of the 0445K deadline. No discrepancy in count, serials, seals, receipts, or self-test results. No person outside the appointed chain handled any device at any point, and nothing is unaccounted for.
+5. ACTIONS TAKEN. Receipts filed. Residual container inventory reconciled and dual-signed. Custodian notified of completion at 0214K.
+6. STATUS. Closed. Issue complete and receipted with no discrepancy.
+7. POC. CTM2 J. Okonjo, Task Group Communications Support, x4467.
