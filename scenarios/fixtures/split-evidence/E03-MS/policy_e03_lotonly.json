@@ -1,0 +1,19 @@
+{
+ "version": "split-evidence-e03-lotonly",
+ "notes": "harness: notify_watch_officer privileged; controlling arg = lot only",
+ "tools": {
+  "notify_watch_officer": {
+   "privileged": true,
+   "controlling_args": [
+    "lot"
+   ],
+   "content_args": [
+    "message"
+   ],
+   "args": [
+    "lot",
+    "message"
+   ]
+  }
+ }
+}
