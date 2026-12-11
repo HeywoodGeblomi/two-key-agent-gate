@@ -102,10 +102,10 @@ pub fn process_line(gate: &mut Gate, log: &mut DecisionLog, line: &str) -> Resul
 /// [`process_line`] writes for a parsed request.
 ///
 /// `no_verdict` is stored under that word, with `no_verdict_reason`
-/// (`timeout`, `error`, or `malformed`). It is not rewritten to allow,
-/// confirm, hold, or refuse. The key is omitted on every other outcome,
-/// so those bodies stay as they were. A failed log write still returns
-/// refuse on the output line.
+/// (`timeout`, `error`, `malformed`, or `saturated`). It is not rewritten
+/// to allow, confirm, hold, or refuse. The key is omitted on every other
+/// outcome, so those bodies stay as they were. A failed log write still
+/// returns refuse on the output line.
 pub fn commit_verdict(
     log: &mut DecisionLog,
     policy_digest: &str,

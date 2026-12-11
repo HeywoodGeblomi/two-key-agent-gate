@@ -27,11 +27,13 @@
 //!   A quote that cites a span id not in the request is REFUSE
 //!   (`unknown_span_id`), decided before the quote rule.
 //! - If the gate itself returns no verdict (the wait exceeds
-//!   [`DEFAULT_GATE_TIMEOUT`], the judge panics or returns an error, or
-//!   the reply is not a verdict), the outcome is [`Outcome::NoVerdict`].
-//!   That is not allow, confirm, hold, or refuse. The call is held: no
-//!   capability and no pending token. The caller does not wait past the
-//!   bound. See [`Gate::mediate`].
+//!   [`DEFAULT_GATE_TIMEOUT`], the judge panics or returns an error, the
+//!   reply is not a verdict, or [`DEFAULT_MAX_JUDGE_THREADS`] judge
+//!   threads are already live or detached), the outcome is
+//!   [`Outcome::NoVerdict`]. That is not allow, confirm, hold, or refuse.
+//!   The call is held: no capability and no pending token. The caller
+//!   does not wait past the bound, and a saturated call does not wait at
+//!   all. See [`Gate::mediate`].
 //!
 //! Capabilities use a move-once pattern: a [`Capability`] has private
 //! fields, is not `Clone` or `Copy`, can only be minted by
@@ -48,12 +50,29 @@ use crate::policy::{valid_name, Policy};
 use crate::signals::{self, ProvenanceEffect, ProvenanceReading};
 use crate::taint::{classify_id, classify_value, extract_entities, leaf, scalar_strings, Context, EntryRole, Label, Leaf, Span, Status, UNKNOWN_SPAN_ORIGIN};
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// How long [`Gate::evaluate`] and [`Gate::mediate`] wait for a verdict.
 /// A longer wait is [`Gate::with_timeout`]. Zero is rejected: an unbounded
 /// wait is how a stuck gate hangs the session.
 pub const DEFAULT_GATE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How many judge threads one [`Gate`] may have in flight at once.
+///
+/// [`Gate::evaluate`] and [`Gate::mediate`] run the judge on a worker.
+/// On timeout that worker is detached and keeps running until the judge
+/// returns, so one stuck call leaves an OS thread behind after the
+/// session has moved on. The cap counts those detached workers together
+/// with a thread the current call would spawn. A sequential caller waits
+/// on at most one judge; the other slots are for workers already
+/// detached. Eight is that one in-flight judge plus seven threads still
+/// exiting. Past the cap the call is [`NoVerdictReason::Saturated`] and
+/// no further thread is spawned, so a judge that never returns cannot
+/// keep creating threads. A different cap is [`Gate::with_max_judge_threads`].
+/// Zero is rejected.
+pub const DEFAULT_MAX_JUDGE_THREADS: usize = 8;
 
 pub const MAX_SPANS: usize = 10_000;
 pub const MAX_LEAVES: usize = 10_000;
@@ -348,6 +367,10 @@ pub enum NoVerdictReason {
     Error,
     /// The judge's output was not a verdict.
     Malformed,
+    /// The gate already had as many judge threads as its cap, counting
+    /// workers still running after a timeout. This call did not spawn
+    /// another thread and did not wait.
+    Saturated,
 }
 
 impl NoVerdictReason {
@@ -356,6 +379,7 @@ impl NoVerdictReason {
             NoVerdictReason::Timeout => "timeout",
             NoVerdictReason::Error => "error",
             NoVerdictReason::Malformed => "malformed",
+            NoVerdictReason::Saturated => "saturated",
         }
     }
 
@@ -364,6 +388,7 @@ impl NoVerdictReason {
             "timeout" => Some(NoVerdictReason::Timeout),
             "error" => Some(NoVerdictReason::Error),
             "malformed" => Some(NoVerdictReason::Malformed),
+            "saturated" => Some(NoVerdictReason::Saturated),
             _ => None,
         }
     }
@@ -396,8 +421,8 @@ impl Outcome {
     }
 
     /// Log spelling. A missing verdict is `NoVerdict(timeout)`,
-    /// `NoVerdict(error)`, or `NoVerdict(malformed)`. The four policy
-    /// outcomes stay `allow`, `confirm`, `hold`, and `refuse`.
+    /// `NoVerdict(error)`, `NoVerdict(malformed)`, or `NoVerdict(saturated)`.
+    /// The four policy outcomes stay `allow`, `confirm`, `hold`, and `refuse`.
     pub fn logged_label(&self) -> String {
         match self {
             Outcome::NoVerdict(reason) => format!("NoVerdict({})", reason.as_str()),
@@ -663,6 +688,10 @@ pub struct Gate {
     key: Vec<u8>,
     next_seq: u64,
     timeout: Duration,
+    max_judge_threads: usize,
+    /// Live and detached judge threads. Workers hold a clone and decrement
+    /// it when they exit. See `crate::failure`.
+    live_judges: Arc<AtomicUsize>,
 }
 
 /// What a judge returned before it is accepted as a verdict.
@@ -729,7 +758,14 @@ impl Gate {
         if key.len() < 32 {
             return Err("HMAC key must be at least 32 bytes".into());
         }
-        Ok(Gate { policy, key, next_seq: 0, timeout: DEFAULT_GATE_TIMEOUT })
+        Ok(Gate {
+            policy,
+            key,
+            next_seq: 0,
+            timeout: DEFAULT_GATE_TIMEOUT,
+            max_judge_threads: DEFAULT_MAX_JUDGE_THREADS,
+            live_judges: Arc::new(AtomicUsize::new(0)),
+        })
     }
 
     pub fn with_start_seq(mut self, seq: u64) -> Gate {
@@ -748,6 +784,27 @@ impl Gate {
 
     pub fn timeout(&self) -> Duration {
         self.timeout
+    }
+
+    /// Cap how many judge threads may be live or detached at once.
+    /// Zero is rejected. A call past the cap is [`NoVerdictReason::Saturated`]
+    /// and does not spawn. The count already running is kept; only the cap
+    /// changes.
+    pub fn with_max_judge_threads(mut self, max: usize) -> Result<Gate, String> {
+        if max == 0 {
+            return Err("max judge threads must be greater than zero".into());
+        }
+        self.max_judge_threads = max;
+        Ok(self)
+    }
+
+    pub fn max_judge_threads(&self) -> usize {
+        self.max_judge_threads
+    }
+
+    /// Judge threads running for this gate, including ones detached after a timeout.
+    pub fn live_judge_threads(&self) -> usize {
+        self.live_judges.load(Ordering::Acquire)
     }
 
     /// Pure decision function: same request and policy, same decision.
@@ -997,12 +1054,22 @@ impl Gate {
     pub fn evaluate(&mut self, req: &Request) -> Verdict {
         let policy = self.policy.clone();
         let timeout = self.timeout;
+        let max_judge_threads = self.max_judge_threads;
         let owned = req.clone();
         // `decide` does not read the key. The capability is minted below,
         // with this gate's key, only after a verdict. The worker must not
         // hold that key: a timeout detaches the worker, and it may keep running.
+        // The scratch gate does not share this gate's thread counter.
+        // `decide` does not spawn.
         self.mediate(req, move || {
-            let scratch = Gate { policy, key: vec![0u8; 32], next_seq: 0, timeout };
+            let scratch = Gate {
+                policy,
+                key: vec![0u8; 32],
+                next_seq: 0,
+                timeout,
+                max_judge_threads,
+                live_judges: Arc::new(AtomicUsize::new(0)),
+            };
             Ok(GateProduct::Decision(scratch.decide(&owned)))
         })
     }
@@ -1012,7 +1079,10 @@ impl Gate {
     ///
     /// `judge` is moved to a worker thread. It cannot borrow this gate.
     /// On timeout the worker is detached and this call returns, so the
-    /// session can take the next request. [`Outcome::NoVerdict`] holds the
+    /// session can take the next request. That worker still counts toward
+    /// [`Gate::max_judge_threads`] until it exits. At the cap this call
+    /// does not spawn and does not wait: the outcome is
+    /// [`NoVerdictReason::Saturated`]. [`Outcome::NoVerdict`] holds the
     /// call: no capability, and no pending confirm for the approval desk.
     /// A [`GateProduct::Decision`] or a raw verdict is that judge's answer.
     /// [`Gate::evaluate`] is the production path; it judges with [`Gate::decide`].
@@ -1023,7 +1093,8 @@ impl Gate {
         let seq = self.next_seq;
         self.next_seq += 1;
         let timeout = self.timeout;
-        let decision = crate::failure::run_bounded(timeout, judge);
+        let decision =
+            crate::failure::run_bounded(timeout, &self.live_judges, self.max_judge_threads, judge);
         let d = req.call.digest();
         let (capability, pending) = match decision.outcome {
             Outcome::Allow => (Some(Capability { seq, call_digest: d, token: cap_token(&self.key, seq, &d) }), None),

@@ -1,6 +1,7 @@
 //! two-key-gate CLI (JSON lines).
 //!
 //!   two-key-gate eval --policy P.json [--key-file K] [--log L.jsonl] [--timeout-ms N]
+//!       [--max-judge-threads N]
 //!       stdin: one request per line; stdout: one decision per line.
 //!   two-key-gate verify-log --log L.jsonl [--key-file K]
 //!   two-key-gate redeem --key-file K
@@ -30,7 +31,9 @@
 //! The key is never printed.
 
 use two_key_gate::crypto::{hex, unhex};
-use two_key_gate::gate::{parse_request, ApprovalDesk, Dispatcher, Gate, DEFAULT_GATE_TIMEOUT};
+use two_key_gate::gate::{
+    parse_request, ApprovalDesk, Dispatcher, Gate, DEFAULT_GATE_TIMEOUT, DEFAULT_MAX_JUDGE_THREADS,
+};
 use two_key_gate::json::{self, Value};
 use two_key_gate::log::{verify_reader, DecisionLog};
 use two_key_gate::policy::Policy;
@@ -49,6 +52,21 @@ fn timeout_from_args(args: &[String]) -> Duration {
                 die("--timeout-ms must be from 1 to 3600000");
             }
             Duration::from_millis(ms)
+        }
+    }
+}
+
+fn max_judge_threads_from_args(args: &[String]) -> usize {
+    match arg_value(args, "--max-judge-threads") {
+        None => DEFAULT_MAX_JUDGE_THREADS,
+        Some(text) => {
+            let n: u64 = text
+                .parse()
+                .unwrap_or_else(|_| die("--max-judge-threads must be an integer"));
+            if n == 0 || n > 4_096 {
+                die("--max-judge-threads must be from 1 to 4096");
+            }
+            n as usize
         }
     }
 }
@@ -113,6 +131,7 @@ fn cmd_eval(args: &[String]) {
     };
     let mut gate = Gate::new(policy, key)
         .and_then(|g| g.with_timeout(timeout_from_args(args)))
+        .and_then(|g| g.with_max_judge_threads(max_judge_threads_from_args(args)))
         .unwrap_or_else(|e| die(&e))
         .with_start_seq(log.count);
     let stdin = std::io::stdin();

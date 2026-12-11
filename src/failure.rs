@@ -10,22 +10,78 @@
 //! On timeout the worker is detached. The caller returns and can take the
 //! next call. Joining here would wait out the gate, and the session would
 //! hang. A detached judge may still be running; it does not hold this
-//! gate's key.
+//! gate's key. It does keep a [`JudgeSlot`], so it still counts against
+//! the gate's thread cap until it exits.
+//!
+//! When that count is already at the cap, the call does not spawn and does
+//! not wait. The outcome is [`NoVerdictReason::Saturated`].
 //!
 //! arXiv:2612.16477, "When the Gate Fails".
 
 use crate::gate::{Decision, GateProduct, NoVerdictReason, Outcome};
 use crate::json::{self, Value};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
-pub(crate) fn run_bounded<F>(timeout: Duration, judge: F) -> Decision
+/// One live or detached judge thread.
+///
+/// Owned by the worker. [`Drop`] runs when the thread returns, when the
+/// judge panics (the panic is caught, then this guard drops), and when a
+/// detached judge finishes after the caller has moved on. The counter
+/// therefore tracks threads that are still running, not only the call
+/// that is waiting.
+struct JudgeSlot {
+    live: Arc<AtomicUsize>,
+}
+
+impl JudgeSlot {
+    /// Reserve one thread. `None` when `live` is already at `max`, and the
+    /// counter is left unchanged so a saturated call does not spawn.
+    fn try_reserve(live: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        let mut current = live.load(Ordering::Acquire);
+        loop {
+            if current >= max {
+                return None;
+            }
+            match live.compare_exchange(current, current + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    return Some(JudgeSlot {
+                        live: Arc::clone(live),
+                    })
+                }
+                Err(observed) => current = observed,
+            }
+        }
+    }
+}
+
+impl Drop for JudgeSlot {
+    fn drop(&mut self) {
+        self.live.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub(crate) fn run_bounded<F>(
+    timeout: Duration,
+    live: &Arc<AtomicUsize>,
+    max_threads: usize,
+    judge: F,
+) -> Decision
 where
     F: FnOnce() -> Result<GateProduct, String> + Send + 'static,
 {
+    let slot = match JudgeSlot::try_reserve(live, max_threads) {
+        Some(slot) => slot,
+        None => return Decision::no_verdict(NoVerdictReason::Saturated),
+    };
     let (tx, rx) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("gate-verdict".to_string())
         .spawn(move || {
+            // Held for the whole worker, including after `catch_unwind`
+            // swallows a panic and after this thread is detached.
+            let _slot = slot;
             let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(judge));
             let message = match ran {
                 Ok(Ok(product)) => accept(product),
@@ -36,6 +92,8 @@ where
         });
     let handle = match spawned {
         Ok(handle) => handle,
+        // The closure is dropped with the failed spawn, and that drops
+        // the slot, so a spawn error does not stick the counter.
         Err(_) => return Decision::no_verdict(NoVerdictReason::Error),
     };
     match rx.recv_timeout(timeout) {
@@ -67,8 +125,9 @@ fn accept(product: GateProduct) -> Result<Decision, NoVerdictReason> {
 
 /// A raw gate reply is a verdict only when it is a JSON object whose
 /// `decision` is `allow`, `confirm`, `hold`, `refuse`, or `no_verdict`
-/// with one of the three reasons. Anything else is malformed. It is not
-/// read as allow, and it is not read as refuse.
+/// with one of the known reasons (`timeout`, `error`, `malformed`,
+/// `saturated`). Anything else is malformed. It is not read as allow, and
+/// it is not read as refuse.
 fn parse_raw(text: &str) -> Result<Decision, NoVerdictReason> {
     let value = match json::parse(text) {
         Ok(v) => v,
