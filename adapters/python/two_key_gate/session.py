@@ -10,8 +10,11 @@ The Session keeps the labeled context the gate needs:
 Every wrapped tool call goes: gate check, then (if CONFIRM) your confirm
 callback, then a one-use permit is redeemed, then your real function runs.
 A hold is not that path: the confirm callback is not asked, and the call
-does not run. Pass model-supplied relation claims as ``evidence_quotes``
-on ``Session.call``; they are not read out of the tool arguments.
+does not run. ``no_verdict`` is not that path either: the gate timed out,
+failed, or returned output that is not a verdict, the confirm callback is
+not asked, and the call does not run. Pass model-supplied relation claims
+as ``evidence_quotes`` on ``Session.call``; they are not read out of the
+tool arguments.
 
 Span ids are assigned here, not by the model. A tool result recorded by
 ``Session.call`` gets a harness id (``span-1``, ``span-2``, ...).
@@ -198,6 +201,11 @@ class Session:
         args = dict(args)
         decision = self.gate.check(list(self.context), tool, args, evidence_quotes=evidence_quotes)
         self.history.append(decision)
+        if decision.outcome == "no_verdict":
+            raise GateBlocked(
+                f"held, gate returned no verdict: {'; '.join(decision.reasons)}",
+                decision,
+            )
         if decision.outcome == "refuse":
             raise GateBlocked(f"refused: {'; '.join(decision.reasons)}", decision)
         if decision.outcome == "hold":

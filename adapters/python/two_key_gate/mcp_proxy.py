@@ -183,6 +183,10 @@ class McpGateProxy:
             # The confirm command must not release a hold.
             self._emit(self._blocked(msg["id"], "hold", d.reasons))
             return
+        elif d.outcome == "no_verdict":
+            # Not allow, and not relabeled as refuse or hold.
+            self._emit(self._blocked(msg["id"], "no_verdict", d.reasons))
+            return
         else:
             self._emit(self._blocked(msg["id"], "refuse", d.reasons))
             return

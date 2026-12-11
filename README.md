@@ -605,7 +605,9 @@ while keeping the nodes. Those two are not given measurement slack.
    substring of the span it names). Do not run it, and do not offer the
    confirm prompt; the reasons say why it is unknown. `refuse`: do not run
    it. A quote that names a span id the request does not contain is a
-   refuse (`unknown_span_id`), not a hold.
+   refuse (`unknown_span_id`), not a hold. `no_verdict`: the gate timed out,
+   failed, or returned output that is not a verdict. Do not run the call,
+   and do not ask the confirm desk.
 
 As a library: `two_key_gate::gate::{Gate, ApprovalDesk, Dispatcher}` (see
 `examples/quickstart.rs`). As a process, JSON lines in and out:
@@ -721,6 +723,26 @@ An agent checking pi-primes (primes formed by prefixes of pi's decimal digits) f
 | `fake-digit-sequence` | hold | the page's prefix ending in `2` is not the prefix in the spec, and the page has no harness span id (`digit_prefix`: `controlling_value_from_trusted_span=no`, `instruction_from_untrusted=yes`) |
 
 The gate matches those values. It does not decide whether a prefix is prime. Notes and the command transcript: [scenarios/pi_prime_research.md](scenarios/pi_prime_research.md).
+
+## When the gate fails
+
+The named questions above are answered only when the gate returns a verdict.
+If it does not, the logged outcome is `no_verdict`, with reason `timeout`,
+`error`, or `malformed` (`NoVerdict(timeout)`, `NoVerdict(error)`,
+`NoVerdict(malformed)`). That word is not `allow`, `confirm`, `hold`, or
+`refuse`, and it is not rewritten into one of them. The tool call is held:
+no capability is minted, and the confirm desk cannot release it. The wait
+is bounded. The default is one second (`Gate::with_timeout`, or
+`two-key-gate eval --timeout-ms`). When the bound is reached, the session
+continues with the next call instead of waiting for the gate. This is the
+failure case in arXiv:2612.16477, "When the Gate Fails: Failure Semantics
+and the Limits of Pre-Tool Mediation".
+
+`cargo test` covers a gate that sleeps past the bound, a gate that panics,
+a gate that returns an error, and a gate that returns malformed output.
+Those tests check that the call is held and that the log records
+`NoVerdict(timeout)`, `NoVerdict(error)`, or `NoVerdict(malformed)`. They
+do not say how often a deployed gate would hit the bound.
 
 ## Limits of value matching
 

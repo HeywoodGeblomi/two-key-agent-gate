@@ -1,8 +1,11 @@
 //! Line-level service used by the CLI: one JSON request line in, one JSON
-//! decision line out, one log entry appended. Any failure refuses.
+//! decision line out, one log entry appended. Malformed input refuses.
+//! A gate that returns no verdict is logged as `no_verdict` and the call
+//! is held. A failed log write still refuses the output line, because an
+//! unlogged decision is not a record the caller may act on.
 
 use crate::crypto::{hex, sha256};
-use crate::gate::{parse_request, Gate};
+use crate::gate::{parse_request, Gate, Outcome, Verdict};
 use crate::json::{self, Value};
 use crate::log::DecisionLog;
 use crate::taint::{self, EntryRole, Span, Status};
@@ -23,16 +26,17 @@ fn strs(v: &[String]) -> Value {
 /// [`crate::gate::Gate::decide`] does not call this. `process_line` does.
 /// A caller that writes its own log should call it too: on `Some`, insert
 /// the object; on `None`, omit the key so an allow hashes as it did before.
-/// Confirm, hold, and refuse all return `Some`, including when no named
-/// question fired. Spans with no `entry_role` are left out of both arrays.
+/// Confirm, hold, refuse, and no_verdict all return `Some`, including when
+/// no named question fired. Spans with no `entry_role` are left out of both
+/// arrays.
 /// `controlling_args_from_multiple_sources` does not change the outcome, so
 /// that row does not by itself make this return `Some`. A parse failure is
 /// logged as `invalid_input` and does not call this.
 pub fn contributing_entries_for_log(
     spans: &[Span],
-    outcome: crate::gate::Outcome,
+    outcome: Outcome,
 ) -> Option<Value> {
-    if outcome == crate::gate::Outcome::Allow {
+    if outcome == Outcome::Allow {
         return None;
     }
     Some(contributing_entries_value(spans))
@@ -90,9 +94,25 @@ pub fn process_line(gate: &mut Gate, log: &mut DecisionLog, line: &str) -> Resul
             .to_compact();
             if log_ok { Ok(out) } else { Err(out) }
         }
-        Ok(req) => {
-            let verdict = gate.evaluate(&req);
-            let d = &verdict.decision;
+        Ok(req) => commit_verdict(log, &policy_digest, &req, gate.evaluate(&req)),
+    }
+}
+
+/// Append one verdict and return the output line, the same record
+/// [`process_line`] writes for a parsed request.
+///
+/// `no_verdict` is stored under that word, with `no_verdict_reason`
+/// (`timeout`, `error`, or `malformed`). It is not rewritten to allow,
+/// confirm, hold, or refuse. The key is omitted on every other outcome,
+/// so those bodies stay as they were. A failed log write still returns
+/// refuse on the output line.
+pub fn commit_verdict(
+    log: &mut DecisionLog,
+    policy_digest: &str,
+    req: &crate::gate::Request,
+    verdict: Verdict,
+) -> Result<String, String> {
+    let d = &verdict.decision;
             let call_digest = hex(&req.call.digest());
             // Digest is still the labelled span texts, in order. Span ids are
             // not folded in: `span_refs` is the record of which span is which,
@@ -140,6 +160,11 @@ pub fn process_line(gate: &mut Gate, log: &mut DecisionLog, line: &str) -> Resul
                 ("signals".into(), d.signals_json()),
                 ("span_refs".into(), span_refs),
             ];
+            // Only on no_verdict. Other outcomes omit the key, so their
+            // bodies hash as they did before this field existed.
+            if let Outcome::NoVerdict(reason) = d.outcome {
+                body_kv.push(("no_verdict_reason".into(), s(reason.as_str())));
+            }
             // Every non-allow decision. An allow omits the key, so that
             // body still hashes as it did before this field existed. Both
             // arrays are always present; one of them may be empty. Ids are
@@ -150,7 +175,7 @@ pub fn process_line(gate: &mut Gate, log: &mut DecisionLog, line: &str) -> Resul
             body_kv.extend([
                 ("call_digest".into(), s(&call_digest)),
                 ("context_digest".into(), s(&context_digest)),
-                ("policy_digest".into(), s(&policy_digest)),
+                ("policy_digest".into(), s(policy_digest)),
             ]);
             if let Some(quotes) = quote_log.clone() {
                 body_kv.push(("evidence_quotes".into(), quotes));
@@ -231,9 +256,14 @@ pub fn process_line(gate: &mut Gate, log: &mut DecisionLog, line: &str) -> Resul
                 ("capability".into(), cap_v),
                 ("pending".into(), pending_v),
                 ("call_digest".into(), s(&call_digest)),
-                ("policy_digest".into(), s(&policy_digest)),
+                ("policy_digest".into(), s(policy_digest)),
                 ("log_hash".into(), log_hash),
             ];
+            if log_ok {
+                if let Outcome::NoVerdict(reason) = d.outcome {
+                    out_kv.push(("no_verdict_reason".into(), s(reason.as_str())));
+                }
+            }
             if let Some(quotes) = quote_log {
                 out_kv.push(("evidence_quotes".into(), quotes));
             }
@@ -241,6 +271,4 @@ pub fn process_line(gate: &mut Gate, log: &mut DecisionLog, line: &str) -> Resul
             // Capability value is dropped here; the CLI hands out only its token.
             drop(verdict);
             if log_ok { Ok(out) } else { Err(out) }
-        }
-    }
 }

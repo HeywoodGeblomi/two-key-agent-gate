@@ -9,6 +9,7 @@
 
 pub mod content;
 pub mod crypto;
+mod failure;
 pub mod fragment_fuzzer;
 pub mod gate;
 pub mod json;
