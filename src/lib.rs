@@ -7,6 +7,7 @@
 //! (system prompt or user turns), regardless of what the model output says.
 //! A call requested only by tool-response text is held for the user.
 
+pub mod admit;
 pub mod content;
 pub mod crypto;
 mod failure;
@@ -16,6 +17,7 @@ pub mod json;
 pub mod log;
 pub mod policy;
 pub mod provenance;
+pub mod second_kernel;
 pub mod service;
 pub mod signals;
 pub mod taint;

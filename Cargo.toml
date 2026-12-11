@@ -4,7 +4,7 @@ version = "0.2.0"
 edition = "2021"
 authors = ["Heywood Geblomi"]
 license = "MIT"
-description = "A small, deterministic gate between an AI agent and its tools: privileged calls run only when their targets trace back to what the user actually asked. Std-only, fail-closed, with a user-confirm path and a hash-chained decision log."
+description = "A small, deterministic gate between an AI agent and its tools: privileged calls run only when their targets trace back to what the user actually asked. Fail-closed, with a user-confirm path and a hash-chained decision log. The proof-carrying admit path checks an ed25519 signature and a Lean axiom closure."
 repository = "https://github.com/HeywoodGeblomi/two-key-agent-gate"
 readme = "README.md"
 keywords = ["ai-agents", "prompt-injection", "security", "llm", "tool-use"]
@@ -24,6 +24,7 @@ name = "fragment-fuzzer"
 path = "src/bin/fragment_fuzzer.rs"
 
 [dependencies]
+ed25519-dalek = "2.1.1"
 
 [profile.release]
 debug = false

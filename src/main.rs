@@ -25,6 +25,18 @@
 //!       Each mark is direct or context. Does not change a decision log.
 //!   two-key-gate clear-taint --graph G.jsonl (--from ID | --all)
 //!       Removes marks of both tiers. Leaves every write in place.
+//!   two-key-gate proof-keygen --public PUB --private PRIV
+//!       Write an ed25519 key pair. PRIV is the 32-byte seed the human keeps.
+//!       PUB is the key the gate holds. This is not the HMAC log key.
+//!   two-key-gate proof-sign --private PRIV --spec SPEC --out SIG
+//!       Sign SHA-256(spec bytes) with the human's seed.
+//!   two-key-gate probe --project DIR --toolchain TC --decl Module::Constant
+//!       [--decl Module::Constant ...] [--timeout-ms N] [--lean-bin PATH]
+//!       Print statement hashes and axiom closures. Does not admit.
+//!   two-key-gate admit --project DIR --spec SPEC --signature SIG --public-key PUB
+//!       [--timeout-ms N] [--max-judge-threads N] [--log L] [--key-file K]
+//!       [--lean-bin PATH] [--elan-bin PATH] [--second-kernel PATH]
+//!       Admit a Lean patch, or hold it. Exit 0 admits, 1 refuses, 3 is no verdict.
 //!
 //! Key file: 64+ hex chars (32+ bytes). Without --key-file, eval uses a fresh
 //! random key from /dev/urandom, so tokens are valid only for that process.
@@ -364,6 +376,197 @@ fn cmd_clear_taint(args: &[String]) {
     );
 }
 
+fn admit_timeout(args: &[String]) -> Duration {
+    match arg_value(args, "--timeout-ms") {
+        None => Duration::from_secs(180),
+        Some(text) => {
+            let ms: u64 = text
+                .parse()
+                .unwrap_or_else(|_| die("--timeout-ms must be an integer number of milliseconds"));
+            if ms == 0 || ms > 3_600_000 {
+                die("--timeout-ms must be from 1 to 3600000");
+            }
+            Duration::from_millis(ms)
+        }
+    }
+}
+
+fn cmd_proof_keygen(args: &[String]) {
+    let public = arg_value(args, "--public").unwrap_or_else(|| die("--public is required"));
+    let private = arg_value(args, "--private").unwrap_or_else(|| die("--private is required"));
+    two_key_gate::admit::write_keypair(
+        std::path::Path::new(&public),
+        std::path::Path::new(&private),
+    )
+    .unwrap_or_else(|e| die(&e));
+    eprintln!("rust_gate: wrote an ed25519 public key to {public}");
+}
+
+fn cmd_proof_sign(args: &[String]) {
+    let private = arg_value(args, "--private").unwrap_or_else(|| die("--private is required"));
+    let spec_path = arg_value(args, "--spec").unwrap_or_else(|| die("--spec is required"));
+    let out = arg_value(args, "--out").unwrap_or_else(|| die("--out is required"));
+    if std::path::Path::new(&out).exists() {
+        die("refusing to overwrite an existing signature file");
+    }
+    let seed = std::fs::read_to_string(&private)
+        .unwrap_or_else(|e| die(&format!("read private key: {e}")));
+    let spec = std::fs::read(&spec_path).unwrap_or_else(|e| die(&format!("read spec: {e}")));
+    let signature = two_key_gate::admit::sign_spec_file(&seed, &spec).unwrap_or_else(|e| die(&e));
+    std::fs::write(&out, format!("{}\n", two_key_gate::crypto::hex(&signature)))
+        .unwrap_or_else(|e| die(&format!("write signature: {e}")));
+}
+
+fn cmd_probe(args: &[String]) {
+    let project = arg_value(args, "--project").unwrap_or_else(|| die("--project is required"));
+    let toolchain =
+        arg_value(args, "--toolchain").unwrap_or_else(|| die("--toolchain is required"));
+    let decls = arg_values(args, "--decl");
+    if decls.is_empty() {
+        die("--decl Module::Constant is required");
+    }
+    let mut entries = Vec::new();
+    for decl in decls {
+        let Some((module, constant)) = decl.split_once("::") else {
+            die("--decl must be Module::Constant");
+        };
+        if module.is_empty() || constant.is_empty() {
+            die("--decl must be Module::Constant");
+        }
+        entries.push((module.to_string(), constant.to_string()));
+    }
+    let session = two_key_gate::admit::AdmitSession::new(
+        admit_timeout(args),
+        max_judge_threads_from_args(args),
+    )
+    .unwrap_or_else(|e| die(&e));
+    let lean_bin = arg_value(args, "--lean-bin").map(std::path::PathBuf::from);
+    match two_key_gate::admit::probe(
+        &session,
+        std::path::Path::new(&project),
+        &toolchain,
+        &entries,
+        lean_bin,
+    ) {
+        Ok(rows) => {
+            let theorems = Value::Array(
+                rows.iter()
+                    .map(|row| {
+                        Value::Object(vec![
+                            ("module".into(), Value::String(row.module.clone())),
+                            ("constant".into(), Value::String(row.constant.clone())),
+                            (
+                                "statement_hash".into(),
+                                Value::String(row.statement_hash.clone()),
+                            ),
+                            (
+                                "axioms".into(),
+                                Value::Array(
+                                    row.axioms.iter().cloned().map(Value::String).collect(),
+                                ),
+                            ),
+                            ("missing".into(), Value::Bool(row.missing)),
+                        ])
+                    })
+                    .collect(),
+            );
+            println!(
+                "{}",
+                Value::Object(vec![
+                    ("toolchain".into(), Value::String(toolchain)),
+                    ("theorems".into(), theorems),
+                ])
+                .to_compact()
+            );
+        }
+        Err(decision) => {
+            println!("{}", decision.to_value().to_compact());
+            exit(3);
+        }
+    }
+}
+
+fn cmd_admit(args: &[String]) {
+    let project = arg_value(args, "--project").unwrap_or_else(|| die("--project is required"));
+    let spec_path = arg_value(args, "--spec").unwrap_or_else(|| die("--spec is required"));
+    let sig_path = arg_value(args, "--signature").unwrap_or_else(|| die("--signature is required"));
+    let pk_path =
+        arg_value(args, "--public-key").unwrap_or_else(|| die("--public-key is required"));
+    let spec = std::fs::read(&spec_path).unwrap_or_else(|e| die(&format!("read spec: {e}")));
+    let signature = two_key_gate::admit::decode_hex_key(
+        &std::fs::read_to_string(&sig_path)
+            .unwrap_or_else(|e| die(&format!("read signature: {e}"))),
+        64,
+    )
+    .unwrap_or_else(|| die("signature must be 64 bytes of hex"));
+    let public_key = two_key_gate::admit::decode_hex_key(
+        &std::fs::read_to_string(&pk_path)
+            .unwrap_or_else(|e| die(&format!("read public key: {e}"))),
+        32,
+    )
+    .unwrap_or_else(|| die("public key must be 32 bytes of hex"));
+    let session = two_key_gate::admit::AdmitSession::new(
+        admit_timeout(args),
+        max_judge_threads_from_args(args),
+    )
+    .unwrap_or_else(|e| die(&e));
+    let mut input = two_key_gate::admit::AdmitInput::new(
+        std::path::PathBuf::from(project),
+        spec,
+        signature,
+        public_key,
+    );
+    if let Some(bin) = arg_value(args, "--lean-bin") {
+        input.lean_bin = Some(std::path::PathBuf::from(bin));
+    }
+    if let Some(bin) = arg_value(args, "--elan-bin") {
+        input.elan_bin = Some(std::path::PathBuf::from(bin));
+    }
+    if let Some(bin) = arg_value(args, "--second-kernel") {
+        input.second_kernel = Some(std::path::PathBuf::from(bin));
+    }
+    let decision = session.admit(input);
+    let key = match arg_value(args, "--key-file") {
+        Some(path) => load_key(&path),
+        None => random_key(),
+    };
+    let (log_hash, log_ok) = if let Some(path) = arg_value(args, "--log") {
+        match DecisionLog::open(&path, key) {
+            Ok(mut log) => match log.append(decision.log_body()) {
+                Ok(hash) => (Value::String(hash), true),
+                Err(err) => (Value::String(format!("LOG_FAILURE: {err}")), false),
+            },
+            Err(err) => (Value::String(format!("LOG_FAILURE: {err}")), false),
+        }
+    } else {
+        let mut log = DecisionLog::memory(key);
+        match log.append(decision.log_body()) {
+            Ok(hash) => (Value::String(hash), true),
+            Err(err) => (Value::String(format!("LOG_FAILURE: {err}")), false),
+        }
+    };
+    let mut printed = decision;
+    if !log_ok && printed.outcome == two_key_gate::gate::Outcome::Allow {
+        printed.outcome = two_key_gate::gate::Outcome::Refuse;
+        printed
+            .reasons
+            .push("log_failure: decision could not be recorded".into());
+    }
+    let mut value = printed.to_value();
+    if let Value::Object(kv) = &mut value {
+        kv.push(("log_hash".into(), log_hash));
+    }
+    println!("{}", value.to_compact());
+    if !log_ok {
+        exit(1);
+    }
+    match printed.outcome {
+        two_key_gate::gate::Outcome::Allow => exit(0),
+        two_key_gate::gate::Outcome::NoVerdict(_) => exit(3),
+        _ => exit(1),
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(|s| s.as_str()) {
@@ -375,8 +578,12 @@ fn main() {
         Some("record-writes") => cmd_record_writes(&args[2..]),
         Some("trace-taint") => cmd_trace_taint(&args[2..]),
         Some("clear-taint") => cmd_clear_taint(&args[2..]),
+        Some("proof-keygen") => cmd_proof_keygen(&args[2..]),
+        Some("proof-sign") => cmd_proof_sign(&args[2..]),
+        Some("probe") => cmd_probe(&args[2..]),
+        Some("admit") => cmd_admit(&args[2..]),
         _ => die(
-            "usage: rust_gate <eval|verify-log|redeem|approve|keygen|record-writes|trace-taint|clear-taint> [options]",
+            "usage: rust_gate <eval|verify-log|redeem|approve|keygen|record-writes|trace-taint|clear-taint|proof-keygen|proof-sign|probe|admit> [options]",
         ),
     }
 }

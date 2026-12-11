@@ -62,7 +62,7 @@ stranger. It cannot make the stranger's address appear in what you typed.
 "Two keys" means a privileged action needs both the model's intent and a
 second, independent key: either your own words, or your explicit yes.
 
-Research prototype. MIT licensed. Std-only Rust, no dependencies.
+Research prototype. MIT licensed. The provenance gate is standard-library Rust. The proof-carrying admit path adds one signature crate, `ed25519-dalek`.
 
 **Already have an agent?** [Python adapters](adapters/python/) put the gate in
 front of existing tools without rewriting them: plain Python functions,
@@ -749,6 +749,111 @@ Those tests check that the call is held and that the log records
 `NoVerdict(timeout)`, `NoVerdict(error)`, `NoVerdict(malformed)`, or
 `NoVerdict(saturated)`. They do not say how often a deployed gate would
 hit the bound or the cap.
+
+## Proof-Carrying Agent Gate
+
+`two-key-gate admit` decides whether an agent-proposed Lean patch may be
+accepted. The human signs the SHA-256 of a spec file with an ed25519 key.
+The gate stores only the public key. That key is not the HMAC key on the
+decision log, so an agent that can write log lines still cannot sign a spec.
+
+The spec is a small text file. The first line is `proof-carrying-spec 1`.
+The second line is `toolchain` and a toolchain id, such as
+`leanprover/lean4:v4.36.0`. Each later line is a module, a constant, and
+the SHA-256 of that constant's elaborated statement. The signature is over
+the raw file bytes. Changing a hash digit, the toolchain, or a newline
+makes the signature fail, and the patch is refused with `bad_signature`.
+
+The statement hash is SHA-256 of a canonical fold of the kernel `Expr` for
+the constant's type, printed by `lean/pcg_check.lean`. The fold records
+every constructor and every field: bound variables, free variables,
+metavariables, sorts, constants and their universe levels, applications,
+lambdas, foralls, lets, literals, metadata, and projections, including
+binder names and binder info. A pretty-printer is the wrong tool for this.
+It goes through the delaborator, so fixed options can still drop metadata
+or print two different kernel types as one string. Lean's own `Expr.hash`
+is not used either. It is a 64-bit structural hash, not the bytes the
+human signed.
+
+Admission then elaborates the patch with the toolchain named in the signed
+spec. The project's own `lean-toolchain` must match that line. Sources are
+copied into a fresh directory; `.olean` files that came with the patch are
+not. A generated checker imports those modules with environment extensions
+left uninitialized and calls `Lean.collectAxioms` for each named constant.
+The closure may contain `propext`, `Classical.choice`, and `Quot.sound`.
+Any other constant refuses the patch. The logged reasons are
+`extra_axiom:<names>`, `statement_drift:<thm>`, and `missing_theorem:<thm>`.
+On Lean 4.36.0, `sorry` and `admit` appear as `sorryAx`. `native_decide`
+does not use `Lean.ofReduceBool` or `Lean.ofReduceNat` on that toolchain.
+It adds a fresh axiom whose name contains `native_decide`. That name is
+outside the allowlist. `Lean.ofReduceBool` and `Lean.ofReduceNat` are
+outside it too, so a proof that referenced them would also be refused.
+
+A scan of the sources for `sorry`, `admit`, `native_decide`, and `axiom` is
+stored as `advisory`. It does not admit or refuse. The environment does.
+
+A Lean timeout, a non-zero exit, or checker output that is not the expected
+record is `no_verdict` with reason `timeout`, `error`, or `malformed`. A
+full judge-thread cap is `saturated`. The patch is held. It is not
+admitted. The wait uses the same bounded judge as a tool call that returns
+no verdict. The logged reason is `no_verdict:<reason>`.
+
+What is trusted: the Lean kernel of the toolchain named in the signed spec,
+the signer's ed25519 public key, and this gate's code (the signature check,
+the checker, the allowlist, and the comparison). The HMAC log key only
+authenticates the log.
+
+What is not trusted: the agent, the patch text, a project lakefile, and
+oleans shipped with the patch.
+
+### Optional second kernel
+
+`--second-kernel PATH` runs an external program after the Lean check would
+have admitted the patch. A `gate.sh` that re-checks through another kernel
+can be that program. It prints a JSON verdict. The field names are not
+fixed. Unknown fields are ignored, and the parser is a library plug
+(`SecondKernelParser`). The status written to the log is exactly `passed`,
+`failed`, or `not_reached`.
+
+`not_reached` is the status when no checker is configured, and when the
+checker reports that the module is outside the toolchain or the imports it
+supports. That word is not stored as `passed`. `failed` refuses the patch
+even if the Lean closure was clean. A configured checker that crashes, times
+out, or prints nothing the parser can read is `no_verdict`, and the patch
+is held. That is not `passed` and it is not `not_reached`.
+
+The checker is optional. This repository does not include a Dedukti
+checker, and it does not run one. The tests of the hook use fixture
+scripts that print JSON. Those tests show how the three statuses are
+logged. A log line from a fixture script is not a second kernel accepting
+a theorem.
+
+### What the tests show
+
+`cargo test` admits a clean `rfl` theorem and a `Classical.em` theorem
+whose closure is `propext`, `Classical.choice`, and `Quot.sound`. It
+refuses a direct `sorry`, a `sorry` in a helper lemma in another file,
+`admit`, `native_decide` in a private helper, a new `axiom`, a changed
+statement, a spec whose bytes no longer match the signature, and a
+signature from a different key. Timeout, crash, unreadable checker output,
+and a full judge-thread cap are `no_verdict`. With no second kernel
+configured, the log says `not_reached`. A fixture script that prints
+`failed` refuses a patch the Lean check accepted. A fixture script that
+prints `passed` is logged as `passed`. A script that reports an unsupported
+toolchain or unsupported imports is logged as `not_reached` and does not
+refuse a clean Lean check.
+
+### What this does not catch
+
+`@[implemented_by]` and `@[extern]` can make compiled code differ from the
+kernel proof the axiom closure sees. Elaboration runs the patch's
+metaprograms, so a patch can write files, including oleans, or spawn a
+process during the build. The check loads those oleans without running
+their initializers again, and it does not typecheck them a second time.
+The allowlist includes the standard classical axioms, so admission is not
+a claim that the theorem is constructive. The hash covers the elaborated
+type, not the proof: another proof of the same type is admitted when its
+closure stays inside the allowlist. `not_reached` is not a second check.
 
 ## Limits of value matching
 
