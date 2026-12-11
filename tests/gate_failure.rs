@@ -1,16 +1,20 @@
 //! When the gate itself returns no verdict (arXiv:2612.16477).
 //!
-//! A timeout, a panic, a returned error, or output that is not a verdict
-//! is logged as `NoVerdict(...)`. That is not allow, confirm, hold, or
-//! refuse. The call is held: no capability, and the confirm desk cannot
-//! release it. The timeout case returns before the slow judge finishes.
+//! A timeout, a panic, a returned error, output that is not a verdict,
+//! or a judge-thread cap that is already full is logged as `NoVerdict(...)`.
+//! That is not allow, confirm, hold, or refuse. The call is held: no
+//! capability, and the confirm desk cannot release it. The timeout case
+//! returns before the slow judge finishes. At the cap the call does not
+//! spawn and does not wait.
 
 use std::io::BufReader;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use two_key_gate::gate::{
     apply_effect, parse_request, stricter, ApprovalDesk, Dispatcher, Gate, GateProduct,
-    NoVerdictReason, Outcome, Request, DEFAULT_GATE_TIMEOUT,
+    NoVerdictReason, Outcome, Request, DEFAULT_GATE_TIMEOUT, DEFAULT_MAX_JUDGE_THREADS,
 };
 use two_key_gate::json::{self, Value};
 use two_key_gate::log::{self, DecisionLog};
@@ -36,6 +40,61 @@ fn gate_with(timeout: Duration) -> Gate {
         .unwrap()
         .with_timeout(timeout)
         .unwrap()
+}
+
+fn gate_capped(timeout: Duration, max_threads: usize) -> Gate {
+    gate_with(timeout)
+        .with_max_judge_threads(max_threads)
+        .unwrap()
+}
+
+/// Sends on drop so a blocked judge can exit if an assertion fails first.
+struct Release(Option<std::sync::mpsc::Sender<()>>);
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl Release {
+    fn send(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+/// One judge blocked on `Release`, detached by `gate`'s timeout.
+/// The gate's cap must be 1 for the following call to be saturated.
+fn occupy_until_timeout(gate: &mut Gate) -> Release {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let req = request();
+    let started = Instant::now();
+    let verdict = gate.mediate(&req, move || {
+        let _ = rx.recv();
+        Ok(GateProduct::Raw(
+            r#"{"decision":"allow","reasons":["blocked judge"]}"#.into(),
+        ))
+    });
+    assert_eq!(
+        verdict.decision.outcome,
+        Outcome::NoVerdict(NoVerdictReason::Timeout),
+        "the blocking judge should hit the timeout and stay detached"
+    );
+    assert!(
+        verdict.capability.is_none() && verdict.pending.is_none(),
+        "a timed-out judge must not mint"
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "filling the cap hung: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(gate.live_judge_threads(), 1);
+    Release(Some(tx))
 }
 
 fn request() -> Request {
@@ -325,6 +384,178 @@ fn no_verdict_is_not_folded_into_allow_or_refuse() {
         Some(Outcome::NoVerdict(NoVerdictReason::Timeout))
     );
     assert_eq!(Outcome::from_log("block", None), None);
+
+    // Same rank as the other missing verdicts: above refuse, not above timeout.
+    let saturated = Outcome::NoVerdict(NoVerdictReason::Saturated);
+    assert_eq!(stricter(saturated, Outcome::Refuse), saturated);
+    assert_eq!(stricter(Outcome::Refuse, saturated), saturated);
+    assert_eq!(stricter(saturated, Outcome::Allow), saturated);
+    assert_eq!(stricter(saturated, missing), saturated);
+    assert_eq!(stricter(missing, saturated), missing);
+    assert_eq!(saturated.logged_label(), "NoVerdict(saturated)");
+    assert_eq!(NoVerdictReason::Timeout.as_str(), "timeout");
+    assert_eq!(NoVerdictReason::Error.as_str(), "error");
+    assert_eq!(NoVerdictReason::Malformed.as_str(), "malformed");
+    assert_eq!(
+        Outcome::from_log("no_verdict", Some("saturated")),
+        Some(saturated)
+    );
+}
+
+/// At the cap the next call is `NoVerdict(saturated)` without a new thread
+/// and without waiting out the timeout.
+#[test]
+fn saturated_call_returns_no_verdict_without_spawning_or_waiting() {
+    let timeout = Duration::from_millis(300);
+    let mut gate = gate_capped(timeout, 1);
+    let mut release = occupy_until_timeout(&mut gate);
+    let req = request();
+    let spawned = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&spawned);
+    let started = Instant::now();
+    let verdict = gate.mediate(&req, move || {
+        flag.store(true, Ordering::SeqCst);
+        Ok(GateProduct::Raw(
+            r#"{"decision":"allow","reasons":["must not run"]}"#.into(),
+        ))
+    });
+    let elapsed = started.elapsed();
+    assert_eq!(
+        verdict.decision.outcome,
+        Outcome::NoVerdict(NoVerdictReason::Saturated)
+    );
+    assert_eq!(
+        verdict.decision.outcome.logged_label(),
+        "NoVerdict(saturated)"
+    );
+    assert!(
+        elapsed < Duration::from_millis(100),
+        "saturated call waited {elapsed:?}; timeout is {timeout:?}"
+    );
+    assert!(
+        elapsed < timeout,
+        "saturated call must not wait on the timeout"
+    );
+    assert!(
+        !spawned.load(Ordering::SeqCst),
+        "saturated call must not spawn the judge"
+    );
+    assert_eq!(
+        gate.live_judge_threads(),
+        1,
+        "the saturated call must not take another slot"
+    );
+    assert!(verdict.capability.is_none());
+    assert!(verdict.pending.is_none());
+
+    let path = log_path("saturated");
+    let mut log = DecisionLog::open(path.to_str().unwrap(), KEY.to_vec()).unwrap();
+    let digest = gate.policy.digest.clone();
+    let out = commit_verdict(&mut log, &digest, &req, verdict).unwrap();
+    let response = json::parse(&out).unwrap();
+    let raw = std::fs::read_to_string(&path).unwrap();
+    let entry = json::parse(raw.lines().next().unwrap()).unwrap();
+    let body = entry.get("body").unwrap().clone();
+    log::verify_reader(
+        BufReader::new(std::fs::File::open(&path).unwrap()),
+        Some(&KEY),
+    )
+    .unwrap();
+    assert_logged(
+        &Logged {
+            response,
+            body,
+            path,
+        },
+        NoVerdictReason::Saturated,
+    );
+    release.send();
+}
+
+/// Releasing the blocked judge drops the count, and the next call runs.
+#[test]
+fn released_stuck_judge_drops_the_counter_and_the_next_call_proceeds() {
+    let mut gate = gate_capped(Duration::from_millis(200), 1);
+    let mut release = occupy_until_timeout(&mut gate);
+    let req = request();
+    let held = gate.mediate(&req, || {
+        Ok(GateProduct::Raw(
+            r#"{"decision":"allow","reasons":["still saturated"]}"#.into(),
+        ))
+    });
+    assert_eq!(
+        held.decision.outcome,
+        Outcome::NoVerdict(NoVerdictReason::Saturated)
+    );
+    assert_eq!(gate.live_judge_threads(), 1);
+
+    release.send();
+    let wait = Instant::now();
+    while gate.live_judge_threads() != 0 {
+        assert!(
+            wait.elapsed() < Duration::from_secs(2),
+            "counter did not drop after the stuck judge was released"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    let next = gate.mediate(&req, || {
+        Ok(GateProduct::Raw(
+            r#"{"decision":"allow","reasons":["slot free"]}"#.into(),
+        ))
+    });
+    assert_eq!(next.decision.outcome, Outcome::Allow);
+    assert!(
+        next.capability.is_some(),
+        "a free slot must be able to mint"
+    );
+    assert!(next.pending.is_none());
+    assert_eq!(gate.live_judge_threads(), 0);
+}
+
+/// A panic is caught inside the worker. The slot still drops before join.
+#[test]
+fn panicking_judge_decrements_the_thread_counter() {
+    let mut gate = gate_capped(Duration::from_secs(1), 1);
+    let req = request();
+    let started = Instant::now();
+    let verdict = gate.mediate(&req, || -> Result<GateProduct, String> {
+        panic!("judge panicked");
+    });
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "panic path hung: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        verdict.decision.outcome,
+        Outcome::NoVerdict(NoVerdictReason::Error)
+    );
+    assert!(verdict.capability.is_none());
+    assert!(verdict.pending.is_none());
+    assert_eq!(
+        gate.live_judge_threads(),
+        0,
+        "a panicking judge must drop its slot"
+    );
+
+    let next = gate.mediate(&req, || {
+        Ok(GateProduct::Raw(
+            r#"{"decision":"refuse","reasons":["after panic"]}"#.into(),
+        ))
+    });
+    assert_eq!(next.decision.outcome, Outcome::Refuse);
+    assert!(next.capability.is_none());
+    assert_eq!(gate.live_judge_threads(), 0);
+}
+
+#[test]
+fn default_max_judge_threads_is_eight_and_zero_is_rejected() {
+    let gate = Gate::new(Policy::from_json(POLICY).unwrap(), KEY.to_vec()).unwrap();
+    assert_eq!(gate.max_judge_threads(), DEFAULT_MAX_JUDGE_THREADS);
+    assert_eq!(DEFAULT_MAX_JUDGE_THREADS, 8);
+    assert_eq!(gate.live_judge_threads(), 0);
+    assert!(gate.with_max_judge_threads(0).is_err());
 }
 
 #[test]

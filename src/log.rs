@@ -50,8 +50,10 @@
 //!
 //! `decision` may also be `no_verdict`. That word is not `allow`, `confirm`,
 //! `hold`, or `refuse`, and it is not rewritten into one of them.
-//! `no_verdict_reason` is `timeout`, `error`, or `malformed`, and the key is
-//! present only on that outcome, so other entries keep the body they had.
+//! `no_verdict_reason` is `timeout`, `error`, `malformed`, or `saturated`,
+//! and the key is present only on that outcome, so other entries keep the
+//! body they had. `saturated` is the call that did not spawn because the
+//! gate was already at its judge-thread cap.
 //! The call is held: the output line has no capability and no pending token.
 //! The chain algorithm is still `rust_gate/log/v1`.
 //!

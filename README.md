@@ -728,21 +728,27 @@ The gate matches those values. It does not decide whether a prefix is prime. Not
 
 The named questions above are answered only when the gate returns a verdict.
 If it does not, the logged outcome is `no_verdict`, with reason `timeout`,
-`error`, or `malformed` (`NoVerdict(timeout)`, `NoVerdict(error)`,
-`NoVerdict(malformed)`). That word is not `allow`, `confirm`, `hold`, or
-`refuse`, and it is not rewritten into one of them. The tool call is held:
-no capability is minted, and the confirm desk cannot release it. The wait
-is bounded. The default is one second (`Gate::with_timeout`, or
+`error`, `malformed`, or `saturated` (`NoVerdict(timeout)`, `NoVerdict(error)`,
+`NoVerdict(malformed)`, `NoVerdict(saturated)`). That word is not `allow`,
+`confirm`, `hold`, or `refuse`, and it is not rewritten into one of them. The
+tool call is held: no capability is minted, and the confirm desk cannot release
+it. The wait is bounded. The default is one second (`Gate::with_timeout`, or
 `two-key-gate eval --timeout-ms`). When the bound is reached, the session
-continues with the next call instead of waiting for the gate. This is the
-failure case in arXiv:2612.16477, "When the Gate Fails: Failure Semantics
-and the Limits of Pre-Tool Mediation".
+continues with the next call instead of waiting for the gate. A timed-out
+judge keeps its thread until it returns, and the gate caps how many of those
+threads may be live or detached at once (default 8, via
+`Gate::with_max_judge_threads` or `two-key-gate eval --max-judge-threads`;
+zero is rejected). At the cap the next call does not spawn and does not
+wait: it is held as `NoVerdict(saturated)`. This is the failure case in
+arXiv:2612.16477, "When the Gate Fails: Failure Semantics and the Limits of
+Pre-Tool Mediation".
 
 `cargo test` covers a gate that sleeps past the bound, a gate that panics,
 a gate that returns an error, and a gate that returns malformed output.
 Those tests check that the call is held and that the log records
-`NoVerdict(timeout)`, `NoVerdict(error)`, or `NoVerdict(malformed)`. They
-do not say how often a deployed gate would hit the bound.
+`NoVerdict(timeout)`, `NoVerdict(error)`, `NoVerdict(malformed)`, or
+`NoVerdict(saturated)`. They do not say how often a deployed gate would
+hit the bound or the cap.
 
 ## Limits of value matching
 
