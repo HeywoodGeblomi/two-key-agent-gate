@@ -1,6 +1,6 @@
 //! two-key-gate CLI (JSON lines).
 //!
-//!   two-key-gate eval --policy P.json [--key-file K] [--log L.jsonl]
+//!   two-key-gate eval --policy P.json [--key-file K] [--log L.jsonl] [--timeout-ms N]
 //!       stdin: one request per line; stdout: one decision per line.
 //!   two-key-gate verify-log --log L.jsonl [--key-file K]
 //!   two-key-gate redeem --key-file K
@@ -30,7 +30,7 @@
 //! The key is never printed.
 
 use two_key_gate::crypto::{hex, unhex};
-use two_key_gate::gate::{parse_request, ApprovalDesk, Dispatcher, Gate};
+use two_key_gate::gate::{parse_request, ApprovalDesk, Dispatcher, Gate, DEFAULT_GATE_TIMEOUT};
 use two_key_gate::json::{self, Value};
 use two_key_gate::log::{verify_reader, DecisionLog};
 use two_key_gate::policy::Policy;
@@ -38,6 +38,20 @@ use two_key_gate::provenance::{self, GraphOp};
 use two_key_gate::service::{process_line, MAX_LINE};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::exit;
+use std::time::Duration;
+
+fn timeout_from_args(args: &[String]) -> Duration {
+    match arg_value(args, "--timeout-ms") {
+        None => DEFAULT_GATE_TIMEOUT,
+        Some(text) => {
+            let ms: u64 = text.parse().unwrap_or_else(|_| die("--timeout-ms must be an integer number of milliseconds"));
+            if ms == 0 || ms > 3_600_000 {
+                die("--timeout-ms must be from 1 to 3600000");
+            }
+            Duration::from_millis(ms)
+        }
+    }
+}
 
 fn die(msg: &str) -> ! {
     eprintln!("rust_gate: {}", msg);
@@ -97,7 +111,10 @@ fn cmd_eval(args: &[String]) {
         Some(p) => DecisionLog::open(&p, key.clone()).unwrap_or_else(|e| die(&format!("log: {}", e))),
         None => DecisionLog::memory(key.clone()),
     };
-    let mut gate = Gate::new(policy, key).unwrap_or_else(|e| die(&e)).with_start_seq(log.count);
+    let mut gate = Gate::new(policy, key)
+        .and_then(|g| g.with_timeout(timeout_from_args(args)))
+        .unwrap_or_else(|e| die(&e))
+        .with_start_seq(log.count);
     let stdin = std::io::stdin();
     let mut input = BufReader::new(stdin.lock());
     let stdout = std::io::stdout();

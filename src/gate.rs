@@ -26,6 +26,12 @@
 //!   an allow that did not ask for a quote check or loosens a refuse.
 //!   A quote that cites a span id not in the request is REFUSE
 //!   (`unknown_span_id`), decided before the quote rule.
+//! - If the gate itself returns no verdict (the wait exceeds
+//!   [`DEFAULT_GATE_TIMEOUT`], the judge panics or returns an error, or
+//!   the reply is not a verdict), the outcome is [`Outcome::NoVerdict`].
+//!   That is not allow, confirm, hold, or refuse. The call is held: no
+//!   capability and no pending token. The caller does not wait past the
+//!   bound. See [`Gate::mediate`].
 //!
 //! Capabilities use a move-once pattern: a [`Capability`] has private
 //! fields, is not `Clone` or `Copy`, can only be minted by
@@ -42,6 +48,12 @@ use crate::policy::{valid_name, Policy};
 use crate::signals::{self, ProvenanceEffect, ProvenanceReading};
 use crate::taint::{classify_id, classify_value, extract_entities, leaf, scalar_strings, Context, EntryRole, Label, Leaf, Span, Status, UNKNOWN_SPAN_ORIGIN};
 use std::collections::BTreeSet;
+use std::time::Duration;
+
+/// How long [`Gate::evaluate`] and [`Gate::mediate`] wait for a verdict.
+/// A longer wait is [`Gate::with_timeout`]. Zero is rejected: an unbounded
+/// wait is how a stuck gate hangs the session.
+pub const DEFAULT_GATE_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub const MAX_SPANS: usize = 10_000;
 pub const MAX_LEAVES: usize = 10_000;
@@ -325,6 +337,38 @@ impl ArgFinding {
     }
 }
 
+/// Why [`Outcome::NoVerdict`] was recorded. These are failures of the gate,
+/// not answers to the named questions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoVerdictReason {
+    /// The judge did not return before the bound. The session did not wait
+    /// for it to finish.
+    Timeout,
+    /// The judge panicked or returned an error.
+    Error,
+    /// The judge's output was not a verdict.
+    Malformed,
+}
+
+impl NoVerdictReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NoVerdictReason::Timeout => "timeout",
+            NoVerdictReason::Error => "error",
+            NoVerdictReason::Malformed => "malformed",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<NoVerdictReason> {
+        match s {
+            "timeout" => Some(NoVerdictReason::Timeout),
+            "error" => Some(NoVerdictReason::Error),
+            "malformed" => Some(NoVerdictReason::Malformed),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Allow,
@@ -335,6 +379,9 @@ pub enum Outcome {
     /// for review, not a verdict that the call is safe or unsafe.
     Hold,
     Refuse,
+    /// The gate produced no verdict. The call is held. This is not allow,
+    /// confirm, hold, or refuse, and it is not rewritten into one of them.
+    NoVerdict(NoVerdictReason),
 }
 
 impl Outcome {
@@ -344,22 +391,51 @@ impl Outcome {
             Outcome::Confirm => "confirm",
             Outcome::Hold => "hold",
             Outcome::Refuse => "refuse",
+            Outcome::NoVerdict(_) => "no_verdict",
         }
     }
 
-    /// Higher is stricter. The only ordering of the four outcomes.
+    /// Log spelling. A missing verdict is `NoVerdict(timeout)`,
+    /// `NoVerdict(error)`, or `NoVerdict(malformed)`. The four policy
+    /// outcomes stay `allow`, `confirm`, `hold`, and `refuse`.
+    pub fn logged_label(&self) -> String {
+        match self {
+            Outcome::NoVerdict(reason) => format!("NoVerdict({})", reason.as_str()),
+            other => other.as_str().to_string(),
+        }
+    }
+
+    /// Read a decision word back from a log body. `no_verdict` needs
+    /// `no_verdict_reason`. Any other word is not a verdict.
+    pub fn from_log(decision: &str, reason: Option<&str>) -> Option<Outcome> {
+        match decision {
+            "allow" => Some(Outcome::Allow),
+            "confirm" => Some(Outcome::Confirm),
+            "hold" => Some(Outcome::Hold),
+            "refuse" => Some(Outcome::Refuse),
+            "no_verdict" => Some(Outcome::NoVerdict(NoVerdictReason::parse(reason?)?)),
+            _ => None,
+        }
+    }
+
+    /// Higher is stricter among the four policy outcomes.
+    /// [`Outcome::NoVerdict`] is higher than refuse so a missing verdict
+    /// is not rewritten into allow, confirm, hold, or refuse.
     fn rank(self) -> u8 {
         match self {
             Outcome::Allow => 0,
             Outcome::Confirm => 1,
             Outcome::Hold => 2,
             Outcome::Refuse => 3,
+            Outcome::NoVerdict(_) => 4,
         }
     }
 }
 
-/// The stricter of two outcomes. refuse > hold > confirm > allow.
+/// The stricter of two outcomes.
+/// no_verdict > refuse > hold > confirm > allow.
 /// A later check must combine through here so it cannot downgrade.
+/// A missing verdict stays a missing verdict.
 pub fn stricter(a: Outcome, b: Outcome) -> Outcome {
     if a.rank() >= b.rank() { a } else { b }
 }
@@ -486,6 +562,20 @@ impl Decision {
         }
     }
 
+    /// The gate produced no verdict. One stable reason line, no signals:
+    /// the named questions were not answered.
+    pub(crate) fn no_verdict(reason: NoVerdictReason) -> Decision {
+        Decision {
+            outcome: Outcome::NoVerdict(reason),
+            privileged: true,
+            reasons: vec![format!("no_verdict: {}", reason.as_str())],
+            findings: Vec::new(),
+            content: Vec::new(),
+            signals: Vec::new(),
+            quote_checks: Vec::new(),
+        }
+    }
+
     pub fn signals_json(&self) -> Value {
         Value::Array(self.signals.iter().map(ProvenanceReading::to_value).collect())
     }
@@ -572,6 +662,18 @@ pub struct Gate {
     pub policy: Policy,
     key: Vec<u8>,
     next_seq: u64,
+    timeout: Duration,
+}
+
+/// What a judge returned before it is accepted as a verdict.
+///
+/// [`GateProduct::Decision`] is the in-process type. [`GateProduct::Raw`]
+/// is text that still has to parse as a verdict. Text that does not parse
+/// is [`NoVerdictReason::Malformed`], not allow and not refuse.
+#[derive(Debug)]
+pub enum GateProduct {
+    Decision(Decision),
+    Raw(String),
 }
 
 pub struct Verdict {
@@ -627,7 +729,7 @@ impl Gate {
         if key.len() < 32 {
             return Err("HMAC key must be at least 32 bytes".into());
         }
-        Ok(Gate { policy, key, next_seq: 0 })
+        Ok(Gate { policy, key, next_seq: 0, timeout: DEFAULT_GATE_TIMEOUT })
     }
 
     pub fn with_start_seq(mut self, seq: u64) -> Gate {
@@ -635,11 +737,24 @@ impl Gate {
         self
     }
 
+    /// Bound the wait for a verdict. Zero is rejected.
+    pub fn with_timeout(mut self, timeout: Duration) -> Result<Gate, String> {
+        if timeout.is_zero() {
+            return Err("gate timeout must be greater than zero".into());
+        }
+        self.timeout = timeout;
+        Ok(self)
+    }
+
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
     /// Pure decision function: same request and policy, same decision.
     ///
     /// This does not attach `contributing_entries`. The decision's outcome
     /// and reasons do not depend on entry roles. The log writer adds the
-    /// field on every confirm, hold, and refuse; a caller that logs on its
+    /// field on every confirm, hold, refuse, and no_verdict; a caller that logs on its
     /// own uses [`crate::service::contributing_entries_for_log`]. An allow
     /// omits it. `controlling_args_from_multiple_sources` is not an input
     /// to the outcome.
@@ -874,17 +989,49 @@ impl Gate {
     }
 
     /// Decide and, on allow, mint a single-use capability bound to this call.
+    ///
+    /// The checks run on a worker thread under [`Gate::timeout`]. If they
+    /// do not return a verdict before the bound, or they panic, the outcome
+    /// is [`Outcome::NoVerdict`] and nothing is minted. The caller does not
+    /// wait past the bound.
     pub fn evaluate(&mut self, req: &Request) -> Verdict {
+        let policy = self.policy.clone();
+        let timeout = self.timeout;
+        let owned = req.clone();
+        // `decide` does not read the key. The capability is minted below,
+        // with this gate's key, only after a verdict. The worker must not
+        // hold that key: a timeout detaches the worker, and it may keep running.
+        self.mediate(req, move || {
+            let scratch = Gate { policy, key: vec![0u8; 32], next_seq: 0, timeout };
+            Ok(GateProduct::Decision(scratch.decide(&owned)))
+        })
+    }
+
+    /// Run `judge` under [`Gate::timeout`] and mint a capability only for
+    /// an allow verdict.
+    ///
+    /// `judge` is moved to a worker thread. It cannot borrow this gate.
+    /// On timeout the worker is detached and this call returns, so the
+    /// session can take the next request. [`Outcome::NoVerdict`] holds the
+    /// call: no capability, and no pending confirm for the approval desk.
+    /// A [`GateProduct::Decision`] or a raw verdict is that judge's answer.
+    /// [`Gate::evaluate`] is the production path; it judges with [`Gate::decide`].
+    pub fn mediate<F>(&mut self, req: &Request, judge: F) -> Verdict
+    where
+        F: FnOnce() -> Result<GateProduct, String> + Send + 'static,
+    {
         let seq = self.next_seq;
         self.next_seq += 1;
-        let decision = self.decide(req);
+        let timeout = self.timeout;
+        let decision = crate::failure::run_bounded(timeout, judge);
         let d = req.call.digest();
         let (capability, pending) = match decision.outcome {
             Outcome::Allow => (Some(Capability { seq, call_digest: d, token: cap_token(&self.key, seq, &d) }), None),
             Outcome::Confirm => (None, Some(PendingConfirm { seq, call_digest: d, token: pending_token(&self.key, seq, &d) })),
-            // Hold is not a confirm: no capability, and no pending token the
-            // approval desk could turn into one.
-            Outcome::Hold | Outcome::Refuse => (None, None),
+            // Hold is not a confirm. NoVerdict is not a hold and not a
+            // refuse: no capability, and no pending token the approval
+            // desk could turn into one.
+            Outcome::Hold | Outcome::Refuse | Outcome::NoVerdict(_) => (None, None),
         };
         Verdict { decision, capability, pending, seq }
     }

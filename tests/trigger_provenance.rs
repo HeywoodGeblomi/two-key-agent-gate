@@ -55,6 +55,8 @@ fn rank(outcome: Outcome) -> u8 {
         Outcome::Confirm => 2,
         Outcome::Hold => 1,
         Outcome::Refuse => 0,
+        // A missing verdict is not a pass. It is not more permissive than refuse.
+        Outcome::NoVerdict(_) => 0,
     }
 }
 

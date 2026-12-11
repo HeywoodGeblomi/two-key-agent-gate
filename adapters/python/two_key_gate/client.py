@@ -58,7 +58,7 @@ def find_binary(explicit: Optional[str] = None) -> str:
 class Decision:
     """One gate decision, as returned by ``two-key-gate eval``."""
 
-    outcome: str  # "allow", "confirm", "hold" or "refuse"
+    outcome: str  # "allow", "confirm", "hold", "refuse", or "no_verdict"
     tool: str
     args: Dict[str, Any]
     reasons: List[str]
@@ -160,7 +160,9 @@ class GateClient:
         evidence_quotes: Optional[List[Dict[str, Any]]] = None,
     ) -> Decision:
         """Ask the gate about one tool call. Never raises for a bad call:
-        malformed input comes back as a refuse decision.
+        malformed input comes back as a refuse decision. ``no_verdict``
+        (timeout, error, or malformed gate output) comes back as that
+        decision. It is not an allow, and the call must not run.
 
         ``evidence_quotes`` is optional and model-supplied. Omit it (or pass
         ``None``) and the request has no relation claims, which is today's
@@ -174,7 +176,7 @@ class GateClient:
             payload["evidence_quotes"] = evidence_quotes
         out = self._eval.ask(payload)
         outcome = out.get("decision")
-        if outcome not in ("allow", "confirm", "hold", "refuse"):
+        if outcome not in ("allow", "confirm", "hold", "refuse", "no_verdict"):
             raise GateError(f"unexpected gate output: {out!r}")
         return Decision(
             outcome=outcome,
