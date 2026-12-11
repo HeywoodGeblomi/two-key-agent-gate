@@ -13,29 +13,37 @@
 //! decision log only when the index and the text are the same ones the gate
 //! used. It is not a memory-store key.
 //!
-//! Each write records its parents (the entries or sources it was derived
-//! from), a write-batch id, and a source tag. The walk follows child edges.
-//! It marks derived entries, copies, fragments, summaries, and cached tool
-//! outputs. It does not mark a source it reaches as a child, and it does
-//! not walk through that source. It does not climb to parents, so siblings
-//! and ancestors stay unmarked.
+//! Each write records two edge lists, a write-batch id, and a source tag.
+//! `parents` are the ids the writer claimed. `context_parents` are the other
+//! stored and source ids that were in the call, attached by the harness in
+//! context order. An id already claimed, and the write's own id, are not
+//! repeated there. The walk follows both lists. It marks derived entries,
+//! copies, fragments, summaries, and cached tool outputs. It does not mark
+//! a source it reaches as a child, and it does not walk through that source,
+//! trusted or not. It does not climb to parents, so siblings and ancestors
+//! stay unmarked.
 //!
-//! A write with `kind: source` and a non-empty `parents` list is rejected
-//! unless the write sets `trusted` to true. The node is not recorded. That
-//! closes the bypass where memory-derived content is rewritten as a source
-//! so the walk stops. A trusted source child is still not marked and is
-//! still not a bridge to its children. `trusted` absent or false is the
-//! default. The stored op includes `"trusted": true` only when the flag is
-//! set, so other writes keep the same canonical line.
+//! A marked node is `direct` when a traced root reaches it on `parents`
+//! edges alone. It is `context` when every path from those roots crosses at
+//! least one `context_parents` edge. A node reached both ways is `direct`.
+//! Clearing a root, or clearing every mark, drops both tiers. Marks stay an
+//! overlay: nothing is deleted.
 //!
-//! The harness attaches parents before that check. [`ProvenanceGraph::record_from_call`]
-//! unions the writer's `parents` with every stored and source id that was
-//! read into the call, the same ids as [`crate::taint::contributing_entries`].
+//! A write with `kind: source` is rejected unless `trusted` is true when
+//! `parents` or `context_parents` is non-empty. The node is not recorded.
+//! Leaving `parents` blank does not launder a source whose call had read
+//! memory: those ids sit in `context_parents`, and record and replay both
+//! apply the check to the union. A trusted source child is still not marked
+//! and is still not a bridge to its children. `trusted` absent or false is
+//! the default. The stored op includes `"trusted": true` only when the flag
+//! is set, and it omits `context_parents` when that list is empty, so a
+//! line written before the field existed stays byte-identical.
+//!
+//! [`ProvenanceGraph::record_from_call`] keeps the writer's `parents` and
+//! fills `context_parents` from [`crate::taint::contributing_entries`].
 //! User, system, and system-id spans are not entries and are not attached.
-//! A `source` whose claimed list was empty is still rejected when the call
-//! had read any of those entries, unless `trusted` is true. The graph stores
-//! the ids and `text_sha256`. It does not store span text, and it does not
-//! compare texts.
+//! The graph stores the ids and `text_sha256`. It does not store span text,
+//! and it does not compare texts.
 //!
 //! Marks are an overlay. Clearing a root removes the marks that root caused
 //! and leaves every node in place. Nothing is deleted. The decision log is
@@ -69,13 +77,43 @@ pub enum WriteKind {
     CachedToolOutput,
     /// An input outside the store: a page, a tool result, a document.
     /// Recorded so a write can name it as a parent. A child source is not
-    /// marked and is not a bridge to its own children. A source that names
-    /// parents is rejected unless the write sets [`WriteRequest::trusted`].
+    /// marked and is not a bridge to its own children. A source with a
+    /// non-empty `parents` or `context_parents` list is rejected unless the
+    /// write sets [`WriteRequest::trusted`].
     Source,
 }
 
-/// Prefix of the error from a source write that names parents without
-/// `trusted: true`. The node is not recorded.
+/// How a marked node was reached from a traced root.
+///
+/// `direct`: some root reaches it using only `parents` edges.
+/// `context`: it is marked, and every path from the traced roots crosses
+/// at least one `context_parents` edge. A node with both kinds of path is
+/// `direct`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaintTier {
+    Direct,
+    Context,
+}
+
+impl TaintTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TaintTier::Direct => "direct",
+            TaintTier::Context => "context",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<TaintTier> {
+        match s {
+            "direct" => Some(TaintTier::Direct),
+            "context" => Some(TaintTier::Context),
+            _ => None,
+        }
+    }
+}
+
+/// Prefix of the error from an untrusted source write whose `parents` or
+/// `context_parents` list is non-empty. The node is not recorded.
 pub const UNTRUSTED_SOURCE_WITH_PARENTS: &str = "untrusted_source_with_parents";
 
 impl WriteKind {
@@ -112,7 +150,8 @@ impl WriteKind {
 ///
 /// No stored or source entry was in the call: this is a root ingest, `source`,
 /// and `trusted` stays false. Any stored or source entry was in the call:
-/// `cached_tool_output`, so the walk marks it and continues through it.
+/// `cached_tool_output`, so the walk marks it and continues through it. Those
+/// ids are attached as `context_parents` when the writer did not claim them.
 /// Tool outputs are never `trusted`. A trusted source is a walk barrier and
 /// would drop derivations that only name this result.
 pub fn tool_output_kind(spans: &[Span]) -> WriteKind {
@@ -128,13 +167,18 @@ pub fn tool_output_kind(spans: &[Span]) -> WriteKind {
 pub struct MemoryNode {
     pub id: String,
     pub kind: WriteKind,
+    /// Ids the writer claimed, in the writer's order.
     pub parents: Vec<String>,
+    /// In-context stored and source ids the harness attached, in context
+    /// order, with claimed ids and this write's own id removed. Empty on a
+    /// write that did not read anything the writer had not already named.
+    pub context_parents: Vec<String>,
     pub batch_id: String,
     pub source_tag: String,
     pub text_sha256: Option<String>,
-    /// Explicit harness assertion. A source with parents is stored only when
-    /// this is true. Absent on the wire means false, and a false value is
-    /// omitted from the stored op.
+    /// Explicit harness assertion. A source with `parents` or
+    /// `context_parents` is stored only when this is true. Absent on the
+    /// wire means false, and a false value is omitted from the stored op.
     pub trusted: bool,
 }
 
@@ -154,16 +198,17 @@ pub struct WriteRequest {
     pub parents: Vec<String>,
     pub batch_id: String,
     pub source_tag: String,
-    /// When true, a `source` write may name parents. Absent on the wire is
-    /// false. Other kinds ignore it. A trusted source child is still a walk
-    /// barrier.
+    /// When true, a `source` write may name parents or receive
+    /// `context_parents`. Absent on the wire is false. Other kinds ignore
+    /// it. A trusted source child is still a walk barrier. Tool-output
+    /// ingest never sets this.
     pub trusted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GraphOp {
     Write(MemoryNode),
-    Mark { id: String, root: String },
+    Mark { id: String, root: String, tier: TaintTier },
     ClearRoot { root: String },
     ClearAll,
 }
@@ -177,6 +222,10 @@ pub struct WalkNode {
     pub batch_id: Option<String>,
     pub source_tag: Option<String>,
     pub flagged: bool,
+    /// `direct` when a traced root reaches this id on `parents` edges only.
+    /// `context` when the id is marked and every such path crosses a
+    /// `context_parents` edge.
+    pub tier: TaintTier,
 }
 
 /// Result of one forward walk. Marks have already been applied to the graph.
@@ -186,9 +235,10 @@ pub struct Walk {
     /// Source nodes that are children of a marked node. They are not marked,
     /// and their children are not reached through them.
     pub skipped_sources: Vec<String>,
-    /// `(id, root)` pairs this call added. Already-present pairs are omitted
-    /// so appending the ops twice does not change the folded marks.
-    pub new_marks: Vec<(String, String)>,
+    /// `(id, root, tier)` triples this call added or retiered. A pair already
+    /// stored at the same tier is omitted, so appending the ops twice does
+    /// not change the folded marks.
+    pub new_marks: Vec<(String, String, TaintTier)>,
 }
 
 /// A decision-log line whose `contributing_entries` hit the tainted set.
@@ -202,6 +252,8 @@ pub struct FlaggedDecision {
     pub decision: Option<String>,
     /// Tainted ids that appear in this line's `contributing_entries`, sorted.
     pub tainted_ids: Vec<String>,
+    /// Tier of each id in [`Self::tainted_ids`], same order.
+    pub tiers: Vec<TaintTier>,
 }
 
 /// An untrusted span ref that was not listed under `stored` or `source`.
@@ -226,8 +278,10 @@ pub struct FlagReport {
 #[derive(Debug, Clone)]
 pub struct ProvenanceGraph {
     nodes: BTreeMap<String, MemoryNode>,
-    /// Node id → roots whose forward walk reached it. Empty means clean.
-    marks: BTreeMap<String, BTreeSet<String>>,
+    /// Node id → root → tier of that root's forward walk. Empty means clean.
+    /// `clear_root` and `clear_all` drop both tiers. A node is `direct` when
+    /// any stored root reached it that way.
+    marks: BTreeMap<String, BTreeMap<String, TaintTier>>,
 }
 
 impl ProvenanceGraph {
@@ -250,26 +304,85 @@ impl ProvenanceGraph {
         self.marks.keys().cloned().collect()
     }
 
-    pub fn mark_roots(&self, id: &str) -> BTreeSet<String> {
-        self.marks.get(id).cloned().unwrap_or_default()
+    /// Tier of each tainted id. `direct` when any marking root reached it on
+    /// `parents` edges only. Otherwise `context`.
+    pub fn tainted_tiers(&self) -> BTreeMap<String, TaintTier> {
+        self.marks
+            .iter()
+            .map(|(id, roots)| {
+                let tier = if roots.values().any(|tier| *tier == TaintTier::Direct) {
+                    TaintTier::Direct
+                } else {
+                    TaintTier::Context
+                };
+                (id.clone(), tier)
+            })
+            .collect()
     }
 
-    /// Record one write exactly as `req` states it. Fails closed on a bad id,
+    pub fn mark_roots(&self, id: &str) -> BTreeSet<String> {
+        self.marks
+            .get(id)
+            .map(|roots| roots.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Record one write exactly as `req` states it. `context_parents` is
+    /// empty: this path does not look at a call. Fails closed on a bad id,
     /// a duplicate, a cycle, or an untrusted source that names parents.
     /// Returns the id that was stored.
     ///
-    /// This does not look at a call context. The harness uses
-    /// [`Self::record_from_call`], which attaches in-context ids and then
-    /// calls this. Replaying a graph file applies the stored op as written.
-    /// Those parents are already the ones the harness recorded, and context
-    /// is not attached a second time.
+    /// The harness uses [`Self::record_from_call`], which fills
+    /// `context_parents` from the call and then uses the same checks.
+    /// Replaying a graph file applies the stored op as written, including
+    /// `context_parents`, and does not attach context a second time.
     pub fn record(&mut self, req: WriteRequest) -> Result<String, String> {
+        self.record_lists(req, Vec::new())
+    }
+
+    /// Record a write from one model call.
+    ///
+    /// `parents` stays the writer's list. `context_parents` is every stored
+    /// and source id in `spans` that the writer did not already name, in
+    /// context order. Those ids are [`crate::taint::contributing_entries`]:
+    /// the same strings `contributing_entries` logs under `stored` and
+    /// `source`. A span with no `entry_role` is not attached. The write's
+    /// own id is not an edge to itself. Span text is not stored and is not
+    /// compared.
+    ///
+    /// The source rule runs after this attachment, on the union. A
+    /// `kind: source` write that claimed no parents is rejected with
+    /// [`UNTRUSTED_SOURCE_WITH_PARENTS`] when the call had read any stored or
+    /// source entry, unless `trusted` is true. The node is not recorded. A
+    /// trusted source is stored with those ids in `context_parents` and is
+    /// still a walk barrier: it is not marked, and it is not a bridge to
+    /// its children.
+    pub fn record_from_call(
+        &mut self,
+        req: WriteRequest,
+        spans: &[Span],
+    ) -> Result<String, String> {
+        let id = node_id(&self.nodes, &req)?;
+        let context_ids: Vec<String> = taint::contributing_entries(spans)
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect();
+        let context_parents = context_parent_ids(&req.parents, &context_ids, &id);
+        self.record_lists(req, context_parents)
+    }
+
+    fn record_lists(
+        &mut self,
+        req: WriteRequest,
+        context_parents: Vec<String>,
+    ) -> Result<String, String> {
         let id = node_id(&self.nodes, &req)?;
         let text_sha256 = req.text.as_ref().map(|t| hex(&sha256(t.as_bytes())));
         let node = MemoryNode {
             id,
             kind: req.kind,
             parents: req.parents,
+            context_parents,
             batch_id: req.batch_id,
             source_tag: req.source_tag,
             text_sha256,
@@ -278,35 +391,6 @@ impl ProvenanceGraph {
         let id = node.id.clone();
         self.insert_node(node)?;
         Ok(id)
-    }
-
-    /// Record a write from one model call.
-    ///
-    /// Parents are the writer's list, in that order, then every stored and
-    /// source id in `spans` that the writer did not already name. Those ids
-    /// are [`crate::taint::contributing_entries`], in context order: the same
-    /// strings `contributing_entries` logs under `stored` and `source`. A
-    /// span with no `entry_role` is not a parent. The write's own id is not
-    /// a parent of itself. Span text is not stored and is not compared.
-    ///
-    /// The source rule runs after this attachment. A `kind: source` write
-    /// that claimed no parents is rejected with
-    /// [`UNTRUSTED_SOURCE_WITH_PARENTS`] when the call had read any stored or
-    /// source entry, unless `trusted` is true. The node is not recorded. A
-    /// trusted source is stored with those parents and is still a walk
-    /// barrier: it is not marked, and it is not a bridge to its children.
-    pub fn record_from_call(
-        &mut self,
-        mut req: WriteRequest,
-        spans: &[Span],
-    ) -> Result<String, String> {
-        let id = node_id(&self.nodes, &req)?;
-        let context_ids: Vec<String> = taint::contributing_entries(spans)
-            .into_iter()
-            .map(|entry| entry.id)
-            .collect();
-        req.parents = merge_context_parents(&req.parents, &context_ids, &id);
-        self.record(req)
     }
 
     fn insert_node(&mut self, node: MemoryNode) -> Result<(), String> {
@@ -321,18 +405,11 @@ impl ProvenanceGraph {
                 ));
             }
         }
-        let mut seen = BTreeSet::new();
-        for parent in &node.parents {
-            check_store_id(parent, "parent")?;
-            if !seen.insert(parent.clone()) {
-                return Err(format!(
-                    "write {}: duplicate parent {}",
-                    json::quote(&node.id),
-                    json::quote(parent)
-                ));
-            }
-        }
-        if node.kind == WriteKind::Source && !node.parents.is_empty() && !node.trusted {
+        check_edge_ids(&node.id, &node.parents, &node.context_parents)?;
+        if node.kind == WriteKind::Source
+            && !node.trusted
+            && (!node.parents.is_empty() || !node.context_parents.is_empty())
+        {
             return Err(untrusted_source_parents_error(&node.id));
         }
         if self.nodes.contains_key(&node.id) {
@@ -341,7 +418,7 @@ impl ProvenanceGraph {
                 json::quote(&node.id)
             ));
         }
-        if would_cycle(&self.nodes, &node.id, &node.parents) {
+        if would_cycle(&self.nodes, &node.id, &node.parents, &node.context_parents) {
             return Err(format!(
                 "write {}: parent edge would cycle the provenance graph",
                 json::quote(&node.id)
@@ -351,8 +428,15 @@ impl ProvenanceGraph {
         Ok(())
     }
 
-    /// Mark `roots` and every markable descendant. Sources reached as
-    /// children are listed on the walk and left clean. Nodes stay.
+    /// Mark `roots` and every markable descendant reached through `parents`
+    /// or `context_parents`. Sources reached as children are listed on the
+    /// walk and left clean, and their children are not reached through them.
+    /// A trusted source is the same barrier. Nodes stay.
+    ///
+    /// The tier is `direct` when the id is in the parents-only reachable set
+    /// of any traced root, including the root itself. Otherwise it is
+    /// `context`. Depth is the first time the union of the two edge lists
+    /// reaches the id, children sorted by id.
     pub fn trace(&mut self, roots: &[String]) -> Result<Walk, String> {
         if roots.is_empty() {
             return Err("trace needs at least one flagged entry".into());
@@ -364,7 +448,14 @@ impl ProvenanceGraph {
                 return Err(format!("trace root {} is repeated", json::quote(root)));
             }
         }
-        let children = child_index(&self.nodes);
+        let (direct_children, context_children) = child_indexes(&self.nodes);
+        let mut direct_by_root: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut direct_ids = BTreeSet::new();
+        for root in roots {
+            let reached = reachable_through_parents(&self.nodes, &direct_children, root);
+            direct_ids.extend(reached.iter().cloned());
+            direct_by_root.insert(root.clone(), reached);
+        }
         let mut marked = Vec::new();
         let mut listed = BTreeSet::new();
         let mut skipped = BTreeSet::new();
@@ -378,12 +469,30 @@ impl ProvenanceGraph {
                 if !local.insert(id.clone()) {
                     continue;
                 }
+                let tier = if direct_by_root
+                    .get(root)
+                    .map(|set| set.contains(&id))
+                    .unwrap_or(false)
+                {
+                    TaintTier::Direct
+                } else {
+                    TaintTier::Context
+                };
                 let roots_here = self.marks.entry(id.clone()).or_default();
-                if roots_here.insert(root.clone()) {
-                    new_marks.push((id.clone(), root.clone()));
+                match roots_here.get(root).copied() {
+                    Some(existing) if existing == tier => {}
+                    _ => {
+                        roots_here.insert(root.clone(), tier);
+                        new_marks.push((id.clone(), root.clone(), tier));
+                    }
                 }
                 if listed.insert(id.clone()) {
                     let node = self.nodes.get(&id);
+                    let listed_tier = if direct_ids.contains(&id) {
+                        TaintTier::Direct
+                    } else {
+                        TaintTier::Context
+                    };
                     marked.push(WalkNode {
                         id: id.clone(),
                         depth,
@@ -391,6 +500,7 @@ impl ProvenanceGraph {
                         batch_id: node.map(|n| n.batch_id.clone()),
                         source_tag: node.map(|n| n.source_tag.clone()),
                         flagged: depth == 0,
+                        tier: listed_tier,
                     });
                 }
                 let is_flagged_root = depth == 0 && &id == root;
@@ -401,18 +511,15 @@ impl ProvenanceGraph {
                         }
                     }
                 }
-                let Some(kids) = children.get(&id) else {
-                    continue;
-                };
-                for kid in kids {
-                    let Some(node) = self.nodes.get(kid) else {
+                for kid in union_children(&direct_children, &context_children, &id) {
+                    let Some(node) = self.nodes.get(&kid) else {
                         continue;
                     };
                     if !node.kind.is_markable_descendant() {
                         skipped.insert(kid.clone());
                         continue;
                     }
-                    queue.push_back((kid.clone(), depth.saturating_add(1)));
+                    queue.push_back((kid, depth.saturating_add(1)));
                 }
             }
         }
@@ -444,10 +551,10 @@ impl ProvenanceGraph {
     pub fn apply(&mut self, op: GraphOp) -> Result<(), String> {
         match op {
             GraphOp::Write(node) => self.insert_node(node),
-            GraphOp::Mark { id, root } => {
+            GraphOp::Mark { id, root, tier } => {
                 check_store_id(&id, "mark id")?;
                 check_store_id(&root, "mark root")?;
-                self.marks.entry(id).or_default().insert(root);
+                self.marks.entry(id).or_default().insert(root, tier);
                 Ok(())
             }
             GraphOp::ClearRoot { root } => self.clear_root(&root),
@@ -512,28 +619,102 @@ fn write_ops(file: &mut File, ops: &[GraphOp]) -> Result<(), String> {
     Ok(())
 }
 
-fn child_index(nodes: &BTreeMap<String, MemoryNode>) -> BTreeMap<String, Vec<String>> {
-    let mut index: BTreeMap<String, Vec<String>> = BTreeMap::new();
+fn child_indexes(
+    nodes: &BTreeMap<String, MemoryNode>,
+) -> (
+    BTreeMap<String, Vec<String>>,
+    BTreeMap<String, Vec<String>>,
+) {
+    let mut direct: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut context: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for node in nodes.values() {
         for parent in &node.parents {
-            index
+            direct
+                .entry(parent.clone())
+                .or_default()
+                .push(node.id.clone());
+        }
+        for parent in &node.context_parents {
+            context
                 .entry(parent.clone())
                 .or_default()
                 .push(node.id.clone());
         }
     }
-    for kids in index.values_mut() {
+    for kids in direct.values_mut().chain(context.values_mut()) {
         kids.sort();
         kids.dedup();
     }
-    index
+    (direct, context)
 }
 
-fn would_cycle(nodes: &BTreeMap<String, MemoryNode>, id: &str, parents: &[String]) -> bool {
-    if parents.iter().any(|parent| parent == id) {
+fn union_children(
+    direct: &BTreeMap<String, Vec<String>>,
+    context: &BTreeMap<String, Vec<String>>,
+    id: &str,
+) -> Vec<String> {
+    let mut kids = Vec::new();
+    if let Some(direct_kids) = direct.get(id) {
+        kids.extend(direct_kids.iter().cloned());
+    }
+    if let Some(context_kids) = context.get(id) {
+        kids.extend(context_kids.iter().cloned());
+    }
+    kids.sort();
+    kids.dedup();
+    kids
+}
+
+/// Ids reachable from `root` on `parents` edges only. The root is included.
+/// A source child is not entered and is not a bridge, same as the union walk.
+fn reachable_through_parents(
+    nodes: &BTreeMap<String, MemoryNode>,
+    children: &BTreeMap<String, Vec<String>>,
+    root: &str,
+) -> BTreeSet<String> {
+    let mut seen = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    queue.push_back(root.to_string());
+    while let Some(id) = queue.pop_front() {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        if id != root {
+            if let Some(node) = nodes.get(&id) {
+                if !node.kind.is_markable_descendant() {
+                    continue;
+                }
+            }
+        }
+        let Some(kids) = children.get(&id) else {
+            continue;
+        };
+        for kid in kids {
+            let Some(node) = nodes.get(kid) else {
+                continue;
+            };
+            if !node.kind.is_markable_descendant() {
+                continue;
+            }
+            queue.push_back(kid.clone());
+        }
+    }
+    seen
+}
+
+fn would_cycle(
+    nodes: &BTreeMap<String, MemoryNode>,
+    id: &str,
+    parents: &[String],
+    context_parents: &[String],
+) -> bool {
+    if parents.iter().any(|parent| parent == id) || context_parents.iter().any(|parent| parent == id)
+    {
         return true;
     }
-    let mut stack = parents.to_vec();
+    let mut stack = Vec::new();
+    stack.extend(parents.iter().cloned());
+    stack.extend(context_parents.iter().cloned());
     let mut seen = BTreeSet::new();
     while let Some(parent) = stack.pop() {
         if parent == id {
@@ -544,9 +725,35 @@ fn would_cycle(nodes: &BTreeMap<String, MemoryNode>, id: &str, parents: &[String
         }
         if let Some(node) = nodes.get(&parent) {
             stack.extend(node.parents.iter().cloned());
+            stack.extend(node.context_parents.iter().cloned());
         }
     }
     false
+}
+
+fn check_edge_ids(id: &str, parents: &[String], context_parents: &[String]) -> Result<(), String> {
+    let mut seen = BTreeSet::new();
+    for parent in parents {
+        check_store_id(parent, "parent")?;
+        if !seen.insert(parent.clone()) {
+            return Err(format!(
+                "write {}: duplicate parent {}",
+                json::quote(id),
+                json::quote(parent)
+            ));
+        }
+    }
+    for parent in context_parents {
+        check_store_id(parent, "context_parent")?;
+        if !seen.insert(parent.clone()) {
+            return Err(format!(
+                "write {}: duplicate context_parent {}",
+                json::quote(id),
+                json::quote(parent)
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn node_id(nodes: &BTreeMap<String, MemoryNode>, req: &WriteRequest) -> Result<String, String> {
@@ -565,18 +772,15 @@ fn node_id(nodes: &BTreeMap<String, MemoryNode>, req: &WriteRequest) -> Result<S
     Ok(taint::unassigned_entry_id(index, text, &mut used))
 }
 
-/// Writer order first. Context ids follow, in context order, skipping any
-/// id the writer already named and skipping `self_id`. Claimed duplicates
-/// stay in the list so [`ProvenanceGraph::record`] still rejects them.
-fn merge_context_parents(claimed: &[String], context_ids: &[String], self_id: &str) -> Vec<String> {
-    let mut out = Vec::with_capacity(claimed.len() + context_ids.len());
+/// Context ids the writer did not claim, in context order. Skips `self_id`
+/// and any id already in `claimed`. Does not touch `claimed`, so a duplicate
+/// the writer sent is still rejected by [`ProvenanceGraph::record`].
+fn context_parent_ids(claimed: &[String], context_ids: &[String], self_id: &str) -> Vec<String> {
+    let claimed_set: BTreeSet<&str> = claimed.iter().map(|id| id.as_str()).collect();
+    let mut out = Vec::new();
     let mut seen = BTreeSet::new();
-    for parent in claimed {
-        out.push(parent.clone());
-        seen.insert(parent.clone());
-    }
     for id in context_ids {
-        if id == self_id {
+        if id == self_id || claimed_set.contains(id.as_str()) {
             continue;
         }
         if seen.insert(id.clone()) {
@@ -588,7 +792,7 @@ fn merge_context_parents(claimed: &[String], context_ids: &[String], self_id: &s
 
 fn untrusted_source_parents_error(id: &str) -> String {
     format!(
-        "{UNTRUSTED_SOURCE_WITH_PARENTS}: write {} has kind source and non-empty parents; set trusted to true to record it",
+        "{UNTRUSTED_SOURCE_WITH_PARENTS}: write {} has kind source and a non-empty parents or context_parents list; set trusted to true to record it",
         json::quote(id)
     )
 }
@@ -772,13 +976,34 @@ pub fn graph_op_to_value(op: &GraphOp) -> Value {
             if node.trusted {
                 kv.push(("trusted".into(), Value::Bool(true)));
             }
+            // Empty means the harness attached nothing beyond `parents`.
+            // Omitting it keeps a pre-existing write line byte-identical.
+            if !node.context_parents.is_empty() {
+                kv.push((
+                    "context_parents".into(),
+                    Value::Array(
+                        node.context_parents
+                            .iter()
+                            .map(|p| Value::String(p.clone()))
+                            .collect(),
+                    ),
+                ));
+            }
             Value::Object(kv)
         }
-        GraphOp::Mark { id, root } => Value::Object(vec![
-            ("op".into(), Value::String("mark".into())),
-            ("id".into(), Value::String(id.clone())),
-            ("root".into(), Value::String(root.clone())),
-        ]),
+        GraphOp::Mark { id, root, tier } => {
+            let mut kv = vec![
+                ("op".into(), Value::String("mark".into())),
+                ("id".into(), Value::String(id.clone())),
+                ("root".into(), Value::String(root.clone())),
+            ];
+            // Direct is the tier of a parents-only mark, and of every mark
+            // stored before tiers existed. Omitting it keeps those lines.
+            if *tier == TaintTier::Context {
+                kv.push(("tier".into(), Value::String(tier.as_str().into())));
+            }
+            Value::Object(kv)
+        }
         GraphOp::ClearRoot { root } => Value::Object(vec![
             ("op".into(), Value::String("clear_root".into())),
             ("root".into(), Value::String(root.clone())),
@@ -799,12 +1024,13 @@ pub fn graph_op_from_value(v: &Value) -> Result<GraphOp, String> {
             "id",
             "kind",
             "parents",
+            "context_parents",
             "batch_id",
             "source_tag",
             "text_sha256",
             "trusted",
         ],
-        "mark" => &["op", "id", "root"],
+        "mark" => &["op", "id", "root", "tier"],
         "clear_root" => &["op", "root"],
         "clear_all" => &["op"],
         other => return Err(format!("unknown graph op {}", json::quote(other))),
@@ -825,6 +1051,10 @@ pub fn graph_op_from_value(v: &Value) -> Result<GraphOp, String> {
                     "kind must be copy, fragment, derived, summary, cached_tool_output, or source",
                 )?;
             let parents = string_array(v.get("parents").ok_or("parents is required")?, "parents")?;
+            let context_parents = match v.get("context_parents") {
+                None => Vec::new(),
+                Some(value) => string_array(value, "context_parents")?,
+            };
             let batch_id = required_string(v, "batch_id")?;
             let source_tag = required_string(v, "source_tag")?;
             let text_sha256 = match v.get("text_sha256") {
@@ -838,16 +1068,27 @@ pub fn graph_op_from_value(v: &Value) -> Result<GraphOp, String> {
                 id,
                 kind,
                 parents,
+                context_parents,
                 batch_id,
                 source_tag,
                 text_sha256,
                 trusted,
             }))
         }
-        "mark" => Ok(GraphOp::Mark {
-            id: required_string(v, "id")?,
-            root: required_string(v, "root")?,
-        }),
+        "mark" => {
+            let tier = match v.get("tier") {
+                None => TaintTier::Direct,
+                Some(Value::String(s)) => TaintTier::parse(s).ok_or_else(|| {
+                    format!("tier {} is not direct or context", json::quote(s))
+                })?,
+                Some(_) => return Err("tier must be a string".into()),
+            };
+            Ok(GraphOp::Mark {
+                id: required_string(v, "id")?,
+                root: required_string(v, "root")?,
+                tier,
+            })
+        }
         "clear_root" => Ok(GraphOp::ClearRoot {
             root: required_string(v, "root")?,
         }),
@@ -866,6 +1107,9 @@ fn required_string(v: &Value, key: &str) -> Result<String, String> {
 /// Read a decision log, check the hash chain, and name every decision whose
 /// `contributing_entries` intersect `tainted`.
 ///
+/// `tainted` maps each tainted id to the tier the walk stored. A flagged
+/// decision repeats those ids and the same tiers, in the same order.
+///
 /// The log bytes are not modified. A broken chain is an error: this query
 /// does not flag a log it cannot verify. `key` checks the MAC when it is
 /// `Some`, the same way `verify-log` does. Without a key the MAC is not
@@ -880,7 +1124,7 @@ fn required_string(v: &Value, key: &str) -> Result<String, String> {
 /// different string.
 pub fn flag_decision_log(
     log_text: &str,
-    tainted: &BTreeSet<String>,
+    tainted: &BTreeMap<String, TaintTier>,
     key: Option<&[u8]>,
 ) -> Result<FlagReport, String> {
     let mut prev = GENESIS.to_string();
@@ -930,21 +1174,27 @@ pub fn flag_decision_log(
                 Some(entries) => {
                     let ids = contributing_ids(entries)
                         .map_err(|e| format!("log line {line_no}: {e}"))?;
-                    let mut hit: Vec<String> = ids
+                    let mut hit: Vec<(String, TaintTier)> = ids
                         .iter()
-                        .filter(|id| tainted.contains(*id))
-                        .cloned()
+                        .filter_map(|id| tainted.get(id).map(|tier| (id.clone(), *tier)))
                         .collect();
-                    hit.sort();
+                    hit.sort_by(|a, b| a.0.cmp(&b.0));
                     hit.dedup();
                     if !hit.is_empty() {
+                        let mut tainted_ids = Vec::with_capacity(hit.len());
+                        let mut tiers = Vec::with_capacity(hit.len());
+                        for (id, tier) in hit {
+                            tainted_ids.push(id);
+                            tiers.push(tier);
+                        }
                         flagged.push(FlaggedDecision {
                             line: line_no,
                             hash: hash.to_string(),
                             request_id: optional_string(body, "id"),
                             tool: optional_string(body, "tool"),
                             decision: optional_string(body, "decision"),
-                            tainted_ids: hit,
+                            tainted_ids,
+                            tiers,
                         });
                     }
                     if let Some(refs) = body.get("span_refs") {
@@ -1026,6 +1276,18 @@ pub fn trace_report_value(graph: &ProvenanceGraph, walk: &Walk, log: Option<&Fla
         .map(|id| Value::String(id.clone()))
         .collect();
     let marked = Value::Array(walk.marked.iter().map(walk_node_value).collect());
+    let taint_tiers = Value::Array(
+        graph
+            .tainted_tiers()
+            .into_iter()
+            .map(|(id, tier)| {
+                Value::Object(vec![
+                    ("id".into(), Value::String(id)),
+                    ("tier".into(), Value::String(tier.as_str().into())),
+                ])
+            })
+            .collect(),
+    );
     let log_v = match log {
         None => Value::Null,
         Some(report) => flag_report_value(report),
@@ -1035,6 +1297,7 @@ pub fn trace_report_value(graph: &ProvenanceGraph, walk: &Walk, log: Option<&Fla
             "tainted_ids".into(),
             Value::Array(tainted.into_iter().map(Value::String).collect()),
         ),
+        ("taint_tiers".into(), taint_tiers),
         ("marked".into(), marked),
         (
             "skipped_sources".into(),
@@ -1065,6 +1328,7 @@ fn walk_node_value(node: &WalkNode) -> Value {
         ("batch_id".into(), opt_string(&node.batch_id)),
         ("source_tag".into(), opt_string(&node.source_tag)),
         ("flagged".into(), Value::Bool(node.flagged)),
+        ("tier".into(), Value::String(node.tier.as_str().into())),
     ])
 }
 
@@ -1090,6 +1354,15 @@ fn flag_report_value(report: &FlagReport) -> Value {
                     (
                         "tainted_ids".into(),
                         Value::Array(row.tainted_ids.iter().cloned().map(Value::String).collect()),
+                    ),
+                    (
+                        "tiers".into(),
+                        Value::Array(
+                            row.tiers
+                                .iter()
+                                .map(|tier| Value::String(tier.as_str().into()))
+                                .collect(),
+                        ),
                     ),
                 ])
             })
@@ -1118,12 +1391,13 @@ fn flag_report_value(report: &FlagReport) -> Value {
     ])
 }
 
-pub fn mark_ops(pairs: &[(String, String)]) -> Vec<GraphOp> {
+pub fn mark_ops(pairs: &[(String, String, TaintTier)]) -> Vec<GraphOp> {
     pairs
         .iter()
-        .map(|(id, root)| GraphOp::Mark {
+        .map(|(id, root, tier)| GraphOp::Mark {
             id: id.clone(),
             root: root.clone(),
+            tier: *tier,
         })
         .collect()
 }
@@ -1304,6 +1578,7 @@ mod tests {
             vec![0, 1, 1, 2, 2, 3]
         );
         assert!(walk.marked[0].flagged);
+        assert!(walk.marked.iter().all(|n| n.tier == TaintTier::Direct));
         assert_eq!(walk.skipped_sources, vec!["src-under".to_string()]);
         assert!(!g.tainted_ids().contains("mem-mate"));
         assert!(!g.tainted_ids().contains("mem-sibling"));
@@ -1432,11 +1707,12 @@ mod tests {
             &graph_op_to_value(&GraphOp::Write(g.get(&id).unwrap().clone())).to_canonical(),
         );
         lines.push('\n');
-        for (marked, root) in &walk.new_marks {
+        for (marked, root, tier) in &walk.new_marks {
             lines.push_str(
                 &graph_op_to_value(&GraphOp::Mark {
                     id: marked.clone(),
                     root: root.clone(),
+                    tier: *tier,
                 })
                 .to_canonical(),
             );
@@ -1575,21 +1851,33 @@ mod tests {
             )
             .unwrap();
         assert_eq!(id, "mem-loose");
-        // Claimed parent stays first. The poison id is appended. The write's
-        // own id was in context and is not a parent. The user span has no role.
-        assert_eq!(
-            g.get("mem-loose").unwrap().parents,
-            vec!["src-benign".to_string(), "mem-poison".to_string()]
-        );
+        // Claimed parent stays in `parents`. The poison id is a context edge.
+        // The write's own id was in context and is not an edge. The user span
+        // has no role.
+        let node = g.get("mem-loose").unwrap();
+        assert_eq!(node.parents, vec!["src-benign".to_string()]);
+        assert_eq!(node.context_parents, vec!["mem-poison".to_string()]);
         let walk = g.trace(&["mem-poison".into()]).unwrap();
-        let marked: Vec<&str> = walk.marked.iter().map(|n| n.id.as_str()).collect();
-        assert_eq!(marked, vec!["mem-poison", "mem-loose"]);
+        let marked: Vec<(&str, TaintTier)> = walk
+            .marked
+            .iter()
+            .map(|n| (n.id.as_str(), n.tier))
+            .collect();
+        assert_eq!(
+            marked,
+            vec![
+                ("mem-poison", TaintTier::Direct),
+                ("mem-loose", TaintTier::Context)
+            ]
+        );
         let op =
             graph_op_to_value(&GraphOp::Write(g.get("mem-loose").unwrap().clone())).to_canonical();
         assert!(!op.contains("remembered"));
         assert!(!op.contains("benign page"));
         assert!(!op.contains("summarize the notes"));
-        assert!(!op.contains("context"));
+        assert!(!op.contains("entry_role"));
+        assert!(op.contains("context_parents"));
+        assert!(!op.contains("\"context\""));
     }
 
     #[test]
@@ -1646,8 +1934,9 @@ mod tests {
             )],
         )
         .unwrap();
+        assert!(g.get("src-under").unwrap().parents.is_empty());
         assert_eq!(
-            g.get("src-under").unwrap().parents,
+            g.get("src-under").unwrap().context_parents,
             vec!["mem-poison".to_string()]
         );
         assert!(g.get("src-under").unwrap().trusted);
@@ -1686,6 +1975,7 @@ mod tests {
             .unwrap();
         assert_eq!(id, "src-page");
         assert!(g.get("src-page").unwrap().parents.is_empty());
+        assert!(g.get("src-page").unwrap().context_parents.is_empty());
         assert!(!g.get("src-page").unwrap().trusted);
     }
 
@@ -1717,7 +2007,8 @@ mod tests {
             &spans,
         )
         .unwrap();
-        assert_eq!(g.get("mem-child").unwrap().parents, expected);
+        assert!(g.get("mem-child").unwrap().parents.is_empty());
+        assert_eq!(g.get("mem-child").unwrap().context_parents, expected);
     }
 
     #[test]
@@ -1755,6 +2046,7 @@ mod tests {
         assert!(!parsed.request.trusted);
         g.record_from_call(parsed.request, &parsed.context).unwrap();
         assert!(g.get("src-page").unwrap().parents.is_empty());
+        assert!(g.get("src-page").unwrap().context_parents.is_empty());
 
         write(
             &mut g,
@@ -1773,14 +2065,16 @@ mod tests {
         assert_eq!(parsed.request.kind, WriteKind::CachedToolOutput);
         assert!(!parsed.request.trusted);
         g.record_from_call(parsed.request, &parsed.context).unwrap();
+        assert!(g.get("span-tool").unwrap().parents.is_empty());
         assert_eq!(
-            g.get("span-tool").unwrap().parents,
+            g.get("span-tool").unwrap().context_parents,
             vec!["mem-poison".to_string()]
         );
         assert!(!g.get("span-tool").unwrap().trusted);
         let op = graph_op_to_value(&GraphOp::Write(g.get("span-tool").unwrap().clone())).to_canonical();
         assert!(!op.contains("trusted"));
         assert!(!op.contains("tool said"));
+        assert!(op.contains("context_parents"));
 
         write(
             &mut g,
@@ -1791,8 +2085,175 @@ mod tests {
             "summary",
         );
         let walk = g.trace(&["mem-poison".into()]).unwrap();
-        let ids: Vec<&str> = walk.marked.iter().map(|n| n.id.as_str()).collect();
-        assert_eq!(ids, vec!["mem-poison", "span-tool", "mem-child"]);
+        let ids: Vec<(&str, TaintTier)> = walk
+            .marked
+            .iter()
+            .map(|n| (n.id.as_str(), n.tier))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                ("mem-poison", TaintTier::Direct),
+                ("span-tool", TaintTier::Context),
+                ("mem-child", TaintTier::Context),
+            ]
+        );
         assert!(!g.tainted_ids().contains("src-page"));
+    }
+
+    #[test]
+    fn preexisting_write_line_roundtrips_byte_identical() {
+        let lines = [
+            r#"{"batch_id":"b0","id":"src-page","kind":"source","op":"write","parents":[],"source_tag":"page","text_sha256":null}"#,
+            r#"{"batch_id":"b0","id":"mem-poison","kind":"derived","op":"write","parents":["src-page"],"source_tag":"memory_write","text_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
+            r#"{"batch_id":"b1","id":"src-under","kind":"source","op":"write","parents":["mem-poison"],"source_tag":"page","text_sha256":null,"trusted":true}"#,
+            r#"{"id":"mem-poison","op":"mark","root":"mem-poison"}"#,
+        ];
+        let text = lines.join("\n") + "\n";
+        let loaded = ProvenanceGraph::load(&text).unwrap();
+        assert_eq!(loaded.node_count(), 3);
+        assert!(loaded.get("src-page").unwrap().context_parents.is_empty());
+        assert!(loaded.get("mem-poison").unwrap().context_parents.is_empty());
+        assert_eq!(
+            loaded.tainted_tiers().get("mem-poison"),
+            Some(&TaintTier::Direct)
+        );
+        let mut replayed = String::new();
+        for line in lines {
+            let op = graph_op_from_value(&json::parse(line).unwrap()).unwrap();
+            replayed.push_str(&graph_op_to_value(&op).to_canonical());
+            replayed.push('\n');
+        }
+        assert_eq!(replayed, text);
+    }
+
+    #[test]
+    fn context_parents_type_cycle_and_existence_checks_cover_both_lists() {
+        let not_array = r#"{"op":"write","id":"mem-child","kind":"derived","parents":[],"context_parents":"mem-poison","batch_id":"b","source_tag":"memory_write","text_sha256":null}"#;
+        let err = ProvenanceGraph::load(not_array).unwrap_err();
+        assert!(err.contains("context_parents must be an array"), "{err}");
+
+        let not_strings = r#"{"op":"write","id":"mem-child","kind":"derived","parents":[],"context_parents":[1],"batch_id":"b","source_tag":"memory_write","text_sha256":null}"#;
+        let err = ProvenanceGraph::load(not_strings).unwrap_err();
+        assert!(err.contains("context_parents entries must be strings"), "{err}");
+
+        let bad_id = r#"{"op":"write","id":"mem-child","kind":"derived","parents":[],"context_parents":["bad id"],"batch_id":"b","source_tag":"memory_write","text_sha256":null}"#;
+        let err = ProvenanceGraph::load(bad_id).unwrap_err();
+        assert!(err.contains("not a valid store id"), "{err}");
+
+        let dup_across = r#"{"op":"write","id":"mem-child","kind":"derived","parents":["mem-poison"],"context_parents":["mem-poison"],"batch_id":"b","source_tag":"memory_write","text_sha256":null}"#;
+        let err = ProvenanceGraph::load(dup_across).unwrap_err();
+        assert!(err.contains("duplicate context_parent"), "{err}");
+
+        // A context edge to a name that is about to be inserted, and a
+        // parent edge back, is a cycle. The walk follows both lists.
+        let open = r#"{"op":"write","id":"mem-b","kind":"derived","parents":[],"context_parents":["mem-future"],"batch_id":"b","source_tag":"memory_write","text_sha256":null}"#;
+        let close = r#"{"op":"write","id":"mem-future","kind":"derived","parents":["mem-b"],"batch_id":"b","source_tag":"memory_write","text_sha256":null}"#;
+        let err = ProvenanceGraph::load(&format!("{open}\n{close}\n")).unwrap_err();
+        assert!(err.contains("cycle"), "{err}");
+
+        let self_edge = r#"{"op":"write","id":"mem-loop","kind":"copy","parents":[],"context_parents":["mem-loop"],"batch_id":"b","source_tag":"copy","text_sha256":null}"#;
+        let err = ProvenanceGraph::load(self_edge).unwrap_err();
+        assert!(err.contains("cycle"), "{err}");
+
+        // Replay rejects an untrusted source whose only edges are context edges.
+        let laundered = r#"{"op":"write","id":"src-forged","kind":"source","parents":[],"context_parents":["mem-poison"],"batch_id":"b1","source_tag":"page","text_sha256":null}"#;
+        let err = ProvenanceGraph::load(laundered).unwrap_err();
+        assert!(err.contains(UNTRUSTED_SOURCE_WITH_PARENTS), "{err}");
+    }
+
+    #[test]
+    fn both_ways_is_direct_and_clear_drops_both_tiers() {
+        let mut g = ProvenanceGraph::new();
+        write(&mut g, "root", WriteKind::Derived, &[], "b", "memory_write");
+        write(
+            &mut g,
+            "direct-child",
+            WriteKind::Copy,
+            &["root"],
+            "b",
+            "copy",
+        );
+        g.record_from_call(
+            WriteRequest {
+                store_id: Some("context-child".into()),
+                unassigned_index: None,
+                text: Some("aside".into()),
+                kind: WriteKind::Derived,
+                parents: vec![],
+                batch_id: "b".into(),
+                source_tag: "coread".into(),
+                trusted: false,
+            },
+            &[span(
+                Some("root"),
+                "poison",
+                Some(crate::taint::EntryRole::Stored),
+            )],
+        )
+        .unwrap();
+        write(
+            &mut g,
+            "both",
+            WriteKind::Summary,
+            &["direct-child", "context-child"],
+            "b",
+            "summary",
+        );
+        let walk = g.trace(&["root".into()]).unwrap();
+        let tiers: Vec<(&str, TaintTier)> = walk
+            .marked
+            .iter()
+            .map(|n| (n.id.as_str(), n.tier))
+            .collect();
+        assert_eq!(
+            tiers,
+            vec![
+                ("root", TaintTier::Direct),
+                ("context-child", TaintTier::Context),
+                ("direct-child", TaintTier::Direct),
+                ("both", TaintTier::Direct),
+            ]
+        );
+        assert_eq!(g.tainted_tiers().get("both"), Some(&TaintTier::Direct));
+        assert_eq!(
+            g.tainted_tiers().get("context-child"),
+            Some(&TaintTier::Context)
+        );
+        let context_mark = walk
+            .new_marks
+            .iter()
+            .find(|(id, _, _)| id == "context-child")
+            .unwrap();
+        let line = graph_op_to_value(&GraphOp::Mark {
+            id: context_mark.0.clone(),
+            root: context_mark.1.clone(),
+            tier: context_mark.2,
+        })
+        .to_canonical();
+        assert!(line.contains("\"tier\":\"context\""), "{line}");
+        let replayed = ProvenanceGraph::load(&format!("{line}\n")).unwrap();
+        assert_eq!(
+            replayed.tainted_tiers().get("context-child"),
+            Some(&TaintTier::Context)
+        );
+        let direct_line = graph_op_to_value(&GraphOp::Mark {
+            id: "direct-child".into(),
+            root: "root".into(),
+            tier: TaintTier::Direct,
+        })
+        .to_canonical();
+        assert!(!direct_line.contains("tier"), "{direct_line}");
+
+        g.clear_root("root").unwrap();
+        assert!(g.tainted_ids().is_empty());
+        assert!(g.tainted_tiers().is_empty());
+        assert_eq!(g.node_count(), 4);
+        g.trace(&["root".into()]).unwrap();
+        assert_eq!(g.tainted_ids().len(), 4);
+        g.clear_all();
+        assert!(g.tainted_ids().is_empty());
+        assert!(g.get("both").is_some());
+        assert!(g.get("context-child").is_some());
     }
 }

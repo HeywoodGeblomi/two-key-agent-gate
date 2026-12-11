@@ -213,10 +213,11 @@ class GateClient:
 
         ``write`` is the writer's record (``store_id``, ``kind``, ``parents``,
         ``batch_id``, ``source_tag``, ``text``, optional ``trusted``). When
-        it includes ``context``, the gate attaches every stored and source id
-        in that context as a parent before it checks the node. The graph
-        stores ids and a text hash, not the text. An untrusted ``kind: source``
-        write that ends up with parents is refused and not recorded.
+        it includes ``context``, the gate stores every stored and source id
+        in that context that the writer did not claim as ``context_parents``
+        before it checks the node. The graph stores ids and a text hash, not
+        the text. An untrusted ``kind: source`` write with ``parents`` or
+        ``context_parents`` non-empty is refused and not recorded.
 
         Needs ``graph_path=`` on this client. Spawns ``record-writes`` for
         this one line; the eval, approve, and redeem processes are not used.

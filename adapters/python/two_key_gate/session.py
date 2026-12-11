@@ -22,9 +22,9 @@ text, with no ``span_id``, is unattributed: the gate logs origin ``unknown``.
 A tool result recorded by ``Session.call`` is a source entry
 (``entry_role="source"``). Stored memory is ``entry_role="stored"`` on
 ``add_untrusted``. The gate logs those ids when the decision is not allow.
-``record_write`` sends this context with the write. The gate attaches every
-stored and source id as a parent, not only the parents the writer named.
-An untrusted ``kind: source`` write that gains parents that way is rejected.
+``record_write`` sends this context with the write. The writer's ``parents``
+stay as claimed. Every other stored and source id is ``context_parents``.
+An untrusted ``kind: source`` write with either list non-empty is rejected.
 """
 
 from __future__ import annotations
@@ -235,10 +235,11 @@ class Session:
         """Record a tool result in the provenance graph, then into context.
 
         The gate chooses the kind from the context already on this session.
-        No stored or source entry: ``source``, a root ingest, parents empty
-        unless the writer named some. Any stored or source entry:
-        ``cached_tool_output``, with those ids attached as parents. The walk
-        marks that row and continues through it. ``trusted`` is not set.
+        No stored or source entry: ``source``, a root ingest, both edge lists
+        empty unless the writer named parents. Any stored or source entry:
+        ``cached_tool_output``, with those ids in ``context_parents``. The
+        walk marks that row on the context tier and continues through it.
+        ``trusted`` is not set.
         Tool output is not a walk barrier.
 
         An explicit ``record_write`` with ``kind`` ``source`` is a different
@@ -263,16 +264,18 @@ class Session:
     def record_write(self, write: Dict[str, Any]) -> str:
         """Record a memory write produced from this session's context.
 
-        The writer's ``parents`` are kept. The gate also attaches every
-        stored and source id currently in context, the same ids a non-allow
-        decision logs under ``contributing_entries``. A ``context`` key on
-        ``write`` is replaced by this session's context: the writer does not
-        choose which reads count. User text, the system prompt, and system
-        ids are not entries. Text is hashed by the gate and not stored.
+        The writer's ``parents`` are kept. The gate also stores every other
+        stored and source id currently in context as ``context_parents``, the
+        same ids a non-allow decision logs under ``contributing_entries``. A
+        ``context`` key on ``write`` is replaced by this session's context:
+        the writer does not choose which reads count. User text, the system
+        prompt, and system ids are not entries. Text is hashed by the gate
+        and not stored.
 
-        A ``kind`` of ``source`` that gains any parent this way is rejected
+        A ``kind`` of ``source`` with either list non-empty is rejected
         unless ``trusted`` is true. The node is not recorded. A trusted
-        source is recorded with those parents and stays a walk barrier.
+        source is recorded with those ids in ``context_parents`` and stays a
+        walk barrier.
         Tool results go through ``record_tool_output`` instead, which does
         not set ``trusted`` and does not use ``kind: source`` once memory
         has been read.

@@ -59,17 +59,19 @@ key. The role does not change
 the decision. A later forward walk (`trace-taint` in the Rust CLI) follows
 store ids recorded with those same strings. `session.record_write({...})`
 records one memory write. Pass `graph_path=` to `GateClient`. The writer's
-`parents` are kept, and the gate attaches every stored and source id in the
-session context, the same ids as `contributing_entries`. A `context` key on
-the write is replaced by the session. An untrusted `kind: "source"` write
-that gains parents is rejected and not stored; set `"trusted": true` to
-record it, and the walk still will not cross that source. Tool results are
-`session.record_tool_output`, and `session.call` uses that when `graph_path`
-is set. A result recorded before any stored or source entry is in context
-is `kind: "source"`. A result recorded after one is
-`cached_tool_output`, with those ids as parents, and the walk crosses it.
-Tool results are not recorded with `trusted: true`. The graph stores
-ids and a text hash, not the text. This adapter does not mark descendants,
+`parents` are kept. Every other stored and source id in the session
+context, the same ids as `contributing_entries`, is stored as
+`context_parents`. A `context` key on the write is replaced by the session.
+An untrusted `kind: "source"` write with either list non-empty is rejected
+and not stored; set `"trusted": true` to record it, and the walk still will
+not cross that source. Tool results are `session.record_tool_output`, and
+`session.call` uses that when `graph_path` is set. A result recorded before
+any stored or source entry is in context is `kind: "source"`. A result
+recorded after one is `cached_tool_output`, with those ids in
+`context_parents`, and the walk crosses it on the context tier. Tool
+results are not recorded with `trusted: true`. The graph stores ids and a
+text hash, not the text. `trace-taint` labels each marked id `direct` or
+`context`. This adapter does not mark descendants,
 and it does not quarantine or block retrieval. `session.carry_context_into(other)` copies spans, ids, and
 `entry_role`. IDs your own system generated go in with
 `session.add_system_id("email_id", "7")`.
@@ -129,8 +131,9 @@ untrusted, with `entry_role` `source`. MCP does not tell servers what the user a
 write the person's own words to `--user-request-file`. `--confirm-command`
 gets the request as JSON on stdin; exit code 0 means yes. Without it, every
 confirm is a no. `--graph` is the provenance file for `record_write`. That
-call attaches the source ids of tool results currently in context as parents
-of the write. The proxy does not record a graph row for every tool result:
+call keeps the writer's `parents` and stores the source ids of tool results
+currently in context as `context_parents`. The proxy does not record a graph
+row for every tool result:
 a second untrusted source recorded while an earlier result is in context
 would be rejected unless `trusted` is true.
 
@@ -195,4 +198,4 @@ Emails actually deleted: []
 The core gate logic is unchanged; these adapters use the existing `eval`,
 `approve`, `redeem`, `keygen`, and `record-writes` commands as they are.
 `record_write` is the one that sends a call context so the gate can attach
-in-context entry ids as parents.
+in-context entry ids as `context_parents`.

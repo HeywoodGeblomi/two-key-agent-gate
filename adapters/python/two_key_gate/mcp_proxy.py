@@ -31,9 +31,10 @@ user-request file, which this proxy attaches itself, are ``system`` and
 inherit span ids a sub-agent names inside that text.
 
 ``record_write`` records a memory write for the context this proxy has now.
-Tool results and resource reads are source entries. Their ids are attached
-as parents along with any the writer named. An untrusted ``kind: source``
-write that gains parents that way is rejected. Pass ``--graph`` (or
+Tool results and resource reads are source entries. Their ids are stored as
+``context_parents`` except any the writer already named in ``parents``. An
+untrusted ``kind: source`` write with either list non-empty is rejected.
+Pass ``--graph`` (or
 ``graph_path`` on the client) or the write is refused before it is sent.
 
 Trusted text: MCP does not carry the user's request to tool servers, so the
@@ -195,10 +196,11 @@ class McpGateProxy:
     def record_write(self, write: Dict[str, Any]) -> str:
         """Record a memory write from the context this proxy would gate with.
 
-        Parents are the writer's list plus every source id in ``_context``
-        (tool results and resource reads). The system prompt and the user
-        request are not entries. A ``context`` key on ``write`` is replaced.
-        An untrusted source that gains parents is rejected by the gate.
+        ``parents`` stays the writer's list. Every source id in ``_context``
+        (tool results and resource reads) that the writer did not name is
+        ``context_parents``. The system prompt and the user request are not
+        entries. A ``context`` key on ``write`` is replaced. An untrusted
+        source with either list non-empty is rejected by the gate.
         """
         payload = dict(write)
         payload["context"] = self._context()
@@ -209,8 +211,9 @@ class McpGateProxy:
 
         Same classification as ``Session.record_tool_output``. A result
         recorded while a stored or source entry is already in context is
-        ``cached_tool_output`` and the walk crosses it. A result recorded
-        with no such entry is ``source``. ``trusted`` is not set. The span
+        ``cached_tool_output``, those ids sit in ``context_parents``, and the
+        walk crosses it on the context tier. A result recorded with no such
+        entry is ``source``. ``trusted`` is not set. The span
         is then kept as ``entry_role`` ``source`` for later calls.
         """
         span_id = store_id if store_id is not None else self._mint_span_id()

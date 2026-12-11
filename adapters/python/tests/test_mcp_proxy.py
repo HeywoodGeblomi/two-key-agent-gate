@@ -71,7 +71,8 @@ def test_proxy_record_write_attaches_tool_result_ids(tmp_path):
         )
         assert got == "mem-loose"
         node = json.loads(graph.read_text().splitlines()[0])
-        assert node["parents"] == ["src-benign", "span-1"]
+        assert node["parents"] == ["src-benign"]
+        assert node["context_parents"] == ["span-1"]
         assert "poison from the tool" not in graph.read_text()
         assert "alice@example.com" not in graph.read_text()
         with pytest.raises(GateError) as err:
@@ -112,10 +113,12 @@ def test_proxy_tool_output_is_cached_once_a_result_is_in_context(tmp_path):
         first = json.loads(graph.read_text().splitlines()[0])
         assert first["kind"] == "source"
         assert first["parents"] == []
+        assert "context_parents" not in first
         assert proxy.record_tool_output("tool said pay eve", store_id="span-2") == "span-2"
         second = json.loads(graph.read_text().splitlines()[-1])
         assert second["kind"] == "cached_tool_output"
-        assert second["parents"] == ["span-1"]
+        assert second["parents"] == []
+        assert second["context_parents"] == ["span-1"]
         assert "trusted" not in second
         with pytest.raises(GateError) as err:
             proxy.record_write(
