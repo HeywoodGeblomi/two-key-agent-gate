@@ -1,8 +1,11 @@
 //! Lean fixtures for `two-key-gate admit`.
 //!
 //! The real-toolchain cases need `elan` on `PATH` and network only the first
-//! time the pinned toolchain is installed. They take a process-wide lock so
-//! several Lean processes are not elaborated at once.
+//! time the pinned toolchain is installed. Admission then runs
+//! `leanchecker --fresh` from that toolchain. The build itself is started
+//! under `unshare` when the platform allows a network namespace. The tests
+//! take a process-wide lock so several Lean processes are not elaborated at
+//! once.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -13,6 +16,7 @@ use two_key_gate::admit::{
 };
 use two_key_gate::gate::Outcome;
 use two_key_gate::json;
+use two_key_gate::olean_replay::{BuildNetwork, OleanReplayStatus, PIN};
 use two_key_gate::second_kernel::SecondKernelStatus;
 
 const TOOLCHAIN: &str = "leanprover/lean4:v4.36.0";
@@ -25,7 +29,25 @@ fn fixtures() -> PathBuf {
 }
 
 fn session() -> AdmitSession {
-    AdmitSession::new(Duration::from_secs(180), 2).expect("session")
+    // `leanchecker --fresh` replays the import closure. The clean fixture's
+    // replay is the long part of an admission; 180s was tight once that ran.
+    AdmitSession::new(Duration::from_secs(600), 2).expect("session")
+}
+
+fn assert_replay_passed(decision: &two_key_gate::admit::AdmitDecision) {
+    assert_eq!(decision.olean_replay, Some(OleanReplayStatus::Passed));
+    assert_eq!(decision.olean_replay.map(|s| s.as_str()), Some("passed"));
+    assert_eq!(decision.olean_replay_pin, PIN);
+    assert_eq!(decision.olean_replay_source, "toolchain");
+    match decision.build_network {
+        Some(BuildNetwork::UnshareNet) | Some(BuildNetwork::UnshareUserNet) => {
+            assert_eq!(decision.build_network_loopback_only, Some(true));
+        }
+        Some(BuildNetwork::Ambient) => {
+            assert_eq!(decision.build_network_loopback_only, Some(false));
+        }
+        None => panic!("admission built a project and did not record build_network"),
+    }
 }
 
 fn project(name: &str) -> PathBuf {
@@ -66,6 +88,11 @@ fn clean_rfl_theorem_is_admitted() {
     assert_eq!(decision.reasons, vec!["admitted".to_string()]);
     assert_eq!(decision.second_kernel, Some(SecondKernelStatus::NotReached));
     assert_eq!(decision.second_kernel.unwrap().as_str(), "not_reached");
+    assert_ne!(
+        decision.olean_replay.map(|s| s.as_str()),
+        decision.second_kernel.map(|s| s.as_str())
+    );
+    assert_replay_passed(&decision);
     assert!(decision.advisory.is_empty(), "{:?}", decision.advisory);
     assert!(
         decision.theorems[0].axioms.is_empty(),
@@ -103,6 +130,8 @@ fn direct_sorry_is_rejected() {
     assert_eq!(decision.outcome, Outcome::Refuse);
     assert_eq!(decision.reasons, vec!["extra_axiom:sorryAx".to_string()]);
     assert!(!decision.admitted());
+    // `sorryAx` is a kernel axiom. Replay accepts it. The allowlist refuses it.
+    assert_replay_passed(&decision);
 }
 
 #[test]
@@ -293,7 +322,7 @@ fn cli_admit_clean_project() {
             "--decl",
             "Clean::Clean.target",
             "--timeout-ms",
-            "180000",
+            "600000",
         ])
         .output()
         .expect("probe");
@@ -373,7 +402,7 @@ fn cli_admit_clean_project() {
             "--key-file",
             hmac.to_str().unwrap(),
             "--timeout-ms",
-            "180000",
+            "600000",
         ])
         .output()
         .unwrap();
@@ -396,6 +425,22 @@ fn cli_admit_clean_project() {
         body.get("second_kernel").and_then(|v| v.as_str()),
         Some("not_reached")
     );
+    assert_eq!(
+        body.get("olean_replay").and_then(|v| v.as_str()),
+        Some("passed")
+    );
+    assert_eq!(
+        body.get("olean_replay_pin").and_then(|v| v.as_str()),
+        Some(PIN)
+    );
+    assert_eq!(
+        body.get("olean_replay_source").and_then(|v| v.as_str()),
+        Some("toolchain")
+    );
+    assert_ne!(
+        body.get("olean_replay").and_then(|v| v.as_str()),
+        body.get("second_kernel").and_then(|v| v.as_str())
+    );
     let logged = std::fs::read_to_string(&log_path).unwrap();
     let entry = json::parse(logged.lines().next().unwrap()).unwrap();
     let logged_body = entry.get("body").unwrap();
@@ -408,6 +453,10 @@ fn cli_admit_clean_project() {
         Some("not_reached")
     );
     assert_eq!(
+        logged_body.get("olean_replay").and_then(|v| v.as_str()),
+        Some("passed")
+    );
+    assert_eq!(
         logged_body
             .get("spec_hash")
             .and_then(|v| v.as_str())
@@ -415,4 +464,52 @@ fn cli_admit_clean_project() {
         two_key_gate::crypto::hex(&spec_hash(&spec))
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unchecked_decl_is_rejected_by_olean_replay() {
+    let _guard = LEAN.lock().expect("lean lock");
+    let dir = project("unchecked-decl");
+    let rows = probe(
+        &session(),
+        &dir,
+        TOOLCHAIN,
+        &[("Unchecked".into(), "Unchecked.target".into())],
+        None,
+    )
+    .unwrap_or_else(|decision| panic!("probe accepted the planted theorem's type: {decision:?}"));
+    assert!(!rows[0].missing, "{rows:?}");
+    assert!(
+        rows[0].axioms.is_empty(),
+        "the statement checker does not see Unchecked.bad: {rows:?}"
+    );
+    let spec = render_spec(
+        TOOLCHAIN,
+        &[SpecEntry {
+            module: "Unchecked".into(),
+            constant: "Unchecked.target".into(),
+            statement_hash: rows[0].statement_hash.clone(),
+        }],
+    );
+    let (signature, public_key) = sign_spec(&SEED, &spec);
+    let decision = session().admit(AdmitInput::new(
+        dir,
+        spec,
+        signature.to_vec(),
+        public_key.to_vec(),
+    ));
+    assert_eq!(decision.outcome, Outcome::Refuse, "{decision:?}");
+    assert_eq!(decision.reasons, vec!["olean_replay:failed".to_string()]);
+    assert_eq!(decision.olean_replay, Some(OleanReplayStatus::Failed));
+    assert_eq!(decision.olean_replay.map(|s| s.as_str()), Some("failed"));
+    assert_eq!(decision.second_kernel, Some(SecondKernelStatus::NotReached));
+    assert!(!decision.admitted());
+    assert_eq!(decision.theorems.len(), 1, "{decision:?}");
+    assert!(!decision.theorems[0].missing);
+    assert!(
+        decision.theorems[0].axioms.is_empty(),
+        "{:?}",
+        decision.theorems[0].axioms
+    );
+    assert_eq!(decision.theorems[0].statement_hash, rows[0].statement_hash);
 }
