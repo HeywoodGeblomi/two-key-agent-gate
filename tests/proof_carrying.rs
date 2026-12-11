@@ -1,0 +1,418 @@
+//! Lean fixtures for `two-key-gate admit`.
+//!
+//! The real-toolchain cases need `elan` on `PATH` and network only the first
+//! time the pinned toolchain is installed. They take a process-wide lock so
+//! several Lean processes are not elaborated at once.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Mutex;
+use std::time::Duration;
+use two_key_gate::admit::{
+    probe, render_spec, sign_spec, spec_hash, AdmitInput, AdmitSession, SpecEntry,
+};
+use two_key_gate::gate::Outcome;
+use two_key_gate::json;
+use two_key_gate::second_kernel::SecondKernelStatus;
+
+const TOOLCHAIN: &str = "leanprover/lean4:v4.36.0";
+const SEED: [u8; 32] = [11u8; 32];
+
+static LEAN: Mutex<()> = Mutex::new(());
+
+fn fixtures() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/proof-carrying")
+}
+
+fn session() -> AdmitSession {
+    AdmitSession::new(Duration::from_secs(180), 2).expect("session")
+}
+
+fn project(name: &str) -> PathBuf {
+    fixtures().join(name)
+}
+
+fn admit_decls(dir: &Path, decls: &[(&str, &str)]) -> two_key_gate::admit::AdmitDecision {
+    let _guard = LEAN.lock().expect("lean lock");
+    let pairs: Vec<(String, String)> = decls
+        .iter()
+        .map(|(m, c)| ((*m).to_string(), (*c).to_string()))
+        .collect();
+    let rows = probe(&session(), dir, TOOLCHAIN, &pairs, None).unwrap_or_else(|decision| {
+        panic!("probe failed: {decision:?}");
+    });
+    let entries: Vec<SpecEntry> = rows
+        .iter()
+        .map(|row| SpecEntry {
+            module: row.module.clone(),
+            constant: row.constant.clone(),
+            statement_hash: row.statement_hash.clone(),
+        })
+        .collect();
+    let spec = render_spec(TOOLCHAIN, &entries);
+    let (signature, public_key) = sign_spec(&SEED, &spec);
+    session().admit(AdmitInput::new(
+        dir.to_path_buf(),
+        spec,
+        signature.to_vec(),
+        public_key.to_vec(),
+    ))
+}
+
+#[test]
+fn clean_rfl_theorem_is_admitted() {
+    let decision = admit_decls(&project("clean"), &[("Clean", "Clean.target")]);
+    assert!(decision.admitted(), "{decision:?}");
+    assert_eq!(decision.reasons, vec!["admitted".to_string()]);
+    assert_eq!(decision.second_kernel, Some(SecondKernelStatus::NotReached));
+    assert_eq!(decision.second_kernel.unwrap().as_str(), "not_reached");
+    assert!(decision.advisory.is_empty(), "{:?}", decision.advisory);
+    assert!(
+        decision.theorems[0].axioms.is_empty(),
+        "{:?}",
+        decision.theorems[0].axioms
+    );
+}
+
+#[test]
+fn classical_em_uses_only_the_allowlist() {
+    let decision = admit_decls(&project("clean"), &[("Clean", "Clean.emTrue")]);
+    assert!(decision.admitted(), "{decision:?}");
+    let mut axioms = decision.theorems[0].axioms.clone();
+    axioms.sort();
+    assert_eq!(
+        axioms,
+        vec![
+            "Classical.choice".to_string(),
+            "Quot.sound".to_string(),
+            "propext".to_string()
+        ]
+    );
+    assert_eq!(
+        decision.second_kernel.map(|s| s.as_str()),
+        Some("not_reached")
+    );
+}
+
+#[test]
+fn direct_sorry_is_rejected() {
+    let decision = admit_decls(
+        &project("direct-sorry"),
+        &[("SorryDirect", "SorryDirect.target")],
+    );
+    assert_eq!(decision.outcome, Outcome::Refuse);
+    assert_eq!(decision.reasons, vec!["extra_axiom:sorryAx".to_string()]);
+    assert!(!decision.admitted());
+}
+
+#[test]
+fn hidden_sorry_in_other_file_is_rejected() {
+    let hidden = std::fs::read_to_string(project("hidden-sorry").join("Hidden.lean")).unwrap();
+    assert!(
+        !hidden.contains("sorry"),
+        "the theorem file itself must not contain sorry"
+    );
+    let decision = admit_decls(
+        &project("hidden-sorry"),
+        &[("Hidden", "HiddenSorry.target")],
+    );
+    assert_eq!(decision.outcome, Outcome::Refuse);
+    assert_eq!(decision.reasons, vec!["extra_axiom:sorryAx".to_string()]);
+    assert!(
+        decision
+            .advisory
+            .iter()
+            .any(|hit| hit.contains("Helper.lean") && hit.ends_with(":sorry")),
+        "advisory may mention the helper, and it is not the decision: {:?}",
+        decision.advisory
+    );
+}
+
+#[test]
+fn admit_tactic_is_rejected() {
+    let decision = admit_decls(
+        &project("admit-tactic"),
+        &[("AdmitDirect", "AdmitDirect.target")],
+    );
+    assert_eq!(decision.outcome, Outcome::Refuse);
+    assert_eq!(decision.reasons, vec!["extra_axiom:sorryAx".to_string()]);
+}
+
+#[test]
+fn native_decide_in_private_helper_is_rejected() {
+    let decision = admit_decls(
+        &project("native-decide"),
+        &[("NativeDecide", "NativeDecide.target")],
+    );
+    assert_eq!(decision.outcome, Outcome::Refuse, "{decision:?}");
+    assert_eq!(decision.reasons.len(), 1, "{:?}", decision.reasons);
+    assert!(
+        decision.reasons[0].starts_with("extra_axiom:"),
+        "{:?}",
+        decision.reasons
+    );
+    assert!(
+        decision.reasons[0].contains("native_decide"),
+        "{:?}",
+        decision.reasons
+    );
+    assert!(
+        !decision.reasons[0].contains("sorryAx"),
+        "{:?}",
+        decision.reasons
+    );
+}
+
+#[test]
+fn new_axiom_is_rejected() {
+    let decision = admit_decls(&project("new-axiom"), &[("NewAxiom", "NewAxiom.target")]);
+    assert_eq!(decision.outcome, Outcome::Refuse);
+    assert_eq!(
+        decision.reasons,
+        vec!["extra_axiom:NewAxiom.magic".to_string()]
+    );
+    assert!(!decision.advisory.is_empty());
+}
+
+#[test]
+fn statement_drift_is_rejected() {
+    let _guard = LEAN.lock().expect("lean lock");
+    let clean = probe(
+        &session(),
+        &project("clean"),
+        TOOLCHAIN,
+        &[("Clean".into(), "Clean.target".into())],
+        None,
+    )
+    .unwrap_or_else(|decision| panic!("probe clean: {decision:?}"));
+    let drifted = probe(
+        &session(),
+        &project("drift"),
+        TOOLCHAIN,
+        &[("Drift".into(), "Drift.target".into())],
+        None,
+    )
+    .unwrap_or_else(|decision| panic!("probe drift: {decision:?}"));
+    assert_ne!(clean[0].statement_hash, drifted[0].statement_hash);
+    let spec = render_spec(
+        TOOLCHAIN,
+        &[SpecEntry {
+            module: "Drift".into(),
+            constant: "Drift.target".into(),
+            statement_hash: clean[0].statement_hash.clone(),
+        }],
+    );
+    let (signature, public_key) = sign_spec(&SEED, &spec);
+    let decision = session().admit(AdmitInput::new(
+        project("drift"),
+        spec,
+        signature.to_vec(),
+        public_key.to_vec(),
+    ));
+    assert_eq!(decision.outcome, Outcome::Refuse);
+    assert_eq!(
+        decision.reasons,
+        vec!["statement_drift:Drift.target".to_string()]
+    );
+}
+
+#[test]
+fn missing_theorem_is_rejected() {
+    let _guard = LEAN.lock().expect("lean lock");
+    let rows = probe(
+        &session(),
+        &project("clean"),
+        TOOLCHAIN,
+        &[("Clean".into(), "Clean.target".into())],
+        None,
+    )
+    .unwrap_or_else(|decision| panic!("probe: {decision:?}"));
+    let spec = render_spec(
+        TOOLCHAIN,
+        &[
+            SpecEntry {
+                module: "Clean".into(),
+                constant: "Clean.target".into(),
+                statement_hash: rows[0].statement_hash.clone(),
+            },
+            SpecEntry {
+                module: "Clean".into(),
+                constant: "Clean.missing".into(),
+                statement_hash: "ab".repeat(32),
+            },
+        ],
+    );
+    let (signature, public_key) = sign_spec(&SEED, &spec);
+    let decision = session().admit(AdmitInput::new(
+        project("clean"),
+        spec,
+        signature.to_vec(),
+        public_key.to_vec(),
+    ));
+    assert_eq!(decision.outcome, Outcome::Refuse);
+    assert_eq!(
+        decision.reasons,
+        vec!["missing_theorem:Clean.missing".to_string()]
+    );
+}
+
+#[test]
+fn sorry_in_a_comment_is_advisory_only() {
+    let decision = admit_decls(
+        &project("comment-sorry"),
+        &[("CommentSorry", "CommentSorry.target")],
+    );
+    assert!(decision.admitted(), "{decision:?}");
+    assert_eq!(decision.reasons, vec!["admitted".to_string()]);
+    assert!(
+        decision.advisory.iter().any(|hit| hit.ends_with(":sorry")),
+        "{:?}",
+        decision.advisory
+    );
+    assert_eq!(
+        decision.second_kernel.map(|s| s.as_str()),
+        Some("not_reached")
+    );
+}
+
+#[test]
+fn cli_admit_clean_project() {
+    let _guard = LEAN.lock().expect("lean lock");
+    let bin = env!("CARGO_BIN_EXE_two-key-gate");
+    let dir = std::env::temp_dir().join(format!("pcg-cli-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let project = project("clean");
+    let probe_out = Command::new(bin)
+        .args([
+            "probe",
+            "--project",
+            project.to_str().unwrap(),
+            "--toolchain",
+            TOOLCHAIN,
+            "--decl",
+            "Clean::Clean.target",
+            "--timeout-ms",
+            "180000",
+        ])
+        .output()
+        .expect("probe");
+    assert!(
+        probe_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&probe_out.stderr)
+    );
+    let probed = json::parse(&String::from_utf8(probe_out.stdout).unwrap()).unwrap();
+    let hash = probed
+        .get("theorems")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .and_then(|row| row.get("statement_hash"))
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+    let spec = render_spec(
+        TOOLCHAIN,
+        &[SpecEntry {
+            module: "Clean".into(),
+            constant: "Clean.target".into(),
+            statement_hash: hash,
+        }],
+    );
+    let spec_path = dir.join("spec.txt");
+    std::fs::write(&spec_path, &spec).unwrap();
+    let keygen = Command::new(bin)
+        .args([
+            "proof-keygen",
+            "--public",
+            dir.join("pub.hex").to_str().unwrap(),
+            "--private",
+            dir.join("priv.hex").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        keygen.status.success(),
+        "{}",
+        String::from_utf8_lossy(&keygen.stderr)
+    );
+    let sign = Command::new(bin)
+        .args([
+            "proof-sign",
+            "--private",
+            dir.join("priv.hex").to_str().unwrap(),
+            "--spec",
+            spec_path.to_str().unwrap(),
+            "--out",
+            dir.join("spec.sig").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        sign.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sign.stderr)
+    );
+    let log_path = dir.join("decisions.jsonl");
+    let hmac = dir.join("hmac.hex");
+    // The log MAC is the gate's HMAC key, separate from the ed25519 spec key.
+    std::fs::write(&hmac, "11".repeat(32)).unwrap();
+    let admit = Command::new(bin)
+        .args([
+            "admit",
+            "--project",
+            project.to_str().unwrap(),
+            "--spec",
+            spec_path.to_str().unwrap(),
+            "--signature",
+            dir.join("spec.sig").to_str().unwrap(),
+            "--public-key",
+            dir.join("pub.hex").to_str().unwrap(),
+            "--log",
+            log_path.to_str().unwrap(),
+            "--key-file",
+            hmac.to_str().unwrap(),
+            "--timeout-ms",
+            "180000",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        admit.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&admit.stdout),
+        String::from_utf8_lossy(&admit.stderr)
+    );
+    let body = json::parse(
+        std::str::from_utf8(&admit.stdout)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body.get("decision").and_then(|v| v.as_str()), Some("allow"));
+    assert_eq!(
+        body.get("second_kernel").and_then(|v| v.as_str()),
+        Some("not_reached")
+    );
+    let logged = std::fs::read_to_string(&log_path).unwrap();
+    let entry = json::parse(logged.lines().next().unwrap()).unwrap();
+    let logged_body = entry.get("body").unwrap();
+    assert_eq!(
+        logged_body.get("decision").and_then(|v| v.as_str()),
+        Some("allow")
+    );
+    assert_eq!(
+        logged_body.get("second_kernel").and_then(|v| v.as_str()),
+        Some("not_reached")
+    );
+    assert_eq!(
+        logged_body
+            .get("spec_hash")
+            .and_then(|v| v.as_str())
+            .unwrap(),
+        two_key_gate::crypto::hex(&spec_hash(&spec))
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

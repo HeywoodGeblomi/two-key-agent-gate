@@ -1,0 +1,1614 @@
+//! Admission of an agent-proposed Lean patch.
+//!
+//! A patch is admitted only when a human ed25519 signature checks against the
+//! spec file and the Lean environment agrees with that spec. The signature
+//! covers the SHA-256 of the spec bytes. The gate holds the public key. The
+//! HMAC key used for the decision log is a different key and is not consulted
+//! here.
+//!
+//! The spec names a toolchain and, for each theorem, the module to import and
+//! the SHA-256 of the elaborated statement. The statement hash is computed in
+//! this process over the canonical `Expr` text printed by `lean/pcg_check.lean`.
+//! That text is a full fold of the kernel type, so a change to a binder, a
+//! universe level, an implicit argument, or metadata changes the hash. A
+//! pretty-printer would not. Lean's `Expr.hash` is not used: it is 64 bits
+//! and it is not the byte string the human signed.
+//!
+//! For each theorem the checker calls `Lean.collectAxioms` on the environment
+//! built from the freshly elaborated sources. The closure may contain
+//! `propext`, `Classical.choice`, and `Quot.sound`. Anything else refuses the
+//! patch. On the pinned Lean 4.36 toolchain, `sorry` and `admit` appear as
+//! `sorryAx`. `native_decide` does not use `Lean.ofReduceBool` or
+//! `Lean.ofReduceNat`; it adds a fresh axiom whose name contains
+//! `native_decide`. That name is outside the allowlist, and so are
+//! `Lean.ofReduceBool` and `Lean.ofReduceNat` if a proof ever mentions them.
+//!
+//! A timeout, a non-zero Lean exit, or checker output that is not the
+//! expected record is [`Outcome::NoVerdict`]. The patch is held. The wait and
+//! the judge-thread cap are the same `run_bounded` path the tool-call gate
+//! uses, so a full cap is [`NoVerdictReason::Saturated`] and does not spawn.
+//!
+//! An optional external checker may run after the Lean check would have
+//! admitted the patch. Its status is `passed`, `failed`, or `not_reached`.
+//! `not_reached` (no checker configured, or the checker reports that the
+//! module is outside its toolchain or imports) is logged as that word. It is
+//! not rewritten to `passed`. `failed` refuses the patch. A configured checker
+//! that crashes, times out, or prints something the parser cannot read is
+//! `no_verdict`, and the patch is held.
+
+use crate::crypto::{hex, sha256};
+use crate::failure;
+use crate::gate::{Decision, GateProduct, NoVerdictReason, Outcome};
+use crate::json::{self, Value};
+use crate::second_kernel::{SecondKernelParser, SecondKernelStatus, TolerantSecondKernelParser};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Axioms a theorem may use and still be admitted.
+///
+/// The comparison is on the constant's full name. Order in the closure does
+/// not matter. Any other name, including `sorryAx`, a `native_decide` axiom,
+/// `Lean.ofReduceBool`, `Lean.ofReduceNat`, or an `axiom` the patch declared,
+/// refuses the patch.
+pub const ALLOWED_AXIOMS: &[&str] = &["Classical.choice", "Quot.sound", "propext"];
+
+const SPEC_MAGIC: &str = "proof-carrying-spec 1";
+const CHECKER_SRC: &str = include_str!("../lean/pcg_check.lean");
+const MAX_LEAN_OUT: usize = 16 * 1024 * 1024;
+
+/// One line of a spec: import `module`, look up `constant`, expect this
+/// statement hash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpecEntry {
+    pub module: String,
+    pub constant: String,
+    pub statement_hash: String,
+}
+
+/// A parsed spec. The hash the human signs is over the file bytes, not over
+/// this struct. Parsing does not reorder or re-emit the file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Spec {
+    pub toolchain: String,
+    pub entries: Vec<SpecEntry>,
+}
+
+/// What one admitted or rejected constant looked like in the environment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckedTheorem {
+    pub module: String,
+    pub constant: String,
+    pub statement_hash: String,
+    pub axioms: Vec<String>,
+    pub missing: bool,
+}
+
+/// The admission decision. `second_kernel` is `Some` only when the status is
+/// one of the three words. `None` means a configured checker did not return a
+/// status (timeout, crash, or unreadable output). That is not `passed`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdmitDecision {
+    pub outcome: Outcome,
+    pub reasons: Vec<String>,
+    pub spec_hash: String,
+    pub second_kernel: Option<SecondKernelStatus>,
+    pub advisory: Vec<String>,
+    pub theorems: Vec<CheckedTheorem>,
+}
+
+impl AdmitDecision {
+    pub fn admitted(&self) -> bool {
+        self.outcome == Outcome::Allow
+    }
+
+    /// Body stored in the hash-chained decision log.
+    pub fn log_body(&self) -> Value {
+        let mut kv = vec![
+            ("kind".into(), Value::String("proof_admit".into())),
+            (
+                "decision".into(),
+                Value::String(self.outcome.as_str().into()),
+            ),
+            ("reasons".into(), strings(&self.reasons)),
+            ("spec_hash".into(), Value::String(self.spec_hash.clone())),
+            ("advisory".into(), strings(&self.advisory)),
+            (
+                "theorems".into(),
+                Value::Array(self.theorems.iter().map(CheckedTheorem::to_value).collect()),
+            ),
+        ];
+        if let Outcome::NoVerdict(reason) = self.outcome {
+            kv.push((
+                "no_verdict_reason".into(),
+                Value::String(reason.as_str().into()),
+            ));
+        }
+        match self.second_kernel {
+            Some(status) => kv.push((
+                "second_kernel".into(),
+                Value::String(status.as_str().into()),
+            )),
+            None => kv.push(("second_kernel".into(), Value::Null)),
+        }
+        Value::Object(kv)
+    }
+
+    pub fn to_value(&self) -> Value {
+        self.log_body()
+    }
+}
+
+impl CheckedTheorem {
+    fn to_value(&self) -> Value {
+        Value::Object(vec![
+            ("module".into(), Value::String(self.module.clone())),
+            ("constant".into(), Value::String(self.constant.clone())),
+            (
+                "statement_hash".into(),
+                Value::String(self.statement_hash.clone()),
+            ),
+            ("axioms".into(), strings(&self.axioms)),
+            ("missing".into(), Value::Bool(self.missing)),
+        ])
+    }
+}
+
+fn strings(items: &[String]) -> Value {
+    Value::Array(items.iter().cloned().map(Value::String).collect())
+}
+
+/// SHA-256 of the spec file bytes. The signature is over these 32 bytes.
+pub fn spec_hash(spec: &[u8]) -> [u8; 32] {
+    sha256(spec)
+}
+
+/// SHA-256 of the canonical statement text, lowercase hex.
+pub fn statement_hash(canonical: &str) -> String {
+    hex(&sha256(canonical.as_bytes()))
+}
+
+/// Names in `axioms` that are outside [`ALLOWED_AXIOMS`], sorted.
+pub fn extra_axioms(axioms: &[String]) -> Vec<String> {
+    let mut extra: Vec<String> = axioms
+        .iter()
+        .filter(|name| !ALLOWED_AXIOMS.iter().any(|allowed| allowed == name))
+        .cloned()
+        .collect();
+    extra.sort();
+    extra.dedup();
+    extra
+}
+
+/// Render a spec. The bytes returned are what a human signs. A later edit of
+/// any byte, including the toolchain line or a hash digit, changes
+/// [`spec_hash`].
+pub fn render_spec(toolchain: &str, entries: &[SpecEntry]) -> Vec<u8> {
+    let mut out = String::new();
+    out.push_str(SPEC_MAGIC);
+    out.push('\n');
+    out.push_str("toolchain ");
+    out.push_str(toolchain);
+    out.push('\n');
+    for entry in entries {
+        out.push_str(&entry.module);
+        out.push(' ');
+        out.push_str(&entry.constant);
+        out.push(' ');
+        out.push_str(&entry.statement_hash);
+        out.push('\n');
+    }
+    out.into_bytes()
+}
+
+/// Parse a spec. The file is not rewritten. Empty theorem lists are rejected:
+/// a signature over no obligations is not an admission.
+pub fn parse_spec(bytes: &[u8]) -> Result<Spec, String> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "spec is not utf-8".to_string())?;
+    if text.contains('\r') {
+        return Err("spec must use lf line endings".into());
+    }
+    let mut lines = text.lines();
+    let magic = lines.next().ok_or("spec is empty")?;
+    if magic != SPEC_MAGIC {
+        return Err("spec magic mismatch".into());
+    }
+    let toolchain_line = lines.next().ok_or("spec is missing a toolchain line")?;
+    let toolchain = toolchain_line
+        .strip_prefix("toolchain ")
+        .ok_or("spec toolchain line must start with 'toolchain '")?;
+    if toolchain.is_empty() || toolchain.chars().any(|c| c.is_whitespace()) {
+        return Err("spec toolchain must be one token".into());
+    }
+    let mut entries = Vec::new();
+    let mut seen = BTreeSet::new();
+    for line in lines {
+        if line.is_empty() {
+            return Err("spec contains a blank line".into());
+        }
+        let mut parts = line.split(' ');
+        let module = parts.next().ok_or("spec entry is missing a module")?;
+        let constant = parts.next().ok_or("spec entry is missing a constant")?;
+        let hash = parts.next().ok_or("spec entry is missing a hash")?;
+        if parts.next().is_some() {
+            return Err("spec entry has extra fields".into());
+        }
+        if !is_lean_token(module) || !is_lean_token(constant) {
+            return Err("spec name is not a lean token".into());
+        }
+        if hash.len() != 64
+            || !hash
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        {
+            return Err("statement hash must be 64 lowercase hex digits".into());
+        }
+        if !seen.insert(constant.to_string()) {
+            return Err(format!("duplicate constant {constant}"));
+        }
+        entries.push(SpecEntry {
+            module: module.to_string(),
+            constant: constant.to_string(),
+            statement_hash: hash.to_string(),
+        });
+    }
+    if entries.is_empty() {
+        return Err("spec lists no theorems".into());
+    }
+    Ok(Spec {
+        toolchain: toolchain.to_string(),
+        entries,
+    })
+}
+
+fn is_lean_token(token: &str) -> bool {
+    let mut chars = token.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    token
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '\'' || c == '.')
+        && !token.starts_with('.')
+        && !token.ends_with('.')
+        && !token.contains("..")
+}
+
+/// Sign `spec_hash(spec)` with a 32-byte ed25519 seed. Returns the 64-byte
+/// signature and the 32-byte public key. This is the human's operation. The
+/// admit path never calls it.
+pub fn sign_spec(seed: &[u8; 32], spec: &[u8]) -> ([u8; 64], [u8; 32]) {
+    let signing = SigningKey::from_bytes(seed);
+    let signature = signing.sign(&spec_hash(spec));
+    (signature.to_bytes(), signing.verifying_key().to_bytes())
+}
+
+fn verify_signature(public_key: &[u8], spec: &[u8], signature: &[u8]) -> bool {
+    let Ok(key_bytes) = <[u8; 32]>::try_from(public_key) else {
+        return false;
+    };
+    let Ok(sig_bytes) = <[u8; 64]>::try_from(signature) else {
+        return false;
+    };
+    let Ok(key) = VerifyingKey::from_bytes(&key_bytes) else {
+        return false;
+    };
+    let signature = Signature::from_bytes(&sig_bytes);
+    key.verify(&spec_hash(spec), &signature).is_ok()
+}
+
+/// Decode a hex file the CLI accepts: optional surrounding whitespace.
+pub fn decode_hex_key(text: &str, len: usize) -> Option<Vec<u8>> {
+    let bytes = crate::crypto::unhex(text.trim())?;
+    if bytes.len() == len {
+        Some(bytes)
+    } else {
+        None
+    }
+}
+
+/// Inputs to one admission. The parser is how a caller plugs in a checker
+/// schema. The default is [`TolerantSecondKernelParser`].
+pub struct AdmitInput {
+    pub project_dir: PathBuf,
+    pub spec: Vec<u8>,
+    pub signature: Vec<u8>,
+    pub public_key: Vec<u8>,
+    pub lean_bin: Option<PathBuf>,
+    pub elan_bin: Option<PathBuf>,
+    pub second_kernel: Option<PathBuf>,
+    pub parser: Arc<dyn SecondKernelParser>,
+}
+
+impl AdmitInput {
+    pub fn new(
+        project_dir: PathBuf,
+        spec: Vec<u8>,
+        signature: Vec<u8>,
+        public_key: Vec<u8>,
+    ) -> AdmitInput {
+        AdmitInput {
+            project_dir,
+            spec,
+            signature,
+            public_key,
+            lean_bin: None,
+            elan_bin: None,
+            second_kernel: None,
+            parser: Arc::new(TolerantSecondKernelParser),
+        }
+    }
+}
+
+/// Bound and thread cap for admission. The cap counts this session's live
+/// and detached judge threads, the same way a tool-call gate does.
+pub struct AdmitSession {
+    timeout: Duration,
+    max_judge_threads: usize,
+    live: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl AdmitSession {
+    pub fn new(timeout: Duration, max_judge_threads: usize) -> Result<AdmitSession, String> {
+        if timeout.is_zero() {
+            return Err("admit timeout must be greater than zero".into());
+        }
+        if max_judge_threads == 0 {
+            return Err("max judge threads must be greater than zero".into());
+        }
+        Ok(AdmitSession {
+            timeout,
+            max_judge_threads,
+            live: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        })
+    }
+
+    /// Share a counter. A counter already at the cap makes the next admit
+    /// [`NoVerdictReason::Saturated`] without spawning.
+    pub fn with_shared_counter(
+        timeout: Duration,
+        max_judge_threads: usize,
+        live: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Result<AdmitSession, String> {
+        if timeout.is_zero() {
+            return Err("admit timeout must be greater than zero".into());
+        }
+        if max_judge_threads == 0 {
+            return Err("max judge threads must be greater than zero".into());
+        }
+        Ok(AdmitSession {
+            timeout,
+            max_judge_threads,
+            live,
+        })
+    }
+
+    pub fn live_judge_threads(&self) -> usize {
+        self.live.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn admit(&self, input: AdmitInput) -> AdmitDecision {
+        let digest = hex(&spec_hash(&input.spec));
+        if !verify_signature(&input.public_key, &input.spec, &input.signature) {
+            return refuse(&digest, vec!["bad_signature".into()], None);
+        }
+        let spec = match parse_spec(&input.spec) {
+            Ok(spec) => spec,
+            Err(_) => return refuse(&digest, vec!["bad_spec".into()], None),
+        };
+        if !input.project_dir.is_dir() {
+            return no_verdict(&digest, NoVerdictReason::Error);
+        }
+        let project_toolchain = match read_toolchain(&input.project_dir) {
+            Ok(text) => text,
+            Err(_) => return refuse(&digest, vec!["toolchain_mismatch".into()], None),
+        };
+        if project_toolchain != spec.toolchain {
+            return refuse(&digest, vec!["toolchain_mismatch".into()], None);
+        }
+        let boxed = Arc::new(Mutex::new(None));
+        let boxed_worker = Arc::clone(&boxed);
+        let timeout = self.timeout;
+        let digest_for_worker = digest.clone();
+        let gate = failure::run_bounded(timeout, &self.live, self.max_judge_threads, move || {
+            let decision = check_project(&input, &spec, &digest_for_worker, timeout);
+            let gate_decision = to_gate_decision(&decision);
+            *boxed_worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(decision);
+            Ok(GateProduct::Decision(gate_decision))
+        });
+        let stored = boxed.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(full) = stored {
+            return full;
+        }
+        // Saturated, or the worker was detached before it stored a decision.
+        // Rebuild from the outcome `run_bounded` already classified. Do not
+        // keep the spaced reason string that path uses for tool-call logs.
+        match gate.outcome {
+            Outcome::NoVerdict(reason) => no_verdict(&digest, reason),
+            other => AdmitDecision {
+                outcome: other,
+                reasons: vec![format!("no_verdict:{}", NoVerdictReason::Error.as_str())],
+                spec_hash: digest,
+                second_kernel: None,
+                advisory: Vec::new(),
+                theorems: Vec::new(),
+            },
+        }
+    }
+}
+
+/// Elaborate the named constants and return their statement hashes and axiom
+/// closures. This does not check a signature. It is how a human fills in a
+/// spec before signing it.
+pub fn probe(
+    session: &AdmitSession,
+    project_dir: &Path,
+    toolchain: &str,
+    entries: &[(String, String)],
+    lean_bin: Option<PathBuf>,
+) -> Result<Vec<CheckedTheorem>, AdmitDecision> {
+    let spec = Spec {
+        toolchain: toolchain.to_string(),
+        entries: entries
+            .iter()
+            .map(|(module, constant)| SpecEntry {
+                module: module.clone(),
+                constant: constant.clone(),
+                statement_hash: "0".repeat(64),
+            })
+            .collect(),
+    };
+    if spec.entries.is_empty() {
+        return Err(no_verdict("probe", NoVerdictReason::Error));
+    }
+    let input = AdmitInput {
+        project_dir: project_dir.to_path_buf(),
+        spec: Vec::new(),
+        signature: Vec::new(),
+        public_key: Vec::new(),
+        lean_bin,
+        elan_bin: None,
+        second_kernel: None,
+        parser: Arc::new(TolerantSecondKernelParser),
+    };
+    let boxed = Arc::new(Mutex::new(None));
+    let boxed_worker = Arc::clone(&boxed);
+    let timeout = session.timeout;
+    let gate = failure::run_bounded(
+        timeout,
+        &session.live,
+        session.max_judge_threads,
+        move || {
+            let result = elaborate(&input, &spec, timeout).map(|rows| {
+                rows.into_iter()
+                    .zip(spec.entries.iter())
+                    .map(|(row, entry)| CheckedTheorem {
+                        module: entry.module.clone(),
+                        constant: row.constant,
+                        statement_hash: row.statement_hash,
+                        axioms: row.axioms,
+                        missing: row.missing,
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let decision = match &result {
+                Ok(_) => allow_placeholder(),
+                Err(reason) => no_verdict("probe", *reason),
+            };
+            *boxed_worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+            Ok(GateProduct::Decision(to_gate_decision(&decision)))
+        },
+    );
+    let probed = boxed.lock().unwrap_or_else(|e| e.into_inner()).take();
+    match probed {
+        Some(Ok(theorems)) => Ok(theorems),
+        Some(Err(reason)) => Err(no_verdict("probe", reason)),
+        None => Err(match gate.outcome {
+            Outcome::NoVerdict(reason) => no_verdict("probe", reason),
+            _ => no_verdict("probe", NoVerdictReason::Error),
+        }),
+    }
+}
+
+fn allow_placeholder() -> AdmitDecision {
+    AdmitDecision {
+        outcome: Outcome::Allow,
+        reasons: vec!["admitted".into()],
+        spec_hash: String::new(),
+        second_kernel: Some(SecondKernelStatus::NotReached),
+        advisory: Vec::new(),
+        theorems: Vec::new(),
+    }
+}
+
+fn refuse(
+    spec_hash: &str,
+    reasons: Vec<String>,
+    second: Option<SecondKernelStatus>,
+) -> AdmitDecision {
+    AdmitDecision {
+        outcome: Outcome::Refuse,
+        reasons,
+        spec_hash: spec_hash.to_string(),
+        second_kernel: Some(second.unwrap_or(SecondKernelStatus::NotReached)),
+        advisory: Vec::new(),
+        theorems: Vec::new(),
+    }
+}
+
+fn no_verdict(spec_hash: &str, reason: NoVerdictReason) -> AdmitDecision {
+    AdmitDecision {
+        outcome: Outcome::NoVerdict(reason),
+        reasons: vec![format!("no_verdict:{}", reason.as_str())],
+        spec_hash: spec_hash.to_string(),
+        second_kernel: None,
+        advisory: Vec::new(),
+        theorems: Vec::new(),
+    }
+}
+
+fn to_gate_decision(decision: &AdmitDecision) -> Decision {
+    Decision {
+        outcome: decision.outcome,
+        privileged: true,
+        reasons: decision.reasons.clone(),
+        findings: Vec::new(),
+        content: Vec::new(),
+        signals: Vec::new(),
+        quote_checks: Vec::new(),
+    }
+}
+
+fn read_toolchain(project: &Path) -> Result<String, ()> {
+    let text = fs::read_to_string(project.join("lean-toolchain")).map_err(|_| ())?;
+    let line = text.trim();
+    if line.is_empty() || line.chars().any(|c| c.is_whitespace()) {
+        return Err(());
+    }
+    Ok(line.to_string())
+}
+
+fn check_project(
+    input: &AdmitInput,
+    spec: &Spec,
+    digest: &str,
+    timeout: Duration,
+) -> AdmitDecision {
+    let started = Instant::now();
+    let advisory = scan_advisory(&input.project_dir);
+    let elaborated = match elaborate(input, spec, timeout) {
+        Ok(rows) => rows,
+        Err(reason) => {
+            let mut decision = no_verdict(digest, reason);
+            decision.advisory = advisory;
+            return decision;
+        }
+    };
+    let mut reasons = Vec::new();
+    let mut checked = Vec::new();
+    for entry in &spec.entries {
+        let Some(row) = elaborated.iter().find(|row| row.constant == entry.constant) else {
+            let mut decision = no_verdict(digest, NoVerdictReason::Malformed);
+            decision.advisory = advisory;
+            return decision;
+        };
+        if row.missing {
+            reasons.push(format!("missing_theorem:{}", entry.constant));
+        } else if row.statement_hash != entry.statement_hash {
+            reasons.push(format!("statement_drift:{}", entry.constant));
+        } else {
+            let extra = extra_axioms(&row.axioms);
+            if !extra.is_empty() {
+                reasons.push(format!("extra_axiom:{}", extra.join(",")));
+            }
+        }
+        checked.push(CheckedTheorem {
+            module: entry.module.clone(),
+            constant: entry.constant.clone(),
+            statement_hash: row.statement_hash.clone(),
+            axioms: row.axioms.clone(),
+            missing: row.missing,
+        });
+    }
+    if !reasons.is_empty() {
+        return AdmitDecision {
+            outcome: Outcome::Refuse,
+            reasons,
+            spec_hash: digest.to_string(),
+            second_kernel: Some(SecondKernelStatus::NotReached),
+            advisory,
+            theorems: checked,
+        };
+    }
+    let remaining = timeout.saturating_sub(started.elapsed());
+    let second = match &input.second_kernel {
+        None => SecondKernelOutcome::Status(SecondKernelStatus::NotReached),
+        Some(path) => run_second_kernel(input, spec, digest, path, remaining),
+    };
+    match second {
+        SecondKernelOutcome::Status(SecondKernelStatus::Failed) => AdmitDecision {
+            outcome: Outcome::Refuse,
+            reasons: vec!["second_kernel:failed".into()],
+            spec_hash: digest.to_string(),
+            second_kernel: Some(SecondKernelStatus::Failed),
+            advisory,
+            theorems: checked,
+        },
+        SecondKernelOutcome::Status(status) => AdmitDecision {
+            outcome: Outcome::Allow,
+            reasons: vec!["admitted".into()],
+            spec_hash: digest.to_string(),
+            second_kernel: Some(status),
+            advisory,
+            theorems: checked,
+        },
+        SecondKernelOutcome::NoVerdict(reason) => {
+            let mut decision = no_verdict(digest, reason);
+            decision.advisory = advisory;
+            decision.theorems = checked;
+            decision
+        }
+    }
+}
+
+enum SecondKernelOutcome {
+    Status(SecondKernelStatus),
+    NoVerdict(NoVerdictReason),
+}
+
+struct EnvRow {
+    constant: String,
+    statement_hash: String,
+    axioms: Vec<String>,
+    missing: bool,
+}
+
+fn elaborate(
+    input: &AdmitInput,
+    spec: &Spec,
+    timeout: Duration,
+) -> Result<Vec<EnvRow>, NoVerdictReason> {
+    let build = match stage_sources(&input.project_dir, spec) {
+        Ok(path) => path,
+        Err(_) => return Err(NoVerdictReason::Error),
+    };
+    let _cleanup = DirGuard(build.clone());
+    let order = match compile_order(&build, spec) {
+        Ok(order) => order,
+        Err(_) => return Err(NoVerdictReason::Error),
+    };
+    let started = Instant::now();
+    for module in &order {
+        let left = timeout.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            return Err(NoVerdictReason::Timeout);
+        }
+        let rel = module_source(module);
+        let olean = rel.with_extension("olean");
+        if let Some(parent) = olean.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(build.join(parent)).map_err(|_| NoVerdictReason::Error)?;
+            }
+        }
+        let args = vec![
+            "-o".into(),
+            olean.to_string_lossy().into_owned(),
+            rel.to_string_lossy().into_owned(),
+        ];
+        match run_lean(input, &spec.toolchain, &build, &args, left)? {
+            RunResult::Timeout => return Err(NoVerdictReason::Timeout),
+            RunResult::Exit(_) => return Err(NoVerdictReason::Error),
+            RunResult::Ok(_) => {}
+        }
+    }
+    let left = timeout.saturating_sub(started.elapsed());
+    if left.is_zero() {
+        return Err(NoVerdictReason::Timeout);
+    }
+    let checker = build.join("pcg_check.lean");
+    fs::write(&checker, CHECKER_SRC).map_err(|_| NoVerdictReason::Error)?;
+    let mut modules = Vec::new();
+    for entry in &spec.entries {
+        if !modules.contains(&entry.module) {
+            modules.push(entry.module.clone());
+        }
+    }
+    let mut args = vec![
+        "--run".into(),
+        checker.to_string_lossy().into_owned(),
+        "--".into(),
+        build.to_string_lossy().into_owned(),
+    ];
+    args.extend(modules);
+    args.push("--".into());
+    for entry in &spec.entries {
+        args.push(entry.constant.clone());
+    }
+    let output = match run_lean(input, &spec.toolchain, &build, &args, left)? {
+        RunResult::Timeout => return Err(NoVerdictReason::Timeout),
+        RunResult::Exit(_) => return Err(NoVerdictReason::Error),
+        RunResult::Ok(captured) => captured.stdout,
+    };
+    parse_checker_output(&output, spec)
+}
+
+fn parse_checker_output(stdout: &str, spec: &Spec) -> Result<Vec<EnvRow>, NoVerdictReason> {
+    let mut lines = stdout.lines().filter(|line| !line.trim().is_empty());
+    if lines.next().map(str::trim) != Some("PCG1") {
+        return Err(NoVerdictReason::Malformed);
+    }
+    let mut body = Vec::new();
+    let mut saw_end = false;
+    for line in lines {
+        let line = line.trim();
+        if line == "PCG_END" {
+            saw_end = true;
+            continue;
+        }
+        if saw_end {
+            return Err(NoVerdictReason::Malformed);
+        }
+        body.push(line.to_string());
+    }
+    if !saw_end || body.len() != spec.entries.len() {
+        return Err(NoVerdictReason::Malformed);
+    }
+    let mut rows = Vec::new();
+    for (line, entry) in body.iter().zip(&spec.entries) {
+        let value = json::parse(line).map_err(|_| NoVerdictReason::Malformed)?;
+        let theorem = value
+            .get("theorem")
+            .and_then(|v| v.as_str())
+            .ok_or(NoVerdictReason::Malformed)?;
+        if theorem != entry.constant {
+            return Err(NoVerdictReason::Malformed);
+        }
+        let missing = value
+            .get("missing")
+            .and_then(|v| v.as_bool())
+            .ok_or(NoVerdictReason::Malformed)?;
+        let statement = value
+            .get("statement")
+            .and_then(|v| v.as_str())
+            .ok_or(NoVerdictReason::Malformed)?;
+        let axioms_v = value
+            .get("axioms")
+            .and_then(|v| v.as_array())
+            .ok_or(NoVerdictReason::Malformed)?;
+        let mut axioms = Vec::new();
+        for item in axioms_v {
+            axioms.push(item.as_str().ok_or(NoVerdictReason::Malformed)?.to_string());
+        }
+        if missing && (!axioms.is_empty() || !statement.is_empty()) {
+            return Err(NoVerdictReason::Malformed);
+        }
+        rows.push(EnvRow {
+            constant: entry.constant.clone(),
+            statement_hash: if missing {
+                String::new()
+            } else {
+                statement_hash(statement)
+            },
+            axioms,
+            missing,
+        });
+    }
+    Ok(rows)
+}
+
+fn stage_sources(project: &Path, spec: &Spec) -> Result<PathBuf, ()> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| ())?
+        .as_nanos();
+    let build = std::env::temp_dir().join(format!("pcg-admit-{}-{nanos}", std::process::id()));
+    fs::create_dir_all(&build).map_err(|_| ())?;
+    let order = compile_order(project, spec).map_err(|_| ())?;
+    for module in &order {
+        let rel = module_source(module);
+        let from = project.join(&rel);
+        let to = build.join(&rel);
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent).map_err(|_| ())?;
+        }
+        fs::copy(&from, &to).map_err(|_| ())?;
+    }
+    fs::write(
+        build.join("lean-toolchain"),
+        format!("{}\n", spec.toolchain),
+    )
+    .map_err(|_| ())?;
+    Ok(build)
+}
+
+struct DirGuard(PathBuf);
+
+impl Drop for DirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn compile_order(project: &Path, spec: &Spec) -> Result<Vec<String>, ()> {
+    let mut order = Vec::new();
+    let mut visiting = BTreeSet::new();
+    let mut visited = BTreeSet::new();
+    for entry in &spec.entries {
+        walk_module(
+            project,
+            &entry.module,
+            &mut visiting,
+            &mut visited,
+            &mut order,
+        )?;
+    }
+    Ok(order)
+}
+
+fn walk_module(
+    project: &Path,
+    module: &str,
+    visiting: &mut BTreeSet<String>,
+    visited: &mut BTreeSet<String>,
+    order: &mut Vec<String>,
+) -> Result<(), ()> {
+    if visited.contains(module) {
+        return Ok(());
+    }
+    if !visiting.insert(module.to_string()) {
+        return Err(());
+    }
+    let source = project.join(module_source(module));
+    if !source.is_file() {
+        return Err(());
+    }
+    for dep in project_imports(project, &source)? {
+        walk_module(project, &dep, visiting, visited, order)?;
+    }
+    visiting.remove(module);
+    visited.insert(module.to_string());
+    order.push(module.to_string());
+    Ok(())
+}
+
+fn module_source(module: &str) -> PathBuf {
+    let parts: Vec<&str> = module.split('.').collect();
+    let mut path = PathBuf::new();
+    for (i, part) in parts.iter().enumerate() {
+        if i + 1 == parts.len() {
+            path.push(format!("{part}.lean"));
+        } else {
+            path.push(part);
+        }
+    }
+    path
+}
+
+fn project_imports(project: &Path, source: &Path) -> Result<Vec<String>, ()> {
+    let text = fs::read_to_string(source).map_err(|_| ())?;
+    let mut imports = Vec::new();
+    let mut in_block = false;
+    for line in text.lines() {
+        let mut rest = line.trim();
+        if in_block {
+            if let Some(idx) = rest.find("-/") {
+                rest = rest[idx + 2..].trim();
+                in_block = false;
+                if rest.is_empty() {
+                    continue;
+                }
+            } else {
+                continue;
+            }
+        }
+        if rest.is_empty() || rest.starts_with("--") {
+            continue;
+        }
+        if rest.starts_with("/-") {
+            if !rest.contains("-/") {
+                in_block = true;
+            }
+            continue;
+        }
+        loop {
+            if let Some(next) = rest.strip_prefix("public ") {
+                rest = next.trim_start();
+                continue;
+            }
+            if let Some(next) = rest.strip_prefix("private ") {
+                rest = next.trim_start();
+                continue;
+            }
+            if let Some(next) = rest.strip_prefix("meta ") {
+                rest = next.trim_start();
+                continue;
+            }
+            break;
+        }
+        if let Some(next) = rest.strip_prefix("import ") {
+            let next = next
+                .trim_start()
+                .strip_prefix("all ")
+                .unwrap_or(next.trim_start())
+                .trim_start();
+            let name = next.split_whitespace().next().unwrap_or("");
+            if name.is_empty() {
+                continue;
+            }
+            if project.join(module_source(name)).is_file() {
+                imports.push(name.to_string());
+            }
+            continue;
+        }
+        break;
+    }
+    Ok(imports)
+}
+
+struct Captured {
+    stdout: String,
+    stderr: String,
+}
+
+enum RunResult {
+    Ok(Captured),
+    Exit(Captured),
+    Timeout,
+}
+
+fn run_lean(
+    input: &AdmitInput,
+    toolchain: &str,
+    build: &Path,
+    args: &[String],
+    timeout: Duration,
+) -> Result<RunResult, NoVerdictReason> {
+    let mut cmd = if let Some(bin) = &input.lean_bin {
+        let mut cmd = Command::new(bin);
+        cmd.args(args);
+        cmd
+    } else {
+        let elan = input
+            .elan_bin
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("elan"));
+        let mut cmd = Command::new(elan);
+        cmd.arg("run").arg("--install").arg(toolchain).arg("lean");
+        cmd.args(args);
+        cmd
+    };
+    cmd.current_dir(build);
+    cmd.env("LEAN_PATH", build);
+    cmd.stdin(Stdio::null());
+    match spawn_wait(&mut cmd, timeout) {
+        Ok(result) => Ok(result),
+        Err(_) => Err(NoVerdictReason::Error),
+    }
+}
+
+fn run_second_kernel(
+    input: &AdmitInput,
+    spec: &Spec,
+    digest: &str,
+    checker: &Path,
+    timeout: Duration,
+) -> SecondKernelOutcome {
+    if timeout.is_zero() {
+        return SecondKernelOutcome::NoVerdict(NoVerdictReason::Timeout);
+    }
+    if !checker.is_file() {
+        return SecondKernelOutcome::NoVerdict(NoVerdictReason::Error);
+    }
+    let mut cmd = Command::new(checker);
+    cmd.arg("--project").arg(&input.project_dir);
+    cmd.arg("--toolchain").arg(&spec.toolchain);
+    cmd.arg("--spec-hash").arg(digest);
+    for entry in &spec.entries {
+        cmd.arg("--module").arg(&entry.module);
+        cmd.arg("--constant").arg(&entry.constant);
+    }
+    cmd.current_dir(&input.project_dir);
+    cmd.stdin(Stdio::null());
+    let ran = match spawn_wait(&mut cmd, timeout) {
+        Ok(result) => result,
+        Err(_) => return SecondKernelOutcome::NoVerdict(NoVerdictReason::Error),
+    };
+    // A checker that rejects may exit non-zero and still print a verdict.
+    // The verdict wins. No verdict plus a non-zero exit is a crash. No
+    // verdict plus a zero exit is unreadable output. Neither is `passed`.
+    let (captured, failed) = match ran {
+        RunResult::Timeout => return SecondKernelOutcome::NoVerdict(NoVerdictReason::Timeout),
+        RunResult::Exit(captured) => (captured, true),
+        RunResult::Ok(captured) => (captured, false),
+    };
+    match input.parser.parse(&captured.stdout, &captured.stderr) {
+        Ok(status) => SecondKernelOutcome::Status(status),
+        Err(()) if failed => SecondKernelOutcome::NoVerdict(NoVerdictReason::Error),
+        Err(()) => SecondKernelOutcome::NoVerdict(NoVerdictReason::Malformed),
+    }
+}
+
+fn spawn_wait(cmd: &mut Command, timeout: Duration) -> Result<RunResult, ()> {
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().map_err(|_| ())?;
+    let mut stdout = child.stdout.take().ok_or(())?;
+    let mut stderr = child.stderr.take().ok_or(())?;
+    let out_handle = std::thread::spawn(move || read_capped(&mut stdout));
+    let err_handle = std::thread::spawn(move || read_capped(&mut stderr));
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if started.elapsed() >= timeout => {
+                kill_child(child.id());
+                let _ = child.wait();
+                break None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(15)),
+            Err(_) => {
+                kill_child(child.id());
+                let _ = child.wait();
+                return Err(());
+            }
+        }
+    };
+    let stdout = out_handle.join().unwrap_or_else(|_| String::new());
+    let _stderr = err_handle.join().unwrap_or_else(|_| String::new());
+    match status {
+        None => Ok(RunResult::Timeout),
+        Some(status) if status.success() => Ok(RunResult::Ok(Captured {
+            stdout,
+            stderr: _stderr,
+        })),
+        Some(_) => Ok(RunResult::Exit(Captured {
+            stdout,
+            stderr: _stderr,
+        })),
+    }
+}
+
+fn read_capped<R: Read>(reader: &mut R) -> String {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf.len() < MAX_LEAN_OUT {
+                    let room = MAX_LEAN_OUT - buf.len();
+                    buf.extend_from_slice(&chunk[..n.min(room)]);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+fn kill_child(pid: u32) {
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        unsafe {
+            let _ = kill(-(pid as i32), 9);
+            let _ = kill(pid as i32, 9);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+    }
+}
+
+/// Advisory only. A hit is logged and is not a reason to admit or refuse.
+fn scan_advisory(project: &Path) -> Vec<String> {
+    let mut hits = Vec::new();
+    let mut files = Vec::new();
+    collect_lean_files(project, &mut files);
+    files.sort();
+    for path in files {
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let rel = path.strip_prefix(project).unwrap_or(&path);
+        for (idx, line) in text.lines().enumerate() {
+            for token in advisory_tokens(line) {
+                hits.push(format!("{}:{}:{token}", rel.to_string_lossy(), idx + 1));
+            }
+        }
+    }
+    hits
+}
+
+fn collect_lean_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(read) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in read.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name == ".lake" || name == "build" || name == "target" {
+            continue;
+        }
+        if path.is_dir() {
+            collect_lean_files(&path, out);
+        } else if name.ends_with(".lean") {
+            out.push(path);
+        }
+    }
+}
+
+fn advisory_tokens(line: &str) -> Vec<&'static str> {
+    const TOKENS: &[&str] = &["sorry", "admit", "native_decide", "axiom"];
+    let bytes = line.as_bytes();
+    let mut found = Vec::new();
+    for token in TOKENS {
+        let needle = token.as_bytes();
+        let mut i = 0;
+        while i + needle.len() <= bytes.len() {
+            if &bytes[i..i + needle.len()] == needle && ident_boundary(bytes, i, i + needle.len()) {
+                found.push(*token);
+                break;
+            }
+            i += 1;
+        }
+    }
+    found
+}
+
+fn ident_boundary(bytes: &[u8], start: usize, end: usize) -> bool {
+    let before_ok = start == 0 || !is_ident(bytes[start - 1]);
+    let after_ok = end == bytes.len() || !is_ident(bytes[end]);
+    before_ok && after_ok
+}
+
+fn is_ident(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// Write a 32-byte seed and its public key as hex. The seed file is created
+/// with mode 0600 and is not overwritten.
+pub fn write_keypair(public_path: &Path, private_path: &Path) -> Result<(), String> {
+    if public_path.exists() || private_path.exists() {
+        return Err("refusing to overwrite an existing key file".into());
+    }
+    let mut seed = [0u8; 32];
+    fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut seed))
+        .map_err(|e| format!("read /dev/urandom: {e}"))?;
+    let signing = SigningKey::from_bytes(&seed);
+    let public = signing.verifying_key().to_bytes();
+    write_secret(private_path, &hex(&seed))?;
+    fs::write(public_path, format!("{}\n", hex(&public)))
+        .map_err(|e| format!("write public key: {e}"))?;
+    Ok(())
+}
+
+fn write_secret(path: &Path, text: &str) -> Result<(), String> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(path)
+        .map_err(|e| format!("create key file: {e}"))?;
+    file.write_all(text.as_bytes())
+        .map_err(|e| format!("write key: {e}"))?;
+    file.write_all(b"\n")
+        .map_err(|e| format!("write key: {e}"))?;
+    Ok(())
+}
+
+pub fn sign_spec_file(private_hex: &str, spec: &[u8]) -> Result<[u8; 64], String> {
+    let seed = decode_hex_key(private_hex, 32).ok_or("private key must be 32 bytes of hex")?;
+    let seed =
+        <[u8; 32]>::try_from(seed.as_slice()).map_err(|_| "private key must be 32 bytes of hex")?;
+    Ok(sign_spec(&seed, spec).0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    const SEED: [u8; 32] = [7u8; 32];
+    const TOOLCHAIN: &str = "leanprover/lean4:v4.36.0";
+
+    fn entry(module: &str, constant: &str, statement: &str) -> SpecEntry {
+        SpecEntry {
+            module: module.into(),
+            constant: constant.into(),
+            statement_hash: statement_hash(statement),
+        }
+    }
+
+    #[test]
+    fn spec_roundtrip_and_rejects_empty() {
+        let entries = vec![entry("Clean", "Clean.target", "stmt")];
+        let bytes = render_spec(TOOLCHAIN, &entries);
+        let parsed = parse_spec(&bytes).unwrap();
+        assert_eq!(parsed.toolchain, TOOLCHAIN);
+        assert_eq!(parsed.entries, entries);
+        assert!(
+            parse_spec(b"proof-carrying-spec 1\ntoolchain leanprover/lean4:v4.36.0\n").is_err()
+        );
+        let mut flipped = bytes.clone();
+        let last = flipped.len() - 2;
+        flipped[last] ^= 1;
+        assert!(parse_spec(&flipped).is_err() || spec_hash(&flipped) != spec_hash(&bytes));
+    }
+
+    #[test]
+    fn spec_hash_covers_file_bytes() {
+        let entries = vec![entry("Clean", "Clean.target", "stmt")];
+        let bytes = render_spec(TOOLCHAIN, &entries);
+        let mut changed = bytes.clone();
+        changed[20] ^= 0x1;
+        assert_ne!(spec_hash(&bytes), spec_hash(&changed));
+    }
+
+    #[test]
+    fn ed25519_signature_rejects_wrong_key() {
+        let spec = render_spec(TOOLCHAIN, &[entry("Clean", "Clean.target", "stmt")]);
+        let (sig, pk) = sign_spec(&SEED, &spec);
+        assert!(verify_signature(&pk, &spec, &sig));
+        let (other_sig, _) = sign_spec(&[9u8; 32], &spec);
+        assert!(!verify_signature(&pk, &spec, &other_sig));
+        let mut tampered = spec.clone();
+        tampered.push(b'\n');
+        assert!(!verify_signature(&pk, &tampered, &sig));
+    }
+
+    #[test]
+    fn axiom_closure_rejects_native_and_sorry_without_a_source_scan() {
+        assert!(extra_axioms(&[
+            "propext".into(),
+            "Classical.choice".into(),
+            "Quot.sound".into()
+        ])
+        .is_empty());
+        assert_eq!(
+            extra_axioms(&["sorryAx".into()]),
+            vec!["sorryAx".to_string()]
+        );
+        let native = "_private.NativeDecide.0.NativeDecide.helper._native.native_decide.ax_1_1";
+        assert_eq!(extra_axioms(&[native.into()]), vec![native.to_string()]);
+        assert_eq!(
+            extra_axioms(&["Lean.ofReduceBool".into(), "propext".into()]),
+            vec!["Lean.ofReduceBool".to_string()]
+        );
+        assert_eq!(
+            extra_axioms(&["Lean.ofReduceNat".into()]),
+            vec!["Lean.ofReduceNat".to_string()]
+        );
+    }
+
+    fn scratch_project(name: &str, lean_name: &str, lean_body: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("pcg-test-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("lean-toolchain"), format!("{TOOLCHAIN}\n")).unwrap();
+        fs::write(dir.join(lean_name), lean_body).unwrap();
+        dir
+    }
+
+    fn write_exe(path: &Path, body: &str) {
+        fs::write(path, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    fn signed_input(project: &Path, statement: &str, lean_bin: PathBuf) -> AdmitInput {
+        let entries = vec![entry("Clean", "Clean.target", statement)];
+        let spec = render_spec(TOOLCHAIN, &entries);
+        let (sig, pk) = sign_spec(&SEED, &spec);
+        let mut input = AdmitInput::new(project.to_path_buf(), spec, sig.to_vec(), pk.to_vec());
+        input.lean_bin = Some(lean_bin);
+        input
+    }
+
+    #[test]
+    fn tampered_spec_is_bad_signature() {
+        let project = scratch_project("tamper", "Clean.lean", "-- unused\n");
+        let spec = render_spec(TOOLCHAIN, &[entry("Clean", "Clean.target", "stmt")]);
+        let (sig, pk) = sign_spec(&SEED, &spec);
+        let mut bad = spec.clone();
+        bad.push(b' ');
+        let session = AdmitSession::new(Duration::from_secs(2), 1).unwrap();
+        let decision = session.admit(AdmitInput::new(project, bad, sig.to_vec(), pk.to_vec()));
+        assert_eq!(decision.outcome, Outcome::Refuse);
+        assert_eq!(decision.reasons, vec!["bad_signature".to_string()]);
+        assert_eq!(decision.second_kernel, Some(SecondKernelStatus::NotReached));
+    }
+
+    #[test]
+    fn wrong_signature_is_bad_signature() {
+        let project = scratch_project("wrong-sig", "Clean.lean", "-- unused\n");
+        let spec = render_spec(TOOLCHAIN, &[entry("Clean", "Clean.target", "stmt")]);
+        let (sig, _) = sign_spec(&[3u8; 32], &spec);
+        let pk = sign_spec(&SEED, &spec).1;
+        let session = AdmitSession::new(Duration::from_secs(2), 1).unwrap();
+        let decision = session.admit(AdmitInput::new(project, spec, sig.to_vec(), pk.to_vec()));
+        assert_eq!(decision.reasons, vec!["bad_signature".to_string()]);
+        assert_ne!(decision.second_kernel.map(|s| s.as_str()), Some("passed"));
+    }
+
+    #[test]
+    fn malformed_public_key_is_bad_signature() {
+        let project = scratch_project("bad-key", "Clean.lean", "-- unused\n");
+        let spec = render_spec(TOOLCHAIN, &[entry("Clean", "Clean.target", "stmt")]);
+        let (sig, _) = sign_spec(&SEED, &spec);
+        let session = AdmitSession::new(Duration::from_secs(2), 1).unwrap();
+        let decision = session.admit(AdmitInput::new(project, spec, sig.to_vec(), vec![1, 2, 3]));
+        assert_eq!(decision.outcome, Outcome::Refuse);
+        assert_eq!(decision.reasons, vec!["bad_signature".to_string()]);
+    }
+
+    #[test]
+    fn toolchain_mismatch_refuses_before_lean() {
+        let project = scratch_project("tool", "Clean.lean", "-- unused\n");
+        let spec = render_spec(
+            "leanprover/lean4:v0.0.0",
+            &[entry("Clean", "Clean.target", "stmt")],
+        );
+        let (sig, pk) = sign_spec(&SEED, &spec);
+        let session = AdmitSession::new(Duration::from_millis(200), 1).unwrap();
+        let decision = session.admit(AdmitInput::new(project, spec, sig.to_vec(), pk.to_vec()));
+        assert_eq!(decision.outcome, Outcome::Refuse);
+        assert_eq!(decision.reasons, vec!["toolchain_mismatch".to_string()]);
+        assert_eq!(decision.second_kernel, Some(SecondKernelStatus::NotReached));
+    }
+
+    fn fake_lean_ok() -> String {
+        r#"#!/bin/sh
+out=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-o" ]; then
+    out="$a"
+  fi
+  prev="$a"
+done
+if [ -n "$out" ]; then
+  mkdir -p "$(dirname "$out")"
+  : > "$out"
+  exit 0
+fi
+printf '%s\n' 'PCG1' '{"theorem":"Clean.target","missing":false,"axioms":[],"statement":"stmt-v1"}' 'PCG_END'
+"#
+        .to_string()
+    }
+
+    #[test]
+    fn lean_timeout_is_no_verdict() {
+        let project = scratch_project(
+            "timeout",
+            "Clean.lean",
+            "namespace Clean\ntheorem target : True := trivial\nend Clean\n",
+        );
+        let bin_dir = project.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let lean = bin_dir.join("lean");
+        write_exe(&lean, "#!/bin/sh\nsleep 30\n");
+        let session = AdmitSession::new(Duration::from_millis(400), 1).unwrap();
+        let started = Instant::now();
+        let decision = session.admit(signed_input(&project, "stmt-v1", lean));
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "timeout hung: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            decision.outcome,
+            Outcome::NoVerdict(NoVerdictReason::Timeout)
+        );
+        assert_eq!(decision.reasons, vec!["no_verdict:timeout".to_string()]);
+        assert_ne!(decision.second_kernel.map(|s| s.as_str()), Some("passed"));
+        assert!(!decision.admitted());
+    }
+
+    #[test]
+    fn lean_crash_is_no_verdict() {
+        let project = scratch_project("crash", "Clean.lean", "-- x\n");
+        let lean = project.join("lean-bin");
+        write_exe(&lean, "#!/bin/sh\necho boom >&2\nexit 1\n");
+        let session = AdmitSession::new(Duration::from_secs(2), 1).unwrap();
+        let decision = session.admit(signed_input(&project, "stmt-v1", lean));
+        assert_eq!(decision.outcome, Outcome::NoVerdict(NoVerdictReason::Error));
+        assert_eq!(decision.reasons, vec!["no_verdict:error".to_string()]);
+        assert!(!decision.admitted());
+    }
+
+    #[test]
+    fn lean_malformed_output_is_no_verdict() {
+        let project = scratch_project("malformed", "Clean.lean", "-- x\n");
+        let lean = project.join("lean-bin");
+        write_exe(
+            &lean,
+            r#"#!/bin/sh
+out=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-o" ]; then out="$a"; fi
+  prev="$a"
+done
+if [ -n "$out" ]; then
+  mkdir -p "$(dirname "$out")"
+  : > "$out"
+  exit 0
+fi
+echo 'not a record'
+"#,
+        );
+        let session = AdmitSession::new(Duration::from_secs(2), 1).unwrap();
+        let decision = session.admit(signed_input(&project, "stmt-v1", lean));
+        assert_eq!(
+            decision.outcome,
+            Outcome::NoVerdict(NoVerdictReason::Malformed)
+        );
+        assert_eq!(decision.reasons, vec!["no_verdict:malformed".to_string()]);
+        assert_ne!(decision.second_kernel.map(|s| s.as_str()), Some("passed"));
+    }
+
+    #[test]
+    fn saturated_judge_is_no_verdict() {
+        let project = scratch_project("saturated", "Clean.lean", "-- x\n");
+        let lean = project.join("lean-bin");
+        write_exe(&lean, "#!/bin/sh\nsleep 30\n");
+        let live = Arc::new(AtomicUsize::new(1));
+        let session =
+            AdmitSession::with_shared_counter(Duration::from_secs(2), 1, Arc::clone(&live))
+                .unwrap();
+        let started = Instant::now();
+        let decision = session.admit(signed_input(&project, "stmt-v1", lean));
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert_eq!(
+            decision.outcome,
+            Outcome::NoVerdict(NoVerdictReason::Saturated)
+        );
+        assert_eq!(decision.reasons, vec!["no_verdict:saturated".to_string()]);
+        assert_eq!(live.load(Ordering::Acquire), 1);
+        assert!(!decision.admitted());
+    }
+
+    fn second_kernel_script(body: &str) -> (PathBuf, PathBuf) {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let project = scratch_project(
+            &format!("sk-{}", N.fetch_add(1, Ordering::Relaxed)),
+            "Clean.lean",
+            "namespace Clean\ntheorem target : True := trivial\nend Clean\n",
+        );
+        let lean = project.join("lean-bin");
+        write_exe(&lean, &fake_lean_ok());
+        let gate = project.join("gate.sh");
+        write_exe(&gate, body);
+        (project, lean)
+    }
+
+    #[test]
+    fn second_kernel_failed_rejects() {
+        let (project, lean) = second_kernel_script(
+            "#!/bin/sh\nprintf '%s\\n' '{\"status\":\"failed\",\"extra\":1}'\n",
+        );
+        let mut input = signed_input(&project, "stmt-v1", lean);
+        input.second_kernel = Some(project.join("gate.sh"));
+        let session = AdmitSession::new(Duration::from_secs(2), 1).unwrap();
+        let decision = session.admit(input);
+        assert_eq!(decision.outcome, Outcome::Refuse);
+        assert_eq!(decision.reasons, vec!["second_kernel:failed".to_string()]);
+        assert_eq!(decision.second_kernel.map(|s| s.as_str()), Some("failed"));
+        assert!(!decision.admitted());
+    }
+
+    #[test]
+    fn second_kernel_passed_is_logged_passed() {
+        let (project, lean) = second_kernel_script(
+            "#!/bin/sh\nprintf '%s\\n' '{\"status\":\"passed\",\"checker\":\"fixture\",\"note\":\"not dedukti\"}'\n",
+        );
+        let mut input = signed_input(&project, "stmt-v1", lean);
+        input.second_kernel = Some(project.join("gate.sh"));
+        let session = AdmitSession::new(Duration::from_secs(2), 1).unwrap();
+        let decision = session.admit(input);
+        assert!(decision.admitted());
+        assert_eq!(decision.second_kernel.map(|s| s.as_str()), Some("passed"));
+        assert_eq!(decision.reasons, vec!["admitted".to_string()]);
+    }
+
+    #[test]
+    fn second_kernel_not_reached_does_not_reject() {
+        let (project, lean) = second_kernel_script(
+            "#!/bin/sh\nprintf '%s\\n' '{\"status\":\"not_reached\",\"reason\":\"unsupported toolchain\"}'\n",
+        );
+        let mut input = signed_input(&project, "stmt-v1", lean);
+        input.second_kernel = Some(project.join("gate.sh"));
+        let session = AdmitSession::new(Duration::from_secs(2), 1).unwrap();
+        let decision = session.admit(input);
+        assert!(decision.admitted(), "{decision:?}");
+        assert_eq!(
+            decision.second_kernel.map(|s| s.as_str()),
+            Some("not_reached")
+        );
+        let bare = signed_input(&project, "stmt-v1", project.join("lean-bin"));
+        let again = AdmitSession::new(Duration::from_secs(2), 1)
+            .unwrap()
+            .admit(bare);
+        assert!(again.admitted());
+        assert_eq!(again.second_kernel.map(|s| s.as_str()), Some("not_reached"));
+    }
+
+    #[test]
+    fn second_kernel_unparsable_is_no_verdict_not_passed() {
+        let (project, lean) = second_kernel_script("#!/bin/sh\nprintf '%s\\n' '{\"foo\":1}'\n");
+        let mut input = signed_input(&project, "stmt-v1", lean);
+        input.second_kernel = Some(project.join("gate.sh"));
+        let session = AdmitSession::new(Duration::from_secs(2), 1).unwrap();
+        let decision = session.admit(input);
+        assert_eq!(
+            decision.outcome,
+            Outcome::NoVerdict(NoVerdictReason::Malformed)
+        );
+        assert_eq!(decision.reasons, vec!["no_verdict:malformed".to_string()]);
+        assert_ne!(decision.second_kernel.map(|s| s.as_str()), Some("passed"));
+        assert_ne!(
+            decision.second_kernel.map(|s| s.as_str()),
+            Some("not_reached")
+        );
+        assert!(!decision.admitted());
+    }
+
+    struct AlwaysNotReached;
+
+    impl SecondKernelParser for AlwaysNotReached {
+        fn parse(&self, _stdout: &str, _stderr: &str) -> Result<SecondKernelStatus, ()> {
+            Ok(SecondKernelStatus::NotReached)
+        }
+    }
+
+    #[test]
+    fn custom_parser_overrides_the_script() {
+        let (project, lean) =
+            second_kernel_script("#!/bin/sh\nprintf '%s\\n' '{\"status\":\"passed\"}'\n");
+        let mut input = signed_input(&project, "stmt-v1", lean);
+        input.second_kernel = Some(project.join("gate.sh"));
+        input.parser = Arc::new(AlwaysNotReached);
+        let decision = AdmitSession::new(Duration::from_secs(2), 1)
+            .unwrap()
+            .admit(input);
+        assert!(decision.admitted());
+        assert_eq!(
+            decision.second_kernel.map(|s| s.as_str()),
+            Some("not_reached")
+        );
+    }
+
+    #[test]
+    fn comment_token_is_advisory_and_not_an_axiom() {
+        let hits = advisory_tokens("-- sorry is not a proof, and admit is a word");
+        assert!(hits.contains(&"sorry"));
+        assert!(hits.contains(&"admit"));
+        assert!(!advisory_tokens("sorryAx native_decider").contains(&"sorry"));
+        assert!(advisory_tokens("by native_decide").contains(&"native_decide"));
+    }
+}

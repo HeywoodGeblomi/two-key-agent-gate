@@ -1,5 +1,7 @@
 target/
 *.key
+*.olean
+.lake/
 .venv/
 __pycache__/
 *.egg-info/
