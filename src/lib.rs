@@ -15,6 +15,7 @@ pub mod fragment_fuzzer;
 pub mod gate;
 pub mod json;
 pub mod log;
+pub mod olean_replay;
 pub mod policy;
 pub mod provenance;
 pub mod second_kernel;

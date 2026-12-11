@@ -778,10 +778,35 @@ human signed.
 Admission then elaborates the patch with the toolchain named in the signed
 spec. The project's own `lean-toolchain` must match that line. Sources are
 copied into a fresh directory; `.olean` files that came with the patch are
-not. A generated checker imports those modules with environment extensions
-left uninitialized and calls `Lean.collectAxioms` for each named constant.
-The closure may contain `propext`, `Classical.choice`, and `Quot.sound`.
-Any other constant refuses the patch. The logged reasons are
+not. There is no `lake` build. The compile step is `lean -o`. When the
+platform allows it, that compile runs with no network: `unshare -n` if that
+call succeeds, otherwise `unshare --user --map-root-user --net` if that call
+succeeds and the new namespace's `/proc/net/dev` lists `lo` and nothing else.
+`unshare -n` by itself is not permitted in some containers (`Operation not
+permitted`). The gate does not claim `unshare_net` in that case. If neither
+form works, the build uses the ambient network and the verdict field
+`build_network` is `ambient`. `build_network_loopback_only` is true only
+when the probe saw a namespace whose only interface was `lo`.
+
+After the `.olean` files are written, the gate hashes every `.olean` file in
+that directory and clears their write bits. It then runs `leanchecker
+--fresh` on each module named in the spec. `--fresh` loads that module from
+the `.olean` files and asks the kernel to accept every constant in the
+loaded environment, imports included. The pin is
+`leanprover/lean4@v4.36.0 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9`, recorded
+in `lean/olean-replay-pin.txt` and in the verdict field `olean_replay_pin`.
+The binary name in that toolchain is `leanchecker`. The separate
+`leanprover/lean4checker` repository is deprecated; this is the program that
+replaced it. The same paths are hashed again after replay. If they differ, the statement
+checker does not run and the patch is refused with `olean_replay:changed`.
+They are hashed once more after the statement checker. If they differ, that
+checker's result is discarded and the patch is refused the same way. Nothing
+between replay and the statement checker rebuilds the project or runs `lake`.
+
+The statement checker imports the modules with environment extensions left
+uninitialized and calls `Lean.collectAxioms` for each named constant. The
+closure may contain `propext`, `Classical.choice`, and `Quot.sound`. Any
+other constant refuses the patch. The logged reasons are
 `extra_axiom:<names>`, `statement_drift:<thm>`, and `missing_theorem:<thm>`.
 On Lean 4.36.0, `sorry` and `admit` appear as `sorryAx`. `native_decide`
 does not use `Lean.ofReduceBool` or `Lean.ofReduceNat` on that toolchain.
@@ -805,6 +830,24 @@ authenticates the log.
 
 What is not trusted: the agent, the patch text, a project lakefile, and
 oleans shipped with the patch.
+
+### Olean replay
+
+`olean_replay` is its own field. It is not `second_kernel`. The words are
+`passed`, `failed`, and `not_reached`. `failed` refuses the patch. A crash,
+a timeout, or output that is not a quiet success and not a kernel rejection
+is `no_verdict` (the patch is held) and `olean_replay` is null. That null is
+not `passed` and it is not `not_reached`. `not_reached` means replay did not
+run, because the patch was refused first or the build failed before replay.
+
+`passed` means `leanchecker --fresh` exited 0 and the `.olean` bytes after
+replay matched the bytes from before it. This re-checks with the same Lean
+kernel named in the signed spec. It is not an independent second kernel. A
+bug in that kernel is still a bug after replay.
+
+`olean_replay_source` is `toolchain` when that pinned binary ran. It is
+`override` when `--lean-bin` or `--replay-bin` selected another program.
+An override is not the pin.
 
 ### Optional second kernel
 
@@ -831,29 +874,53 @@ a theorem.
 ### What the tests show
 
 `cargo test` admits a clean `rfl` theorem and a `Classical.em` theorem
-whose closure is `propext`, `Classical.choice`, and `Quot.sound`. It
-refuses a direct `sorry`, a `sorry` in a helper lemma in another file,
+whose closure is `propext`, `Classical.choice`, and `Quot.sound`. On those
+admissions `olean_replay` is `passed` and `second_kernel` is `not_reached`.
+It refuses a direct `sorry`, a `sorry` in a helper lemma in another file,
 `admit`, `native_decide` in a private helper, a new `axiom`, a changed
 statement, a spec whose bytes no longer match the signature, and a
-signature from a different key. Timeout, crash, unreadable checker output,
-and a full judge-thread cap are `no_verdict`. With no second kernel
-configured, the log says `not_reached`. A fixture script that prints
-`failed` refuses a patch the Lean check accepted. A fixture script that
-prints `passed` is logged as `passed`. A script that reports an unsupported
-toolchain or unsupported imports is logged as `not_reached` and does not
-refuse a clean Lean check.
+signature from a different key. A direct `sorry` is refused for
+`extra_axiom:sorryAx` while `olean_replay` is `passed`: `sorryAx` is an
+axiom the kernel accepts, and the allowlist is what refuses it. Timeout,
+crash, unreadable checker output, and a full judge-thread cap are
+`no_verdict`. With no second kernel configured, the log says `not_reached`
+for `second_kernel`. A fixture script that prints `failed` refuses a patch
+the Lean check accepted. A fixture script that prints `passed` is logged as
+`passed`. A script that reports an unsupported toolchain or unsupported
+imports is logged as `not_reached` and does not refuse a clean Lean check.
+
+A fixture that inserts `Unchecked.bad : False := True.intro` through
+`Kernel.Environment.add` (no kernel check) still has a `trivial` proof of
+`True`. The statement checker reports that theorem with an empty axiom
+list. `leanchecker --fresh` rejects `Unchecked.bad`, and the gate refuses
+with `olean_replay:failed`. A replay program that exits 2 with text that is
+not a kernel rejection, or that sleeps past the timeout, is `no_verdict`
+and `olean_replay` is null. A replay program that rewrites an `.olean` and
+exits 0 is refused with `olean_replay:changed`.
 
 ### What this does not catch
 
 `@[implemented_by]` and `@[extern]` can make compiled code differ from the
-kernel proof the axiom closure sees. Elaboration runs the patch's
-metaprograms, so a patch can write files, including oleans, or spawn a
-process during the build. The check loads those oleans without running
-their initializers again, and it does not typecheck them a second time.
-The allowlist includes the standard classical axioms, so admission is not
-a claim that the theorem is constructive. The hash covers the elaborated
-type, not the proof: another proof of the same type is admitted when its
-closure stays inside the allowlist. `not_reached` is not a second check.
+kernel proof the axiom closure sees. Replay does not look at those
+attributes. Elaboration runs the patch's metaprograms before replay, so a
+patch can write files or spawn a process during the build. Replay reads the
+`.olean` files that are on disk after that build. It does not re-run the
+patch's elaborator. A process that changes an `.olean` and restores the
+same bytes before replay exits is not distinguished from one that did not
+write. The toolchain's own `.olean` files live outside the hashed build
+directory; replay trusts them. The allowlist includes the standard
+classical axioms, so admission is not a claim that the theorem is
+constructive. The hash covers the elaborated type, not the proof: another
+proof of the same type is admitted when its closure stays inside the
+allowlist and replay accepts the `.olean`. `not_reached` on either field is
+not a check. `olean_replay: passed` is not a second kernel.
+
+On this toolchain, `Kernel.Environment.replay` (what `--fresh` calls) has a
+reported gap: a mutual inductive whose stored `numParams` and `numIndices`
+were swapped can be accepted, and a later projection can prove `False`
+with no extra axioms (leanprover/lean4#16730). This gate does not close
+that hole. Later Lean commits remove the `.olean` modes of `leanchecker`;
+this pin stays on v4.36.0, which still has `--fresh`.
 
 ## Limits of value matching
 

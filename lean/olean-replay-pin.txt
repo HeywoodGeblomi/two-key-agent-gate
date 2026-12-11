@@ -1,0 +1,12 @@
+leanprover/lean4@v4.36.0 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9
+# Binary: leanchecker
+# Argv: --fresh <Module>
+# Toolchain: leanprover/lean4:v4.36.0
+# Commit: 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9
+# Repository: https://github.com/leanprover/lean4
+# The separate repository leanprover/lean4checker is deprecated. From Lean
+# v4.28.0 the same program ships in the toolchain as `leanchecker`. v4.36.0
+# still has `--fresh` (later commits remove the .olean modes). `--fresh`
+# replays every constant in the imported environment through the Lean kernel
+# from this commit. That kernel is the one that elaborated the patch. This
+# is not an independent second kernel.

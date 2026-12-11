@@ -28,18 +28,32 @@
 //! the judge-thread cap are the same `run_bounded` path the tool-call gate
 //! uses, so a full cap is [`NoVerdictReason::Saturated`] and does not spawn.
 //!
-//! An optional external checker may run after the Lean check would have
-//! admitted the patch. Its status is `passed`, `failed`, or `not_reached`.
-//! `not_reached` (no checker configured, or the checker reports that the
-//! module is outside its toolchain or imports) is logged as that word. It is
-//! not rewritten to `passed`. `failed` refuses the patch. A configured checker
-//! that crashes, times out, or prints something the parser cannot read is
-//! `no_verdict`, and the patch is held.
+//! After the build, `leanchecker --fresh` replays the `.olean` files with the
+//! Lean kernel from the pinned toolchain. The verdict field is `olean_replay`.
+//! It is separate from `second_kernel`. `failed` refuses the patch. A crash,
+//! a timeout, or output that is not a pass or a kernel rejection is
+//! `no_verdict`, and `olean_replay` is null. That null is not `passed`. The
+//! replay uses the same kernel that elaborated the patch. It is not a second
+//! kernel. The statement checker then reads those same `.olean` files. Their
+//! hash is taken before replay and again before and after the statement
+//! checker. A mismatch refuses the patch. No `lake` build runs in between.
+//!
+//! An optional external checker may run after the Lean check, including
+//! replay, would have admitted the patch. Its status is `passed`, `failed`,
+//! or `not_reached`. `not_reached` (no checker configured, or the checker
+//! reports that the module is outside its toolchain or imports) is logged as
+//! that word. It is not rewritten to `passed`. `failed` refuses the patch. A
+//! configured checker that crashes, times out, or prints something the parser
+//! cannot read is `no_verdict`, and the patch is held.
 
 use crate::crypto::{hex, sha256};
 use crate::failure;
 use crate::gate::{Decision, GateProduct, NoVerdictReason, Outcome};
 use crate::json::{self, Value};
+use crate::olean_replay::{
+    classify_replay, isolation, rehash_oleans, set_readonly, snapshot_oleans, wrap_command,
+    BuildNetwork, Isolation, OleanReplayStatus, ReplayClass, PIN as OLEAN_REPLAY_PIN,
+};
 use crate::second_kernel::{SecondKernelParser, SecondKernelStatus, TolerantSecondKernelParser};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use std::collections::BTreeSet;
@@ -92,12 +106,27 @@ pub struct CheckedTheorem {
 /// The admission decision. `second_kernel` is `Some` only when the status is
 /// one of the three words. `None` means a configured checker did not return a
 /// status (timeout, crash, or unreadable output). That is not `passed`.
+///
+/// `olean_replay` is a separate field with the same three words. `None` means
+/// replay was started and did not return a status. That is not `passed`.
+/// `not_reached` means replay did not run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdmitDecision {
     pub outcome: Outcome,
     pub reasons: Vec<String>,
     pub spec_hash: String,
     pub second_kernel: Option<SecondKernelStatus>,
+    pub olean_replay: Option<OleanReplayStatus>,
+    /// The `leanchecker` pin this binary was built to run. See
+    /// [`crate::olean_replay::PIN`].
+    pub olean_replay_pin: String,
+    /// `toolchain` when the pinned `leanchecker` is used. `override` when
+    /// `--lean-bin` or `--replay-bin` selects another program.
+    pub olean_replay_source: String,
+    /// How the build's network was set. `None` when no build was started.
+    pub build_network: Option<BuildNetwork>,
+    /// See [`Isolation::loopback_only`]. `None` when no build was started.
+    pub build_network_loopback_only: Option<bool>,
     pub advisory: Vec<String>,
     pub theorems: Vec<CheckedTheorem>,
 }
@@ -135,6 +164,29 @@ impl AdmitDecision {
                 Value::String(status.as_str().into()),
             )),
             None => kv.push(("second_kernel".into(), Value::Null)),
+        }
+        match self.olean_replay {
+            Some(status) => kv.push(("olean_replay".into(), Value::String(status.as_str().into()))),
+            None => kv.push(("olean_replay".into(), Value::Null)),
+        }
+        kv.push((
+            "olean_replay_pin".into(),
+            Value::String(self.olean_replay_pin.clone()),
+        ));
+        kv.push((
+            "olean_replay_source".into(),
+            Value::String(self.olean_replay_source.clone()),
+        ));
+        match self.build_network {
+            Some(network) => kv.push((
+                "build_network".into(),
+                Value::String(network.as_str().into()),
+            )),
+            None => kv.push(("build_network".into(), Value::Null)),
+        }
+        match self.build_network_loopback_only {
+            Some(yes) => kv.push(("build_network_loopback_only".into(), Value::Bool(yes))),
+            None => kv.push(("build_network_loopback_only".into(), Value::Null)),
         }
         Value::Object(kv)
     }
@@ -322,6 +374,8 @@ pub struct AdmitInput {
     pub public_key: Vec<u8>,
     pub lean_bin: Option<PathBuf>,
     pub elan_bin: Option<PathBuf>,
+    /// Replaces the pinned `leanchecker`. The verdict records `override`.
+    pub replay_bin: Option<PathBuf>,
     pub second_kernel: Option<PathBuf>,
     pub parser: Arc<dyn SecondKernelParser>,
 }
@@ -340,6 +394,7 @@ impl AdmitInput {
             public_key,
             lean_bin: None,
             elan_bin: None,
+            replay_bin: None,
             second_kernel: None,
             parser: Arc::new(TolerantSecondKernelParser),
         }
@@ -395,22 +450,61 @@ impl AdmitSession {
 
     pub fn admit(&self, input: AdmitInput) -> AdmitDecision {
         let digest = hex(&spec_hash(&input.spec));
+        let source = replay_source(&input);
         if !verify_signature(&input.public_key, &input.spec, &input.signature) {
-            return refuse(&digest, vec!["bad_signature".into()], None);
+            return refuse(
+                &digest,
+                vec!["bad_signature".into()],
+                None,
+                Some(OleanReplayStatus::NotReached),
+                source,
+                None,
+            );
         }
         let spec = match parse_spec(&input.spec) {
             Ok(spec) => spec,
-            Err(_) => return refuse(&digest, vec!["bad_spec".into()], None),
+            Err(_) => {
+                return refuse(
+                    &digest,
+                    vec!["bad_spec".into()],
+                    None,
+                    Some(OleanReplayStatus::NotReached),
+                    source,
+                    None,
+                )
+            }
         };
         if !input.project_dir.is_dir() {
-            return no_verdict(&digest, NoVerdictReason::Error);
+            return no_verdict(
+                &digest,
+                NoVerdictReason::Error,
+                Some(OleanReplayStatus::NotReached),
+                source,
+                None,
+            );
         }
         let project_toolchain = match read_toolchain(&input.project_dir) {
             Ok(text) => text,
-            Err(_) => return refuse(&digest, vec!["toolchain_mismatch".into()], None),
+            Err(_) => {
+                return refuse(
+                    &digest,
+                    vec!["toolchain_mismatch".into()],
+                    None,
+                    Some(OleanReplayStatus::NotReached),
+                    source,
+                    None,
+                )
+            }
         };
         if project_toolchain != spec.toolchain {
-            return refuse(&digest, vec!["toolchain_mismatch".into()], None);
+            return refuse(
+                &digest,
+                vec!["toolchain_mismatch".into()],
+                None,
+                Some(OleanReplayStatus::NotReached),
+                source,
+                None,
+            );
         }
         let boxed = Arc::new(Mutex::new(None));
         let boxed_worker = Arc::clone(&boxed);
@@ -430,12 +524,24 @@ impl AdmitSession {
         // Rebuild from the outcome `run_bounded` already classified. Do not
         // keep the spaced reason string that path uses for tool-call logs.
         match gate.outcome {
-            Outcome::NoVerdict(reason) => no_verdict(&digest, reason),
+            Outcome::NoVerdict(NoVerdictReason::Saturated) => no_verdict(
+                &digest,
+                NoVerdictReason::Saturated,
+                Some(OleanReplayStatus::NotReached),
+                source,
+                None,
+            ),
+            Outcome::NoVerdict(reason) => no_verdict(&digest, reason, None, source, None),
             other => AdmitDecision {
                 outcome: other,
                 reasons: vec![format!("no_verdict:{}", NoVerdictReason::Error.as_str())],
                 spec_hash: digest,
                 second_kernel: None,
+                olean_replay: None,
+                olean_replay_pin: OLEAN_REPLAY_PIN.to_string(),
+                olean_replay_source: source.to_string(),
+                build_network: None,
+                build_network_loopback_only: None,
                 advisory: Vec::new(),
                 theorems: Vec::new(),
             },
@@ -465,7 +571,13 @@ pub fn probe(
             .collect(),
     };
     if spec.entries.is_empty() {
-        return Err(no_verdict("probe", NoVerdictReason::Error));
+        return Err(no_verdict(
+            "probe",
+            NoVerdictReason::Error,
+            Some(OleanReplayStatus::NotReached),
+            "toolchain",
+            None,
+        ));
     }
     let input = AdmitInput {
         project_dir: project_dir.to_path_buf(),
@@ -474,6 +586,7 @@ pub fn probe(
         public_key: Vec::new(),
         lean_bin,
         elan_bin: None,
+        replay_bin: None,
         second_kernel: None,
         parser: Arc::new(TolerantSecondKernelParser),
     };
@@ -485,7 +598,7 @@ pub fn probe(
         &session.live,
         session.max_judge_threads,
         move || {
-            let result = elaborate(&input, &spec, timeout).map(|rows| {
+            let result = probe_rows(&input, &spec, timeout).map(|rows| {
                 rows.into_iter()
                     .zip(spec.entries.iter())
                     .map(|(row, entry)| CheckedTheorem {
@@ -499,7 +612,13 @@ pub fn probe(
             });
             let decision = match &result {
                 Ok(_) => allow_placeholder(),
-                Err(reason) => no_verdict("probe", *reason),
+                Err(reason) => no_verdict(
+                    "probe",
+                    *reason,
+                    Some(OleanReplayStatus::NotReached),
+                    replay_source(&input),
+                    None,
+                ),
             };
             *boxed_worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
             Ok(GateProduct::Decision(to_gate_decision(&decision)))
@@ -508,11 +627,37 @@ pub fn probe(
     let probed = boxed.lock().unwrap_or_else(|e| e.into_inner()).take();
     match probed {
         Some(Ok(theorems)) => Ok(theorems),
-        Some(Err(reason)) => Err(no_verdict("probe", reason)),
+        Some(Err(reason)) => Err(no_verdict(
+            "probe",
+            reason,
+            Some(OleanReplayStatus::NotReached),
+            "toolchain",
+            None,
+        )),
         None => Err(match gate.outcome {
-            Outcome::NoVerdict(reason) => no_verdict("probe", reason),
-            _ => no_verdict("probe", NoVerdictReason::Error),
+            Outcome::NoVerdict(reason) => no_verdict(
+                "probe",
+                reason,
+                Some(OleanReplayStatus::NotReached),
+                "toolchain",
+                None,
+            ),
+            _ => no_verdict(
+                "probe",
+                NoVerdictReason::Error,
+                Some(OleanReplayStatus::NotReached),
+                "toolchain",
+                None,
+            ),
         }),
+    }
+}
+
+fn replay_source(input: &AdmitInput) -> &'static str {
+    if input.replay_bin.is_some() || input.lean_bin.is_some() {
+        "override"
+    } else {
+        "toolchain"
     }
 }
 
@@ -522,6 +667,11 @@ fn allow_placeholder() -> AdmitDecision {
         reasons: vec!["admitted".into()],
         spec_hash: String::new(),
         second_kernel: Some(SecondKernelStatus::NotReached),
+        olean_replay: Some(OleanReplayStatus::NotReached),
+        olean_replay_pin: OLEAN_REPLAY_PIN.to_string(),
+        olean_replay_source: "toolchain".into(),
+        build_network: None,
+        build_network_loopback_only: None,
         advisory: Vec::new(),
         theorems: Vec::new(),
     }
@@ -531,23 +681,42 @@ fn refuse(
     spec_hash: &str,
     reasons: Vec<String>,
     second: Option<SecondKernelStatus>,
+    replay: Option<OleanReplayStatus>,
+    source: &str,
+    iso: Option<Isolation>,
 ) -> AdmitDecision {
     AdmitDecision {
         outcome: Outcome::Refuse,
         reasons,
         spec_hash: spec_hash.to_string(),
         second_kernel: Some(second.unwrap_or(SecondKernelStatus::NotReached)),
+        olean_replay: replay,
+        olean_replay_pin: OLEAN_REPLAY_PIN.to_string(),
+        olean_replay_source: source.to_string(),
+        build_network: iso.map(|iso| iso.network),
+        build_network_loopback_only: iso.map(|iso| iso.loopback_only),
         advisory: Vec::new(),
         theorems: Vec::new(),
     }
 }
 
-fn no_verdict(spec_hash: &str, reason: NoVerdictReason) -> AdmitDecision {
+fn no_verdict(
+    spec_hash: &str,
+    reason: NoVerdictReason,
+    replay: Option<OleanReplayStatus>,
+    source: &str,
+    iso: Option<Isolation>,
+) -> AdmitDecision {
     AdmitDecision {
         outcome: Outcome::NoVerdict(reason),
         reasons: vec![format!("no_verdict:{}", reason.as_str())],
         spec_hash: spec_hash.to_string(),
         second_kernel: None,
+        olean_replay: replay,
+        olean_replay_pin: OLEAN_REPLAY_PIN.to_string(),
+        olean_replay_source: source.to_string(),
+        build_network: iso.map(|iso| iso.network),
+        build_network_loopback_only: iso.map(|iso| iso.loopback_only),
         advisory: Vec::new(),
         theorems: Vec::new(),
     }
@@ -582,19 +751,47 @@ fn check_project(
 ) -> AdmitDecision {
     let started = Instant::now();
     let advisory = scan_advisory(&input.project_dir);
-    let elaborated = match elaborate(input, spec, timeout) {
+    let source = replay_source(input);
+    let elaborated = match elaborate(input, spec, timeout, true) {
+        Ok(out) => out,
+        Err(fail) => return fail_decision(digest, source, advisory, fail),
+    };
+    let iso = elaborated.iso;
+    let replay = elaborated.replay;
+    let rows = match elaborated.rows {
         Ok(rows) => rows,
         Err(reason) => {
-            let mut decision = no_verdict(digest, reason);
+            if replay == OleanReplayStatus::Failed {
+                let mut decision = refuse(
+                    digest,
+                    vec!["olean_replay:failed".into()],
+                    None,
+                    Some(OleanReplayStatus::Failed),
+                    source,
+                    Some(iso),
+                );
+                decision.advisory = advisory;
+                return decision;
+            }
+            let mut decision = no_verdict(digest, reason, Some(replay), source, Some(iso));
             decision.advisory = advisory;
             return decision;
         }
     };
     let mut reasons = Vec::new();
     let mut checked = Vec::new();
+    if replay == OleanReplayStatus::Failed {
+        reasons.push("olean_replay:failed".into());
+    }
     for entry in &spec.entries {
-        let Some(row) = elaborated.iter().find(|row| row.constant == entry.constant) else {
-            let mut decision = no_verdict(digest, NoVerdictReason::Malformed);
+        let Some(row) = rows.iter().find(|row| row.constant == entry.constant) else {
+            let mut decision = no_verdict(
+                digest,
+                NoVerdictReason::Malformed,
+                Some(replay),
+                source,
+                Some(iso),
+            );
             decision.advisory = advisory;
             return decision;
         };
@@ -617,14 +814,10 @@ fn check_project(
         });
     }
     if !reasons.is_empty() {
-        return AdmitDecision {
-            outcome: Outcome::Refuse,
-            reasons,
-            spec_hash: digest.to_string(),
-            second_kernel: Some(SecondKernelStatus::NotReached),
-            advisory,
-            theorems: checked,
-        };
+        let mut decision = refuse(digest, reasons, None, Some(replay), source, Some(iso));
+        decision.advisory = advisory;
+        decision.theorems = checked;
+        return decision;
     }
     let remaining = timeout.saturating_sub(started.elapsed());
     let second = match &input.second_kernel {
@@ -632,29 +825,69 @@ fn check_project(
         Some(path) => run_second_kernel(input, spec, digest, path, remaining),
     };
     match second {
-        SecondKernelOutcome::Status(SecondKernelStatus::Failed) => AdmitDecision {
-            outcome: Outcome::Refuse,
-            reasons: vec!["second_kernel:failed".into()],
-            spec_hash: digest.to_string(),
-            second_kernel: Some(SecondKernelStatus::Failed),
-            advisory,
-            theorems: checked,
-        },
+        SecondKernelOutcome::Status(SecondKernelStatus::Failed) => {
+            let mut decision = refuse(
+                digest,
+                vec!["second_kernel:failed".into()],
+                Some(SecondKernelStatus::Failed),
+                Some(replay),
+                source,
+                Some(iso),
+            );
+            decision.advisory = advisory;
+            decision.theorems = checked;
+            decision
+        }
         SecondKernelOutcome::Status(status) => AdmitDecision {
             outcome: Outcome::Allow,
             reasons: vec!["admitted".into()],
             spec_hash: digest.to_string(),
             second_kernel: Some(status),
+            olean_replay: Some(replay),
+            olean_replay_pin: OLEAN_REPLAY_PIN.to_string(),
+            olean_replay_source: source.to_string(),
+            build_network: Some(iso.network),
+            build_network_loopback_only: Some(iso.loopback_only),
             advisory,
             theorems: checked,
         },
         SecondKernelOutcome::NoVerdict(reason) => {
-            let mut decision = no_verdict(digest, reason);
+            let mut decision = no_verdict(digest, reason, Some(replay), source, Some(iso));
             decision.advisory = advisory;
             decision.theorems = checked;
             decision
         }
     }
+}
+
+fn fail_decision(
+    digest: &str,
+    source: &str,
+    advisory: Vec<String>,
+    fail: ElabFail,
+) -> AdmitDecision {
+    let mut decision = match fail {
+        ElabFail::BeforeReplay { reason, iso } => no_verdict(
+            digest,
+            reason,
+            Some(OleanReplayStatus::NotReached),
+            source,
+            Some(iso),
+        ),
+        ElabFail::ReplayNoStatus { reason, iso } => {
+            no_verdict(digest, reason, None, source, Some(iso))
+        }
+        ElabFail::Changed { iso } => refuse(
+            digest,
+            vec!["olean_replay:changed".into()],
+            None,
+            Some(OleanReplayStatus::Failed),
+            source,
+            Some(iso),
+        ),
+    };
+    decision.advisory = advisory;
+    decision
 }
 
 enum SecondKernelOutcome {
@@ -669,31 +902,83 @@ struct EnvRow {
     missing: bool,
 }
 
-fn elaborate(
+struct ElabOk {
+    rows: Result<Vec<EnvRow>, NoVerdictReason>,
+    replay: OleanReplayStatus,
+    iso: Isolation,
+}
+
+enum ElabFail {
+    BeforeReplay {
+        reason: NoVerdictReason,
+        iso: Isolation,
+    },
+    ReplayNoStatus {
+        reason: NoVerdictReason,
+        iso: Isolation,
+    },
+    Changed {
+        iso: Isolation,
+    },
+}
+
+fn probe_rows(
     input: &AdmitInput,
     spec: &Spec,
     timeout: Duration,
 ) -> Result<Vec<EnvRow>, NoVerdictReason> {
+    match elaborate(input, spec, timeout, false) {
+        Ok(out) => out.rows,
+        Err(ElabFail::BeforeReplay { reason, .. }) => Err(reason),
+        Err(ElabFail::ReplayNoStatus { reason, .. }) => Err(reason),
+        Err(ElabFail::Changed { .. }) => Err(NoVerdictReason::Error),
+    }
+}
+
+fn elaborate(
+    input: &AdmitInput,
+    spec: &Spec,
+    timeout: Duration,
+    do_replay: bool,
+) -> Result<ElabOk, ElabFail> {
+    let iso = isolation();
+    let started = Instant::now();
     let build = match stage_sources(&input.project_dir, spec) {
         Ok(path) => path,
-        Err(_) => return Err(NoVerdictReason::Error),
+        Err(()) => {
+            return Err(ElabFail::BeforeReplay {
+                reason: NoVerdictReason::Error,
+                iso,
+            })
+        }
     };
     let _cleanup = DirGuard(build.clone());
+    let lean = match resolve_lean(input, &spec.toolchain, &build) {
+        Ok(path) => path,
+        Err(reason) => return Err(ElabFail::BeforeReplay { reason, iso }),
+    };
     let order = match compile_order(&build, spec) {
         Ok(order) => order,
-        Err(_) => return Err(NoVerdictReason::Error),
-    };
-    let started = Instant::now();
-    for module in &order {
-        let left = timeout.saturating_sub(started.elapsed());
-        if left.is_zero() {
-            return Err(NoVerdictReason::Timeout);
+        Err(()) => {
+            return Err(ElabFail::BeforeReplay {
+                reason: NoVerdictReason::Error,
+                iso,
+            })
         }
+    };
+    for module in &order {
+        let left = match time_left(started, timeout) {
+            Ok(left) => left,
+            Err(reason) => return Err(ElabFail::BeforeReplay { reason, iso }),
+        };
         let rel = module_source(module);
         let olean = rel.with_extension("olean");
         if let Some(parent) = olean.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(build.join(parent)).map_err(|_| NoVerdictReason::Error)?;
+            if !parent.as_os_str().is_empty() && fs::create_dir_all(build.join(parent)).is_err() {
+                return Err(ElabFail::BeforeReplay {
+                    reason: NoVerdictReason::Error,
+                    iso,
+                });
             }
         }
         let args = vec![
@@ -701,41 +986,218 @@ fn elaborate(
             olean.to_string_lossy().into_owned(),
             rel.to_string_lossy().into_owned(),
         ];
-        match run_lean(input, &spec.toolchain, &build, &args, left)? {
-            RunResult::Timeout => return Err(NoVerdictReason::Timeout),
-            RunResult::Exit(_) => return Err(NoVerdictReason::Error),
-            RunResult::Ok(_) => {}
+        match run_tool(&lean, &build, &args, left, iso.network, None) {
+            Ok(RunResult::Ok(_)) => {}
+            Ok(RunResult::Timeout) => {
+                return Err(ElabFail::BeforeReplay {
+                    reason: NoVerdictReason::Timeout,
+                    iso,
+                })
+            }
+            Ok(RunResult::Exit(_)) => {
+                return Err(ElabFail::BeforeReplay {
+                    reason: NoVerdictReason::Error,
+                    iso,
+                })
+            }
+            Err(reason) => return Err(ElabFail::BeforeReplay { reason, iso }),
         }
     }
-    let left = timeout.saturating_sub(started.elapsed());
-    if left.is_zero() {
-        return Err(NoVerdictReason::Timeout);
+    let modules = spec_modules(spec);
+    let snap = if do_replay {
+        let snap = match snapshot_oleans(&build) {
+            Ok(snap) if !snap.paths.is_empty() => snap,
+            _ => {
+                return Err(ElabFail::BeforeReplay {
+                    reason: NoVerdictReason::Error,
+                    iso,
+                })
+            }
+        };
+        if set_readonly(&snap.paths).is_err() {
+            return Err(ElabFail::BeforeReplay {
+                reason: NoVerdictReason::Error,
+                iso,
+            });
+        }
+        Some(snap)
+    } else {
+        None
+    };
+    let replay = if let Some(snap) = &snap {
+        let replay_bin = match resolve_replay(input, &lean) {
+            Ok(path) => path,
+            Err(reason) => return Err(ElabFail::ReplayNoStatus { reason, iso }),
+        };
+        match replay_modules(
+            &replay_bin,
+            &lean,
+            &build,
+            &modules,
+            snap,
+            started,
+            timeout,
+            iso,
+        )? {
+            ReplayStop::Failed => OleanReplayStatus::Failed,
+            ReplayStop::Passed => OleanReplayStatus::Passed,
+        }
+    } else {
+        OleanReplayStatus::NotReached
+    };
+    let checked = run_statement_checker(spec, &lean, &build, &modules, started, timeout, iso);
+    if let Some(snap) = &snap {
+        if oleans_differ(&build, snap) {
+            return Err(ElabFail::Changed { iso });
+        }
     }
+    match checked {
+        Ok(rows) => Ok(ElabOk {
+            rows: Ok(rows),
+            replay,
+            iso,
+        }),
+        Err(reason) if do_replay => Ok(ElabOk {
+            rows: Err(reason),
+            replay,
+            iso,
+        }),
+        Err(reason) => Err(ElabFail::BeforeReplay { reason, iso }),
+    }
+}
+
+enum ReplayStop {
+    Passed,
+    Failed,
+}
+
+fn replay_modules(
+    replay_bin: &Path,
+    lean: &Path,
+    build: &Path,
+    modules: &[String],
+    snap: &crate::olean_replay::OleanSnapshot,
+    started: Instant,
+    timeout: Duration,
+    iso: Isolation,
+) -> Result<ReplayStop, ElabFail> {
+    if modules.is_empty() {
+        return Err(ElabFail::ReplayNoStatus {
+            reason: NoVerdictReason::Error,
+            iso,
+        });
+    }
+    let mut failed = false;
+    for module in modules {
+        let left = match time_left(started, timeout) {
+            Ok(left) => left,
+            Err(reason) => return Err(ElabFail::ReplayNoStatus { reason, iso }),
+        };
+        let args = vec!["--fresh".into(), module.clone()];
+        let ran = run_tool(replay_bin, build, &args, left, iso.network, lean.parent());
+        if oleans_differ(build, snap) {
+            return Err(ElabFail::Changed { iso });
+        }
+        let class = match ran {
+            Err(reason) => return Err(ElabFail::ReplayNoStatus { reason, iso }),
+            Ok(RunResult::Timeout) => {
+                return Err(ElabFail::ReplayNoStatus {
+                    reason: NoVerdictReason::Timeout,
+                    iso,
+                })
+            }
+            Ok(RunResult::Ok(captured)) => {
+                classify_replay(true, &captured.stdout, &captured.stderr)
+            }
+            Ok(RunResult::Exit(captured)) => {
+                classify_replay(false, &captured.stdout, &captured.stderr)
+            }
+        };
+        match class {
+            ReplayClass::Passed => {}
+            ReplayClass::Failed => {
+                failed = true;
+                break;
+            }
+            ReplayClass::Setup => {
+                return Err(ElabFail::ReplayNoStatus {
+                    reason: NoVerdictReason::Error,
+                    iso,
+                })
+            }
+            ReplayClass::Unreadable => {
+                return Err(ElabFail::ReplayNoStatus {
+                    reason: NoVerdictReason::Malformed,
+                    iso,
+                })
+            }
+        }
+    }
+    if failed {
+        Ok(ReplayStop::Failed)
+    } else {
+        Ok(ReplayStop::Passed)
+    }
+}
+
+fn oleans_differ(build: &Path, snap: &crate::olean_replay::OleanSnapshot) -> bool {
+    match rehash_oleans(build, &snap.paths) {
+        Ok(hash) => hash != snap.hash,
+        Err(()) => true,
+    }
+}
+
+/// True when a fresh snapshot of the build directory does not match the
+/// snapshot taken before replay. Used after the statement checker, which does
+/// not receive the pre-replay path list: any new or rewritten `.olean` under
+/// the build directory counts.
+fn run_statement_checker(
+    spec: &Spec,
+    lean: &Path,
+    build: &Path,
+    modules: &[String],
+    started: Instant,
+    timeout: Duration,
+    iso: Isolation,
+) -> Result<Vec<EnvRow>, NoVerdictReason> {
+    let left = time_left(started, timeout)?;
     let checker = build.join("pcg_check.lean");
     fs::write(&checker, CHECKER_SRC).map_err(|_| NoVerdictReason::Error)?;
-    let mut modules = Vec::new();
-    for entry in &spec.entries {
-        if !modules.contains(&entry.module) {
-            modules.push(entry.module.clone());
-        }
-    }
     let mut args = vec![
         "--run".into(),
         checker.to_string_lossy().into_owned(),
         "--".into(),
         build.to_string_lossy().into_owned(),
     ];
-    args.extend(modules);
+    args.extend(modules.iter().cloned());
     args.push("--".into());
     for entry in &spec.entries {
         args.push(entry.constant.clone());
     }
-    let output = match run_lean(input, &spec.toolchain, &build, &args, left)? {
-        RunResult::Timeout => return Err(NoVerdictReason::Timeout),
-        RunResult::Exit(_) => return Err(NoVerdictReason::Error),
-        RunResult::Ok(captured) => captured.stdout,
-    };
-    parse_checker_output(&output, spec)
+    match run_tool(lean, build, &args, left, iso.network, None)? {
+        RunResult::Timeout => Err(NoVerdictReason::Timeout),
+        RunResult::Exit(_) => Err(NoVerdictReason::Error),
+        RunResult::Ok(captured) => parse_checker_output(&captured.stdout, spec),
+    }
+}
+
+fn time_left(started: Instant, timeout: Duration) -> Result<Duration, NoVerdictReason> {
+    let left = timeout.saturating_sub(started.elapsed());
+    if left.is_zero() {
+        Err(NoVerdictReason::Timeout)
+    } else {
+        Ok(left)
+    }
+}
+
+fn spec_modules(spec: &Spec) -> Vec<String> {
+    let mut modules = Vec::new();
+    for entry in &spec.entries {
+        if !modules.contains(&entry.module) {
+            modules.push(entry.module.clone());
+        }
+    }
+    modules
 }
 
 fn parse_checker_output(stdout: &str, spec: &Spec) -> Result<Vec<EnvRow>, NoVerdictReason> {
@@ -962,29 +1424,79 @@ enum RunResult {
     Timeout,
 }
 
-fn run_lean(
+fn resolve_lean(
     input: &AdmitInput,
     toolchain: &str,
     build: &Path,
+) -> Result<PathBuf, NoVerdictReason> {
+    if let Some(bin) = &input.lean_bin {
+        return Ok(bin.clone());
+    }
+    let elan = input
+        .elan_bin
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("elan"));
+    let install = Command::new(&elan)
+        .args(["toolchain", "install", toolchain])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|_| NoVerdictReason::Error)?;
+    if !install.success() {
+        return Err(NoVerdictReason::Error);
+    }
+    let which = Command::new(&elan)
+        .args(["which", "lean"])
+        .current_dir(build)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|_| NoVerdictReason::Error)?;
+    if !which.status.success() {
+        return Err(NoVerdictReason::Error);
+    }
+    let text = String::from_utf8_lossy(&which.stdout);
+    text.lines()
+        .map(str::trim)
+        .find(|line| Path::new(line).is_absolute() && Path::new(line).is_file())
+        .map(PathBuf::from)
+        .ok_or(NoVerdictReason::Error)
+}
+
+fn resolve_replay(input: &AdmitInput, lean: &Path) -> Result<PathBuf, NoVerdictReason> {
+    if let Some(bin) = &input.replay_bin {
+        return Ok(bin.clone());
+    }
+    let path = lean.with_file_name("leanchecker");
+    if path.is_file() {
+        Ok(path)
+    } else {
+        Err(NoVerdictReason::Error)
+    }
+}
+
+fn run_tool(
+    bin: &Path,
+    build: &Path,
     args: &[String],
     timeout: Duration,
+    network: BuildNetwork,
+    path_prefix: Option<&Path>,
 ) -> Result<RunResult, NoVerdictReason> {
-    let mut cmd = if let Some(bin) = &input.lean_bin {
-        let mut cmd = Command::new(bin);
-        cmd.args(args);
-        cmd
-    } else {
-        let elan = input
-            .elan_bin
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("elan"));
-        let mut cmd = Command::new(elan);
-        cmd.arg("run").arg("--install").arg(toolchain).arg("lean");
-        cmd.args(args);
-        cmd
-    };
+    let mut cmd = wrap_command(bin, network);
+    cmd.args(args);
     cmd.current_dir(build);
     cmd.env("LEAN_PATH", build);
+    if let Some(prefix) = path_prefix {
+        let mut path = std::ffi::OsString::from(prefix);
+        path.push(":");
+        if let Some(old) = std::env::var_os("PATH") {
+            path.push(old);
+        }
+        cmd.env("PATH", path);
+    }
     cmd.stdin(Stdio::null());
     match spawn_wait(&mut cmd, timeout) {
         Ok(result) => Ok(result),
@@ -1426,6 +1938,11 @@ printf '%s\n' 'PCG1' '{"theorem":"Clean.target","missing":false,"axioms":[],"sta
         );
         assert_eq!(decision.reasons, vec!["no_verdict:timeout".to_string()]);
         assert_ne!(decision.second_kernel.map(|s| s.as_str()), Some("passed"));
+        // The outer bound and the compiler bound share one timeout, so the
+        // worker may be dropped before it records `not_reached`. Either value
+        // is a hold. Neither is `passed`.
+        assert_ne!(decision.olean_replay.map(|s| s.as_str()), Some("passed"));
+        assert_ne!(decision.olean_replay.map(|s| s.as_str()), Some("failed"));
         assert!(!decision.admitted());
     }
 
@@ -1438,6 +1955,10 @@ printf '%s\n' 'PCG1' '{"theorem":"Clean.target","missing":false,"axioms":[],"sta
         let decision = session.admit(signed_input(&project, "stmt-v1", lean));
         assert_eq!(decision.outcome, Outcome::NoVerdict(NoVerdictReason::Error));
         assert_eq!(decision.reasons, vec!["no_verdict:error".to_string()]);
+        assert_eq!(
+            decision.olean_replay.map(|s| s.as_str()),
+            Some("not_reached")
+        );
         assert!(!decision.admitted());
     }
 
@@ -1462,6 +1983,7 @@ fi
 echo 'not a record'
 "#,
         );
+        write_passing_replay(&lean);
         let session = AdmitSession::new(Duration::from_secs(2), 1).unwrap();
         let decision = session.admit(signed_input(&project, "stmt-v1", lean));
         assert_eq!(
@@ -1470,6 +1992,8 @@ echo 'not a record'
         );
         assert_eq!(decision.reasons, vec!["no_verdict:malformed".to_string()]);
         assert_ne!(decision.second_kernel.map(|s| s.as_str()), Some("passed"));
+        assert_eq!(decision.olean_replay.map(|s| s.as_str()), Some("passed"));
+        assert_ne!(decision.olean_replay.map(|s| s.as_str()), Some("failed"));
     }
 
     #[test]
@@ -1502,9 +2026,17 @@ echo 'not a record'
         );
         let lean = project.join("lean-bin");
         write_exe(&lean, &fake_lean_ok());
+        write_passing_replay(&lean);
         let gate = project.join("gate.sh");
         write_exe(&gate, body);
         (project, lean)
+    }
+
+    fn write_passing_replay(lean_bin: &Path) {
+        write_exe(
+            &lean_bin.with_file_name("leanchecker"),
+            "#!/bin/sh\nexit 0\n",
+        );
     }
 
     #[test]
@@ -1519,6 +2051,11 @@ echo 'not a record'
         assert_eq!(decision.outcome, Outcome::Refuse);
         assert_eq!(decision.reasons, vec!["second_kernel:failed".to_string()]);
         assert_eq!(decision.second_kernel.map(|s| s.as_str()), Some("failed"));
+        assert_eq!(decision.olean_replay.map(|s| s.as_str()), Some("passed"));
+        assert_ne!(
+            decision.olean_replay.map(|s| s.as_str()),
+            decision.second_kernel.map(|s| s.as_str())
+        );
         assert!(!decision.admitted());
     }
 
@@ -1533,7 +2070,9 @@ echo 'not a record'
         let decision = session.admit(input);
         assert!(decision.admitted());
         assert_eq!(decision.second_kernel.map(|s| s.as_str()), Some("passed"));
+        assert_eq!(decision.olean_replay.map(|s| s.as_str()), Some("passed"));
         assert_eq!(decision.reasons, vec!["admitted".to_string()]);
+        assert_eq!(decision.olean_replay_source, "override");
     }
 
     #[test]
@@ -1610,5 +2149,69 @@ echo 'not a record'
         assert!(hits.contains(&"admit"));
         assert!(!advisory_tokens("sorryAx native_decider").contains(&"sorry"));
         assert!(advisory_tokens("by native_decide").contains(&"native_decide"));
+    }
+
+    fn replay_project(name: &str, replay_body: &str) -> (PathBuf, PathBuf) {
+        let project = scratch_project(
+            name,
+            "Clean.lean",
+            "namespace Clean\ntheorem target : True := trivial\nend Clean\n",
+        );
+        let lean = project.join("lean-bin");
+        write_exe(&lean, &fake_lean_ok());
+        write_exe(&lean.with_file_name("leanchecker"), replay_body);
+        (project, lean)
+    }
+
+    #[test]
+    fn replay_crash_is_no_verdict_not_passed() {
+        let (project, lean) = replay_project("replay-crash", "#!/bin/sh\necho boom >&2\nexit 2\n");
+        let session = AdmitSession::new(Duration::from_secs(2), 1).unwrap();
+        let decision = session.admit(signed_input(&project, "stmt-v1", lean));
+        assert_eq!(
+            decision.outcome,
+            Outcome::NoVerdict(NoVerdictReason::Malformed)
+        );
+        assert!(decision.olean_replay.is_none(), "{decision:?}");
+        assert_ne!(decision.olean_replay.map(|s| s.as_str()), Some("passed"));
+        assert_ne!(
+            decision.olean_replay.map(|s| s.as_str()),
+            Some("not_reached")
+        );
+        assert!(!decision.admitted());
+    }
+
+    #[test]
+    fn replay_timeout_is_no_verdict_not_passed() {
+        let (project, lean) = replay_project("replay-timeout", "#!/bin/sh\nsleep 30\n");
+        let session = AdmitSession::new(Duration::from_millis(500), 1).unwrap();
+        let started = Instant::now();
+        let decision = session.admit(signed_input(&project, "stmt-v1", lean));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(
+            decision.outcome,
+            Outcome::NoVerdict(NoVerdictReason::Timeout)
+        );
+        assert!(decision.olean_replay.is_none(), "{decision:?}");
+        assert_ne!(decision.olean_replay.map(|s| s.as_str()), Some("passed"));
+        assert!(!decision.admitted());
+    }
+
+    #[test]
+    fn olean_changed_after_replay_is_refused() {
+        let (project, lean) = replay_project(
+            "replay-changed",
+            "#!/bin/sh\nchmod u+w Clean.olean\nprintf x >> Clean.olean\nexit 0\n",
+        );
+        let session = AdmitSession::new(Duration::from_secs(2), 1).unwrap();
+        let decision = session.admit(signed_input(&project, "stmt-v1", lean));
+        assert_eq!(decision.outcome, Outcome::Refuse, "{decision:?}");
+        assert_eq!(decision.reasons, vec!["olean_replay:changed".to_string()]);
+        assert_eq!(decision.olean_replay.map(|s| s.as_str()), Some("failed"));
+        assert_eq!(
+            decision.second_kernel.map(|s| s.as_str()),
+            Some("not_reached")
+        );
+        assert!(!decision.admitted());
     }
 }

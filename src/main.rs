@@ -35,8 +35,10 @@
 //!       Print statement hashes and axiom closures. Does not admit.
 //!   two-key-gate admit --project DIR --spec SPEC --signature SIG --public-key PUB
 //!       [--timeout-ms N] [--max-judge-threads N] [--log L] [--key-file K]
-//!       [--lean-bin PATH] [--elan-bin PATH] [--second-kernel PATH]
+//!       [--lean-bin PATH] [--elan-bin PATH] [--replay-bin PATH] [--second-kernel PATH]
 //!       Admit a Lean patch, or hold it. Exit 0 admits, 1 refuses, 3 is no verdict.
+//!       `--replay-bin` replaces the pinned `leanchecker`. The verdict then says
+//!       `olean_replay_source` is `override`.
 //!
 //! Key file: 64+ hex chars (32+ bytes). Without --key-file, eval uses a fresh
 //! random key from /dev/urandom, so tokens are valid only for that process.
@@ -521,6 +523,9 @@ fn cmd_admit(args: &[String]) {
     }
     if let Some(bin) = arg_value(args, "--elan-bin") {
         input.elan_bin = Some(std::path::PathBuf::from(bin));
+    }
+    if let Some(bin) = arg_value(args, "--replay-bin") {
+        input.replay_bin = Some(std::path::PathBuf::from(bin));
     }
     if let Some(bin) = arg_value(args, "--second-kernel") {
         input.second_kernel = Some(std::path::PathBuf::from(bin));
