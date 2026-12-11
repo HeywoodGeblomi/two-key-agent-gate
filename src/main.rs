@@ -462,6 +462,10 @@ fn cmd_probe(args: &[String]) {
                                 Value::String(row.statement_hash.clone()),
                             ),
                             (
+                                "definition_hash".into(),
+                                Value::String(row.definition_hash.clone()),
+                            ),
+                            (
                                 "axioms".into(),
                                 Value::Array(
                                     row.axioms.iter().cloned().map(Value::String).collect(),

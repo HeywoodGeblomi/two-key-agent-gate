@@ -6,9 +6,10 @@
 //! HMAC key used for the decision log is a different key and is not consulted
 //! here.
 //!
-//! The spec names a toolchain and, for each theorem, the module to import and
-//! the SHA-256 of the elaborated statement. The statement hash is computed in
-//! this process over the canonical `Expr` text printed by `lean/pcg_check.lean`.
+//! The spec names a toolchain and, for each theorem, the module to import, the
+//! SHA-256 of the elaborated statement, and the SHA-256 of the definition
+//! binding of every constant reachable from that type. The hashes are computed
+//! in this process over the canonical text printed by `lean/pcg_check.lean`.
 //! That text is a full fold of the kernel type, so a change to a binder, a
 //! universe level, an implicit argument, or metadata changes the hash. A
 //! pretty-printer would not. Lean's `Expr.hash` is not used: it is 64 bits
@@ -72,17 +73,21 @@ use std::time::{Duration, Instant};
 /// refuses the patch.
 pub const ALLOWED_AXIOMS: &[&str] = &["Classical.choice", "Quot.sound", "propext"];
 
-const SPEC_MAGIC: &str = "proof-carrying-spec 1";
+const SPEC_MAGIC: &str = "proof-carrying-spec 2";
+const SPEC_MAGIC_V1: &str = "proof-carrying-spec 1";
 const CHECKER_SRC: &str = include_str!("../lean/pcg_check.lean");
 const MAX_LEAN_OUT: usize = 16 * 1024 * 1024;
 
 /// One line of a spec: import `module`, look up `constant`, expect this
-/// statement hash.
+/// statement hash and this definition-binding hash.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpecEntry {
     pub module: String,
     pub constant: String,
     pub statement_hash: String,
+    /// SHA-256 of the canonical binding of every constant reachable from the
+    /// theorem's type. Version 2 of the spec. Not the proof.
+    pub definition_hash: String,
 }
 
 /// A parsed spec. The hash the human signs is over the file bytes, not over
@@ -99,6 +104,7 @@ pub struct CheckedTheorem {
     pub module: String,
     pub constant: String,
     pub statement_hash: String,
+    pub definition_hash: String,
     pub axioms: Vec<String>,
     pub missing: bool,
 }
@@ -205,6 +211,10 @@ impl CheckedTheorem {
                 "statement_hash".into(),
                 Value::String(self.statement_hash.clone()),
             ),
+            (
+                "definition_hash".into(),
+                Value::String(self.definition_hash.clone()),
+            ),
             ("axioms".into(), strings(&self.axioms)),
             ("missing".into(), Value::Bool(self.missing)),
         ])
@@ -253,6 +263,8 @@ pub fn render_spec(toolchain: &str, entries: &[SpecEntry]) -> Vec<u8> {
         out.push_str(&entry.constant);
         out.push(' ');
         out.push_str(&entry.statement_hash);
+        out.push(' ');
+        out.push_str(&entry.definition_hash);
         out.push('\n');
     }
     out.into_bytes()
@@ -267,6 +279,9 @@ pub fn parse_spec(bytes: &[u8]) -> Result<Spec, String> {
     }
     let mut lines = text.lines();
     let magic = lines.next().ok_or("spec is empty")?;
+    if magic == SPEC_MAGIC_V1 {
+        return Err("spec version 1 is rejected".into());
+    }
     if magic != SPEC_MAGIC {
         return Err("spec magic mismatch".into());
     }
@@ -286,19 +301,23 @@ pub fn parse_spec(bytes: &[u8]) -> Result<Spec, String> {
         let mut parts = line.split(' ');
         let module = parts.next().ok_or("spec entry is missing a module")?;
         let constant = parts.next().ok_or("spec entry is missing a constant")?;
-        let hash = parts.next().ok_or("spec entry is missing a hash")?;
+        let hash = parts
+            .next()
+            .ok_or("spec entry is missing a statement hash")?;
+        let definition = parts
+            .next()
+            .ok_or("spec entry is missing a definition hash")?;
         if parts.next().is_some() {
             return Err("spec entry has extra fields".into());
         }
         if !is_lean_token(module) || !is_lean_token(constant) {
             return Err("spec name is not a lean token".into());
         }
-        if hash.len() != 64
-            || !hash
-                .chars()
-                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-        {
+        if !is_hex64(hash) {
             return Err("statement hash must be 64 lowercase hex digits".into());
+        }
+        if !is_hex64(definition) {
+            return Err("definition hash must be 64 lowercase hex digits".into());
         }
         if !seen.insert(constant.to_string()) {
             return Err(format!("duplicate constant {constant}"));
@@ -307,6 +326,7 @@ pub fn parse_spec(bytes: &[u8]) -> Result<Spec, String> {
             module: module.to_string(),
             constant: constant.to_string(),
             statement_hash: hash.to_string(),
+            definition_hash: definition.to_string(),
         });
     }
     if entries.is_empty() {
@@ -316,6 +336,13 @@ pub fn parse_spec(bytes: &[u8]) -> Result<Spec, String> {
         toolchain: toolchain.to_string(),
         entries,
     })
+}
+
+fn is_hex64(token: &str) -> bool {
+    token.len() == 64
+        && token
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
 }
 
 fn is_lean_token(token: &str) -> bool {
@@ -567,6 +594,7 @@ pub fn probe(
                 module: module.clone(),
                 constant: constant.clone(),
                 statement_hash: "0".repeat(64),
+                definition_hash: "0".repeat(64),
             })
             .collect(),
     };
@@ -605,6 +633,7 @@ pub fn probe(
                         module: entry.module.clone(),
                         constant: row.constant,
                         statement_hash: row.statement_hash,
+                        definition_hash: row.definition_hash,
                         axioms: row.axioms,
                         missing: row.missing,
                     })
@@ -799,16 +828,25 @@ fn check_project(
             reasons.push(format!("missing_theorem:{}", entry.constant));
         } else if row.statement_hash != entry.statement_hash {
             reasons.push(format!("statement_drift:{}", entry.constant));
+        } else if row.definition_hash != entry.definition_hash {
+            reasons.push(format!("definition_drift:{}", entry.constant));
         } else {
             let extra = extra_axioms(&row.axioms);
             if !extra.is_empty() {
                 reasons.push(format!("extra_axiom:{}", extra.join(",")));
             }
         }
+        for name in &row.compiled_overrides {
+            let reason = format!("compiled_override:{name}");
+            if !reasons.contains(&reason) {
+                reasons.push(reason);
+            }
+        }
         checked.push(CheckedTheorem {
             module: entry.module.clone(),
             constant: entry.constant.clone(),
             statement_hash: row.statement_hash.clone(),
+            definition_hash: row.definition_hash.clone(),
             axioms: row.axioms.clone(),
             missing: row.missing,
         });
@@ -898,7 +936,9 @@ enum SecondKernelOutcome {
 struct EnvRow {
     constant: String,
     statement_hash: String,
+    definition_hash: String,
     axioms: Vec<String>,
+    compiled_overrides: Vec<String>,
     missing: bool,
 }
 
@@ -1239,6 +1279,10 @@ fn parse_checker_output(stdout: &str, spec: &Spec) -> Result<Vec<EnvRow>, NoVerd
             .get("statement")
             .and_then(|v| v.as_str())
             .ok_or(NoVerdictReason::Malformed)?;
+        let definitions = value
+            .get("definitions")
+            .and_then(|v| v.as_str())
+            .ok_or(NoVerdictReason::Malformed)?;
         let axioms_v = value
             .get("axioms")
             .and_then(|v| v.as_array())
@@ -1247,7 +1291,15 @@ fn parse_checker_output(stdout: &str, spec: &Spec) -> Result<Vec<EnvRow>, NoVerd
         for item in axioms_v {
             axioms.push(item.as_str().ok_or(NoVerdictReason::Malformed)?.to_string());
         }
-        if missing && (!axioms.is_empty() || !statement.is_empty()) {
+        let overrides_v = value
+            .get("compiled_overrides")
+            .and_then(|v| v.as_array())
+            .ok_or(NoVerdictReason::Malformed)?;
+        let mut compiled_overrides = Vec::new();
+        for item in overrides_v {
+            compiled_overrides.push(item.as_str().ok_or(NoVerdictReason::Malformed)?.to_string());
+        }
+        if missing && (!axioms.is_empty() || !statement.is_empty() || !definitions.is_empty()) {
             return Err(NoVerdictReason::Malformed);
         }
         rows.push(EnvRow {
@@ -1257,7 +1309,13 @@ fn parse_checker_output(stdout: &str, spec: &Spec) -> Result<Vec<EnvRow>, NoVerd
             } else {
                 statement_hash(statement)
             },
+            definition_hash: if missing {
+                String::new()
+            } else {
+                statement_hash(definitions)
+            },
             axioms,
+            compiled_overrides,
             missing,
         });
     }
@@ -1750,6 +1808,7 @@ mod tests {
             module: module.into(),
             constant: constant.into(),
             statement_hash: statement_hash(statement),
+            definition_hash: statement_hash(""),
         }
     }
 
@@ -1761,8 +1820,11 @@ mod tests {
         assert_eq!(parsed.toolchain, TOOLCHAIN);
         assert_eq!(parsed.entries, entries);
         assert!(
-            parse_spec(b"proof-carrying-spec 1\ntoolchain leanprover/lean4:v4.36.0\n").is_err()
+            parse_spec(b"proof-carrying-spec 2\ntoolchain leanprover/lean4:v4.36.0\n").is_err()
         );
+        let v1 = b"proof-carrying-spec 1\ntoolchain leanprover/lean4:v4.36.0\nClean Clean.target aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";
+        let err = parse_spec(v1).unwrap_err();
+        assert!(err.contains("version 1"), "{err}");
         let mut flipped = bytes.clone();
         let last = flipped.len() - 2;
         flipped[last] ^= 1;
@@ -1908,7 +1970,7 @@ if [ -n "$out" ]; then
   : > "$out"
   exit 0
 fi
-printf '%s\n' 'PCG1' '{"theorem":"Clean.target","missing":false,"axioms":[],"statement":"stmt-v1"}' 'PCG_END'
+printf '%s\n' 'PCG1' '{"theorem":"Clean.target","missing":false,"axioms":[],"statement":"stmt-v1","definitions":"","compiled_overrides":[]}' 'PCG_END'
 "#
         .to_string()
     }
