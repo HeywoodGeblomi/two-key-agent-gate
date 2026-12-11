@@ -10,6 +10,14 @@ a pretty-printer, so delaboration options cannot hide a field.
 
 The gate hashes those bytes. This process only prints them.
 
+For each theorem it also prints a canonical binding of every constant
+reachable from that type: name, type, and value for definitions, abbrevs,
+and theorems; type only for axioms, opaques, inductives (with their
+constructors), recursors, and quotients. A second import with environment
+extensions loaded lists `@[implemented_by]` and `@[extern]` on touched
+non-Prop declarations. That list is a runtime-divergence check. It is not
+a kernel check. Loading the extensions runs imported initializers.
+
 Imports are loaded with `importModules` and `loadExts := false`. Environment
 extensions stay at their initial state, so initializers stored in the
 imported oleans are not run again here. `collectAxioms` then walks the
@@ -98,15 +106,132 @@ partial def canonExpr : Expr → String
 def parseName (s : String) : Name :=
   (s.splitOn ".").foldl (init := Name.anonymous) fun n part => Name.mkStr n part
 
-def emit (name : String) (missing : Bool) (axioms : Array Name) (statement : String) : IO Unit := do
+def emit (name : String) (missing : Bool) (axioms : Array Name) (statement : String)
+    (definitions : String) (overrides : Array String) : IO Unit := do
   let axs := axioms.map fun n => Json.str n.toString
+  let ovs := overrides.map Json.str
   let j := Json.mkObj [
     ("theorem", Json.str name),
     ("missing", toJson missing),
     ("axioms", Json.arr axs),
     ("statement", Json.str statement),
+    ("definitions", Json.str definitions),
+    ("compiled_overrides", Json.arr ovs),
   ]
   IO.println j.compress
+
+/-- Constant names that occur in an expression. The proof term is not walked
+unless the caller passes it. -/
+partial def collectConsts : Expr → Array Name → Array Name
+  | .const n _, acc => if acc.contains n then acc else acc.push n
+  | .app f a, acc => collectConsts a (collectConsts f acc)
+  | .lam _ t b _, acc => collectConsts b (collectConsts t acc)
+  | .forallE _ t b _, acc => collectConsts b (collectConsts t acc)
+  | .letE _ t v b _, acc => collectConsts b (collectConsts v (collectConsts t acc))
+  | .mdata _ e, acc => collectConsts e acc
+  | .proj _ _ e, acc => collectConsts e acc
+  | _, acc => acc
+
+def hintsWord : ReducibilityHints → String
+  | .opaque => "opaque"
+  | .abbrev => "abbrev"
+  | .regular _ => "regular"
+
+def safetyWord : DefinitionSafety → String
+  | .safe => "safe"
+  | .unsafe => "unsafe"
+  | .partial => "partial"
+
+def quotKindWord : QuotKind → String
+  | .type => "type"
+  | .ctor => "ctor"
+  | .lift => "lift"
+  | .ind => "ind"
+
+def namesLine (ns : List Name) : String :=
+  String.intercalate " " (ns.map canonName)
+
+/-- One constant's binding text, and the names its record pulls in.
+Defs and abbrevs contribute type and value. Theorems referenced from a type
+contribute type and value too. Axioms, opaques, inductives, constructors,
+recursors, and quotients contribute a type and not a value. An inductive also
+pulls in its mutual block and its constructors. -/
+def bindingOf (info : ConstantInfo) : String × Array Name :=
+  match info with
+  | .defnInfo v =>
+    let kind := if v.hints.isAbbrev then "abbrev" else "def"
+    let text := s!"{kind} {canonName v.name}\nhints {hintsWord v.hints}\nsafety {safetyWord v.safety}\ntype {canonExpr v.type}\nvalue {canonExpr v.value}"
+    (text, collectConsts v.value (collectConsts v.type #[]))
+  | .thmInfo v =>
+    let text := s!"thm {canonName v.name}\ntype {canonExpr v.type}\nvalue {canonExpr v.value}"
+    (text, collectConsts v.value (collectConsts v.type #[]))
+  | .axiomInfo v =>
+    let text := s!"axiom {canonName v.name}\nunsafe {v.isUnsafe}\ntype {canonExpr v.type}"
+    (text, collectConsts v.type #[])
+  | .opaqueInfo v =>
+    let text := s!"opaque {canonName v.name}\ntype {canonExpr v.type}"
+    (text, collectConsts v.type #[])
+  | .inductInfo v =>
+    let text := s!"induct {canonName v.name}\ntype {canonExpr v.type}\nall {namesLine v.all}\nctors {namesLine v.ctors}"
+    let extra := (v.all ++ v.ctors).toArray
+    (text, collectConsts v.type extra)
+  | .ctorInfo v =>
+    let text := s!"ctor {canonName v.name}\ninduct {canonName v.induct}\ntype {canonExpr v.type}"
+    (text, collectConsts v.type #[v.induct])
+  | .recInfo v =>
+    let text := s!"rec {canonName v.name}\ntype {canonExpr v.type}"
+    (text, collectConsts v.type #[])
+  | .quotInfo v =>
+    let text := s!"quot {canonName v.name}\nkind {quotKindWord v.kind}\ntype {canonExpr v.type}"
+    (text, collectConsts v.type #[])
+
+/-- Canonical text of every constant reachable from `type`. Sorted by name.
+The theorem's own proof is not included unless that constant occurs in `type`. -/
+partial def bindingText (env : Environment) (type : Expr) : String :=
+  let rec go (queue : List Name) (seen : List Name) (acc : Array (String × String)) : Array (String × String) :=
+    match queue with
+    | [] => acc
+    | n :: rest =>
+      if seen.contains n then
+        go rest seen acc
+      else
+        let seen := n :: seen
+        match env.find? n with
+        | none =>
+          go rest seen (acc.push (n.toString, s!"missing {canonName n}"))
+        | some info =>
+          let (text, more) := bindingOf info
+          go (more.toList ++ rest) seen (acc.push (n.toString, text))
+  let acc := go (collectConsts type #[]).toList [] #[]
+  let sorted := acc.qsort fun a b => a.1 < b.1
+  String.intercalate "\n" (sorted.toList.map (·.2))
+
+def touched (env : Environment) (mods : List String) (n : Name) : Bool :=
+  match env.getModuleIdxFor? n with
+  | none => false
+  | some idx =>
+    match env.allImportedModuleNames[idx]? with
+    | none => false
+    | some m => mods.contains m.toString
+
+/-- `implemented_by` or `extern` on a touched declaration whose type is not a
+proposition. This is a runtime-divergence check. It is not a kernel check. -/
+unsafe def compiledOverrides (env : Environment) (mods : List String) : IO (Array String) := do
+  let names := env.constants.fold (init := (#[] : Array Name)) fun acc n _ =>
+    if touched env mods n then acc.push n else acc
+  let ctx : Core.Context := { fileName := "<pcg>", fileMap := default }
+  let state : Core.State := { env }
+  let mut out : Array String := #[]
+  for n in names do
+    let some info := env.find? n | continue
+    let ((isP, _), _) ← ((Meta.isProp info.type).run {} {}).toIO ctx state
+    if isP then
+      continue
+    let impl := Compiler.getImplementedBy? env n
+    let ext := isExtern env n
+    if impl.isSome || ext then
+      out := out.push n.toString
+  return out.qsort (· < ·)
 
 end Pcg
 
@@ -123,7 +248,7 @@ def dropRunnerDash : List String → List String
   | "--" :: rest => rest
   | xs => xs
 
-def main (args : List String) : IO UInt32 := do
+unsafe def main (args : List String) : IO UInt32 := do
   let root :: rest := dropRunnerDash args
     | IO.eprintln "usage: pcg_check <root> <mod>... -- <const>..."
       return 1
@@ -135,18 +260,27 @@ def main (args : List String) : IO UInt32 := do
     return 1
   initSearchPath (← findSysroot) [root]
   let imports := mods.toArray.map fun m => { module := Pcg.parseName m : Import }
+  -- Axiom and statement data come from the kernel constants. Extensions stay
+  -- at their initial state, so imported initializers are not run for this env.
   let env ← importModules imports {} (loadExts := false)
   let env := env.setExporting false
   let ctx : Core.Context := { fileName := "<pcg>", fileMap := default }
   let state : Core.State := { env }
+  -- `getImplementedBy?` and `isExtern` read an environment extension. That
+  -- state is loaded only when `loadExts` is true, which runs initializers.
+  enableInitializersExecution
+  let envExt ← importModules imports {} (loadExts := true)
+  let envExt := envExt.setExporting false
+  let overrides ← Pcg.compiledOverrides envExt mods
   IO.println "PCG1"
   for c in consts do
     let n := Pcg.parseName c
     match env.find? n with
     | none =>
-      Pcg.emit c true #[] ""
+      Pcg.emit c true #[] "" "" overrides
     | some info =>
       let (axs, _) ← Lean.Core.CoreM.toIO (collectAxioms n) ctx state
-      Pcg.emit c false axs (Pcg.canonExpr info.type)
+      let defs := Pcg.bindingText env info.type
+      Pcg.emit c false axs (Pcg.canonExpr info.type) defs overrides
   IO.println "PCG_END"
   return 0

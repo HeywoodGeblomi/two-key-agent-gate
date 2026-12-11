@@ -69,6 +69,7 @@ fn admit_decls(dir: &Path, decls: &[(&str, &str)]) -> two_key_gate::admit::Admit
             module: row.module.clone(),
             constant: row.constant.clone(),
             statement_hash: row.statement_hash.clone(),
+            definition_hash: row.definition_hash.clone(),
         })
         .collect();
     let spec = render_spec(TOOLCHAIN, &entries);
@@ -229,6 +230,7 @@ fn statement_drift_is_rejected() {
             module: "Drift".into(),
             constant: "Drift.target".into(),
             statement_hash: clean[0].statement_hash.clone(),
+            definition_hash: drifted[0].definition_hash.clone(),
         }],
     );
     let (signature, public_key) = sign_spec(&SEED, &spec);
@@ -263,11 +265,13 @@ fn missing_theorem_is_rejected() {
                 module: "Clean".into(),
                 constant: "Clean.target".into(),
                 statement_hash: rows[0].statement_hash.clone(),
+                definition_hash: rows[0].definition_hash.clone(),
             },
             SpecEntry {
                 module: "Clean".into(),
                 constant: "Clean.missing".into(),
                 statement_hash: "ab".repeat(32),
+                definition_hash: "cd".repeat(32),
             },
         ],
     );
@@ -340,12 +344,21 @@ fn cli_admit_clean_project() {
         .and_then(|v| v.as_str())
         .unwrap()
         .to_string();
+    let definition_hash = probed
+        .get("theorems")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .and_then(|row| row.get("definition_hash"))
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
     let spec = render_spec(
         TOOLCHAIN,
         &[SpecEntry {
             module: "Clean".into(),
             constant: "Clean.target".into(),
             statement_hash: hash,
+            definition_hash: definition_hash,
         }],
     );
     let spec_path = dir.join("spec.txt");
@@ -489,6 +502,7 @@ fn unchecked_decl_is_rejected_by_olean_replay() {
             module: "Unchecked".into(),
             constant: "Unchecked.target".into(),
             statement_hash: rows[0].statement_hash.clone(),
+            definition_hash: rows[0].definition_hash.clone(),
         }],
     );
     let (signature, public_key) = sign_spec(&SEED, &spec);
@@ -512,4 +526,117 @@ fn unchecked_decl_is_rejected_by_olean_replay() {
         decision.theorems[0].axioms
     );
     assert_eq!(decision.theorems[0].statement_hash, rows[0].statement_hash);
+}
+
+#[test]
+fn redefined_helper_in_the_type_is_definition_drift() {
+    let _guard = LEAN.lock().expect("lean lock");
+    let bound = probe(
+        &session(),
+        &project("def-bind"),
+        TOOLCHAIN,
+        &[("InType".into(), "InType.target".into())],
+        None,
+    )
+    .unwrap_or_else(|decision| panic!("probe bind: {decision:?}"));
+    let drifted = probe(
+        &session(),
+        &project("def-drift"),
+        TOOLCHAIN,
+        &[("InType".into(), "InType.target".into())],
+        None,
+    )
+    .unwrap_or_else(|decision| panic!("probe drift: {decision:?}"));
+    assert_eq!(bound[0].statement_hash, drifted[0].statement_hash);
+    assert_ne!(bound[0].definition_hash, drifted[0].definition_hash);
+    let spec = render_spec(
+        TOOLCHAIN,
+        &[SpecEntry {
+            module: "InType".into(),
+            constant: "InType.target".into(),
+            statement_hash: bound[0].statement_hash.clone(),
+            definition_hash: bound[0].definition_hash.clone(),
+        }],
+    );
+    let (signature, public_key) = sign_spec(&SEED, &spec);
+    let decision = session().admit(AdmitInput::new(
+        project("def-drift"),
+        spec,
+        signature.to_vec(),
+        public_key.to_vec(),
+    ));
+    assert_eq!(decision.outcome, Outcome::Refuse, "{decision:?}");
+    assert_eq!(
+        decision.reasons,
+        vec!["definition_drift:InType.target".to_string()]
+    );
+    assert_replay_passed(&decision);
+}
+
+#[test]
+fn helper_used_only_in_the_proof_does_not_change_the_binding() {
+    let _guard = LEAN.lock().expect("lean lock");
+    let bound = probe(
+        &session(),
+        &project("proof-helper"),
+        TOOLCHAIN,
+        &[("ProofOnly".into(), "ProofOnly.target".into())],
+        None,
+    )
+    .unwrap_or_else(|decision| panic!("probe proof helper: {decision:?}"));
+    let drifted = probe(
+        &session(),
+        &project("proof-helper-drift"),
+        TOOLCHAIN,
+        &[("ProofOnly".into(), "ProofOnly.target".into())],
+        None,
+    )
+    .unwrap_or_else(|decision| panic!("probe proof drift: {decision:?}"));
+    assert_eq!(bound[0].statement_hash, drifted[0].statement_hash);
+    assert_eq!(bound[0].definition_hash, drifted[0].definition_hash);
+    let spec = render_spec(
+        TOOLCHAIN,
+        &[SpecEntry {
+            module: "ProofOnly".into(),
+            constant: "ProofOnly.target".into(),
+            statement_hash: bound[0].statement_hash.clone(),
+            definition_hash: bound[0].definition_hash.clone(),
+        }],
+    );
+    let (signature, public_key) = sign_spec(&SEED, &spec);
+    let decision = session().admit(AdmitInput::new(
+        project("proof-helper-drift"),
+        spec,
+        signature.to_vec(),
+        public_key.to_vec(),
+    ));
+    assert!(decision.admitted(), "{decision:?}");
+    assert_eq!(decision.reasons, vec!["admitted".to_string()]);
+    assert_replay_passed(&decision);
+}
+
+#[test]
+fn implemented_by_and_extern_on_non_prop_are_refused() {
+    let decision = admit_decls(
+        &project("compiled-override"),
+        &[("Override", "Override.target")],
+    );
+    assert_eq!(decision.outcome, Outcome::Refuse, "{decision:?}");
+    assert_eq!(
+        decision.reasons,
+        vec![
+            "compiled_override:Override.foo".to_string(),
+            "compiled_override:Override.pub".to_string(),
+        ]
+    );
+    assert!(
+        !decision
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("propProof")),
+        "{:?}",
+        decision.reasons
+    );
+    assert_replay_passed(&decision);
+    assert!(!decision.admitted());
 }

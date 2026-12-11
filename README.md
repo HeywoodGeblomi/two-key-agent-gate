@@ -757,11 +757,14 @@ accepted. The human signs the SHA-256 of a spec file with an ed25519 key.
 The gate stores only the public key. That key is not the HMAC key on the
 decision log, so an agent that can write log lines still cannot sign a spec.
 
-The spec is a small text file. The first line is `proof-carrying-spec 1`.
-The second line is `toolchain` and a toolchain id, such as
-`leanprover/lean4:v4.36.0`. Each later line is a module, a constant, and
-the SHA-256 of that constant's elaborated statement. The signature is over
-the raw file bytes. Changing a hash digit, the toolchain, or a newline
+The spec is a small text file. The first line is `proof-carrying-spec 2`.
+A file that still says `proof-carrying-spec 1` is rejected (`bad_spec`).
+Version 1 did not bind definitions. It is not interpreted as version 2.
+Re-probe the project and sign the new file. The second line is `toolchain`
+and a toolchain id, such as `leanprover/lean4:v4.36.0`. Each later line is
+a module, a constant, the SHA-256 of that constant's elaborated statement,
+and the SHA-256 of the definition binding described below. The signature is
+over the raw file bytes. Changing a hash digit, the toolchain, or a newline
 makes the signature fail, and the patch is refused with `bad_signature`.
 
 The statement hash is SHA-256 of a canonical fold of the kernel `Expr` for
@@ -774,6 +777,22 @@ It goes through the delaborator, so fixed options can still drop metadata
 or print two different kernel types as one string. Lean's own `Expr.hash`
 is not used either. It is a 64-bit structural hash, not the bytes the
 human signed.
+
+The definition binding is a second hash on the same line. It is SHA-256 of
+a canonical text, printed by the same checker, of every constant reachable
+from the theorem's type. Definitions and abbreviations contribute the
+constant name, the type, and the value. A theorem that occurs in that type
+contributes its name, type, and value as well. Axioms, opaque constants,
+inductives, constructors, recursors, and quotients contribute a type and
+not a value. An inductive also names its mutual block and its constructors,
+and those constants are included. The records are sorted by name. The
+theorem's own proof is not included unless the type mentions that constant.
+A helper whose value changed, while the elaborated statement is the same
+bytes, is `definition_drift:<theorem>`. The name in that reason is the
+theorem on the spec line, because the spec stores one hash for the whole
+binding, not one hash per helper. A helper that occurs only in the proof,
+not in the type, is not in the binding. Changing it does not change either
+hash.
 
 Admission then elaborates the patch with the toolchain named in the signed
 spec. The project's own `lean-toolchain` must match that line. Sources are
@@ -807,7 +826,21 @@ The statement checker imports the modules with environment extensions left
 uninitialized and calls `Lean.collectAxioms` for each named constant. The
 closure may contain `propext`, `Classical.choice`, and `Quot.sound`. Any
 other constant refuses the patch. The logged reasons are
-`extra_axiom:<names>`, `statement_drift:<thm>`, and `missing_theorem:<thm>`.
+`extra_axiom:<names>`, `statement_drift:<thm>`, `definition_drift:<thm>`,
+`compiled_override:<name>`, and `missing_theorem:<thm>`.
+
+`compiled_override` is `@[implemented_by]` or `@[extern]` on a declaration
+defined in one of the compiled project modules whose type is not a
+proposition. The checker calls `Lean.Compiler.getImplementedBy?` and
+`Lean.isExtern` after `enableInitializersExecution` and
+`importModules (loadExts := true)`, because those attributes live in an
+environment extension. That import runs the patch's initializers. The
+olean files are still the ones replay hashed; a write during this import
+is `olean_replay:changed`. This reason is a runtime-divergence guard. It
+is not a kernel-soundness check. The kernel accepts the declaration either
+way. A declaration whose type is a proposition is not flagged: it is erased
+at runtime. Declarations from the toolchain prelude are not flagged, even
+when they carry `extern`.
 On Lean 4.36.0, `sorry` and `admit` appear as `sorryAx`. `native_decide`
 does not use `Lean.ofReduceBool` or `Lean.ofReduceNat` on that toolchain.
 It adds a fresh axiom whose name contains `native_decide`. That name is
@@ -898,22 +931,37 @@ not a kernel rejection, or that sleeps past the timeout, is `no_verdict`
 and `olean_replay` is null. A replay program that rewrites an `.olean` and
 exits 0 is refused with `olean_replay:changed`.
 
+`InType.helper` occurs in the type of `InType.target` (`helper = helper`).
+Changing the value from `1` to `2` leaves the statement hash the same and
+changes the definition hash. The gate refuses with
+`definition_drift:InType.target`. `ProofOnly.helper` occurs only in the
+file, not in the type of `theorem target : True`. Changing it from `1` to
+`2` leaves both hashes the same, and the patch is admitted.
+`Override.pub` is `@[implemented_by]` and `Override.foo` is `@[extern]`,
+both with type `Nat`. The gate refuses with `compiled_override:Override.foo`
+and `compiled_override:Override.pub`. `Override.propProof : True` carries
+`@[extern]` and is not in that list. `olean_replay` on that refusal is
+`passed`: the kernel accepted the declarations.
+
 ### What this does not catch
 
-`@[implemented_by]` and `@[extern]` can make compiled code differ from the
-kernel proof the axiom closure sees. Replay does not look at those
-attributes. Elaboration runs the patch's metaprograms before replay, so a
-patch can write files or spawn a process during the build. Replay reads the
-`.olean` files that are on disk after that build. It does not re-run the
-patch's elaborator. A process that changes an `.olean` and restores the
-same bytes before replay exits is not distinguished from one that did not
-write. The toolchain's own `.olean` files live outside the hashed build
-directory; replay trusts them. The allowlist includes the standard
-classical axioms, so admission is not a claim that the theorem is
-constructive. The hash covers the elaborated type, not the proof: another
-proof of the same type is admitted when its closure stays inside the
-allowlist and replay accepts the `.olean`. `not_reached` on either field is
-not a check. `olean_replay: passed` is not a second kernel.
+Elaboration runs the patch's metaprograms before replay, so a patch can
+write files or spawn a process during the build. Replay reads the `.olean`
+files that are on disk after that build. It does not re-run the patch's
+elaborator. A process that changes an `.olean` and restores the same bytes
+before replay exits is not distinguished from one that did not write. The
+toolchain's own `.olean` files live outside the hashed build directory;
+replay trusts them. The allowlist includes the standard classical axioms,
+so admission is not a claim that the theorem is constructive. The statement
+hash covers the elaborated type, not the proof: another proof of the same
+type is admitted when its closure stays inside the allowlist, replay
+accepts the `.olean`, and the definition binding matches. A helper used
+only in the proof is outside that binding, so changing its value does not
+change either hash. `compiled_override` does not make compiled code follow
+the kernel term. It refuses `@[implemented_by]` and `@[extern]` on touched
+non-Prop declarations. A proposition with those attributes is not refused
+for this reason. `not_reached` on either replay field is not a check.
+`olean_replay: passed` is not a second kernel.
 
 On this toolchain, `Kernel.Environment.replay` (what `--fresh` calls) has a
 reported gap: a mutual inductive whose stored `numParams` and `numIndices`
