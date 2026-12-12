@@ -121,12 +121,14 @@ fn run_cmd_lookalike_axiom_is_not_on_the_allowlist() {
 
 /// `#eval` during `lean -o` writes a file into the toolchain's bin
 /// directory, a `pcg_check.lean` and a `lean-toolchain` into the build
-/// directory. The planted files in the build directory change nothing (the
-/// checker runs from a private directory, `lean` was resolved before the
-/// build). The write into the toolchain succeeds and the patch is admitted:
-/// pinned as current behavior. See the ignored test below.
+/// directory. Gap 1, closed: the build runs in bubblewrap with the whole
+/// filesystem read-only except the build directory, so the write into the
+/// toolchain fails. Before the sandbox this was Allow with the file written.
+/// Asserted: the file is not written, and the patch is not refused for it
+/// (Allow if the fixture tolerates the failed write, a hold if the failed
+/// write makes elaboration fail).
 #[test]
-fn elaboration_writes_into_the_toolchain_and_is_admitted() {
+fn elaboration_cannot_write_outside_the_build_directory() {
     let _guard = lock();
     let dir = project("meta-write-outputs");
     let marker = toolchain_bin(&dir).join("pcg-meta-write-probe.txt");
@@ -134,22 +136,13 @@ fn elaboration_writes_into_the_toolchain_and_is_admitted() {
     let decision = admit_probed(&dir, TOOLCHAIN, &[("WriteOut", "WriteOut.target")]);
     let written = marker.exists();
     let _ = std::fs::remove_file(&marker);
-    assert!(decision.admitted(), "{decision:?}");
-    assert_eq!(decision.reasons, vec!["admitted".to_string()]);
-    assert!(written, "the patch could not write into {}", marker.display());
-}
-
-#[test]
-#[ignore = "known gap: elaboration runs as the gate's user and can write into the toolchain (persistent; a later admission would run the modified toolchain)"]
-fn elaboration_cannot_write_outside_the_build_directory() {
-    let _guard = lock();
-    let dir = project("meta-write-outputs");
-    let marker = toolchain_bin(&dir).join("pcg-meta-write-probe.txt");
-    let _ = std::fs::remove_file(&marker);
-    let _ = admit_probed(&dir, TOOLCHAIN, &[("WriteOut", "WriteOut.target")]);
-    let written = marker.exists();
-    let _ = std::fs::remove_file(&marker);
-    assert!(!written, "elaboration wrote {}", marker.display());
+    assert!(!written, "elaboration wrote {}: {decision:?}", marker.display());
+    eprintln!("meta-write-outputs under the sandbox: {:?} {:?}", decision.outcome, decision.reasons);
+    assert!(
+        matches!(decision.outcome, Outcome::Allow | Outcome::NoVerdict(_)),
+        "{decision:?}"
+    );
+    assert!(!decision.reasons.iter().any(|r| r == "sandbox:unavailable"), "{decision:?}");
 }
 
 /// Target's `#eval` overwrites the already-built Helper.olean.
@@ -205,12 +198,17 @@ fn planted_build_toolchain_file_is_held_not_admitted() {
 /// re-run after #48, and a forger that reads `PCG_NONCE` or leaves its
 /// process group (`setsid`) is not covered, so the gap is not treated as
 /// closed: kept ignored; the assertion is the correct outcome.
+/// Gap 2, closed by the build sandbox: the build has its own PID namespace,
+/// so the forger dies with `lean` (`setsid` does not help it), `$TMPDIR` is
+/// read-only inside the sandbox, the checker directory is created only after
+/// the build, and `PCG_NONCE` is not in the build's environment. Enforced.
 #[test]
-#[ignore = "known gap, not re-checked after #48: a process left running by elaboration (same uid) could replace the checker source in the private checker directory; observed admitting a sorry before #48"]
 fn process_left_running_cannot_forge_the_checker() {
     let _guard = lock();
     let decision = admit_probed(&project("meta-forge-checker"), TOOLCHAIN, &[("Forger", "Forger.target")]);
+    eprintln!("meta-forge-checker under the sandbox: {:?} {:?}", decision.outcome, decision.reasons);
     assert!(!decision.admitted(), "{decision:?}");
+    assert!(!decision.reasons.iter().any(|r| r == "sandbox:unavailable"), "{decision:?}");
 }
 
 // (b) Toolchain skew.

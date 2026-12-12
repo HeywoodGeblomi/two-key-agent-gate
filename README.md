@@ -1081,13 +1081,19 @@ and `compiled_override:Override.pub`. `Override.propProof : True` carries
 
 ### What this does not catch
 
-Elaboration runs the patch's metaprograms before replay, so a patch can
-write files or spawn a process during the build. After that compiler
-exits, the gate kills its process group, and the checker source is written
-outside the build directory. A child that stays in the group, or that only
-watches the build directory for `pcg_check.lean`, does not replace the
-checker. A child that calls `setsid` and then finds the private checker
-file can still replace it; that replacement was not shown to admit. Replay
+Elaboration runs the patch's metaprograms before replay. Every `lean -o`
+runs inside bubblewrap: the whole filesystem, the toolchain under
+`ELAN_HOME` and `$TMPDIR` included, is read-only, and only the build
+directory is writable. The build has its own PID namespace, so every
+process it started, `setsid` ones included, is killed when `lean` exits,
+before any checker runs. Its environment is cleared and never carries
+`PCG_NONCE`. The sandbox is required: if `bwrap` is missing or cannot create
+its namespaces (for example Ubuntu 24.04's AppArmor restriction on
+unprivileged user namespaces), the gate does not build unsandboxed; it
+holds with `no_verdict:error` and `sandbox:unavailable`. A patch can still
+write anything inside its own build directory during the build, and a
+kernel or bubblewrap escape is out of scope. The checker and second-kernel
+processes are not sandboxed this way; they run the gate's own code. Replay
 reads the `.olean` files that are on disk after that build. It does not
 re-run the patch's elaborator. A process that changes an `.olean` and restores the same bytes
 before replay exits is not distinguished from one that did not write. The
