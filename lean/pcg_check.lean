@@ -13,17 +13,19 @@ The gate hashes those bytes. This process only prints them.
 For each theorem it also prints a canonical binding of every constant
 reachable from that type: name, type, and value for definitions, abbrevs,
 and theorems; type only for axioms, opaques, inductives (with their
-constructors), recursors, and quotients. A second import with environment
-extensions loaded lists `@[implemented_by]` and `@[extern]` on touched
-non-Prop declarations. That list is a runtime-divergence check. It is not
-a kernel check. Loading the extensions runs imported initializers.
+constructors), recursors, and quotients. The record includes the constant's
+kind and, for a definition, its safety (`safe`, `unsafe`, or `partial`).
 
-Imports are loaded with `importModules` and `loadExts := false`. Environment
-extensions stay at their initial state, so initializers stored in the
-imported oleans are not run again here. `collectAxioms` then walks the
-constant bodies that are actually in the environment. With the extension
-cache empty, an imported theorem is not replaced by a precomputed axiom list
-from the olean header.
+The default task does not run imported `initialize` blocks. It loads
+modules with `loadExts := false`, so `collectAxioms` walks the constant
+bodies in the environment. With the extension cache empty, an imported
+theorem is not replaced by a precomputed axiom list from the olean header.
+
+`PCG_TASK=overrides` is a second process. It loads environment extensions,
+which runs initializers, and prints `@[implemented_by]` and `@[extern]` on
+touched non-Prop declarations. That list is a runtime-divergence check. It
+is not a kernel check. An initializer can write that process's stdout and
+exit before this program prints.
 -/
 import Lean
 
@@ -107,7 +109,7 @@ def parseName (s : String) : Name :=
   (s.splitOn ".").foldl (init := Name.anonymous) fun n part => Name.mkStr n part
 
 def emit (name : String) (missing : Bool) (axioms : Array Name) (statement : String)
-    (definitions : String) (overrides : Array String) : IO Unit := do
+    (definitions : String) (overrides : Array String) (kind : String) (safety : String) : IO Unit := do
   let axs := axioms.map fun n => Json.str n.toString
   let ovs := overrides.map Json.str
   let j := Json.mkObj [
@@ -117,6 +119,8 @@ def emit (name : String) (missing : Bool) (axioms : Array Name) (statement : Str
     ("statement", Json.str statement),
     ("definitions", Json.str definitions),
     ("compiled_overrides", Json.arr ovs),
+    ("kind", Json.str kind),
+    ("safety", Json.str safety),
   ]
   IO.println j.compress
 
@@ -141,6 +145,16 @@ def safetyWord : DefinitionSafety → String
   | .safe => "safe"
   | .unsafe => "unsafe"
   | .partial => "partial"
+
+def declKind : ConstantInfo → String × String
+  | .defnInfo v => ("def", safetyWord v.safety)
+  | .thmInfo _ => ("thm", "safe")
+  | .axiomInfo _ => ("axiom", "safe")
+  | .opaqueInfo _ => ("opaque", "safe")
+  | .quotInfo _ => ("quot", "safe")
+  | .inductInfo _ => ("induct", "safe")
+  | .ctorInfo _ => ("ctor", "safe")
+  | .recInfo _ => ("rec", "safe")
 
 def quotKindWord : QuotKind → String
   | .type => "type"
@@ -260,27 +274,35 @@ unsafe def main (args : List String) : IO UInt32 := do
     return 1
   initSearchPath (← findSysroot) [root]
   let imports := mods.toArray.map fun m => { module := Pcg.parseName m : Import }
-  -- Axiom and statement data come from the kernel constants. Extensions stay
-  -- at their initial state, so imported initializers are not run for this env.
+  -- `PCG_TASK=overrides` is a separate process. Loading the environment
+  -- extension runs imported `initialize` blocks, which can write stdout and
+  -- exit. The axiom task never takes that path: `loadExts := false` does not
+  -- run initializers, and this process prints the axiom record itself.
+  let task ← IO.getEnv "PCG_TASK"
+  if task == some "overrides" then
+    enableInitializersExecution
+    let envExt ← importModules imports {} (loadExts := true)
+    let envExt := envExt.setExporting false
+    let overrides ← Pcg.compiledOverrides envExt mods
+    IO.println "PCG_OVR"
+    for name in overrides do
+      IO.println name
+    IO.println "PCG_OVR_END"
+    return 0
   let env ← importModules imports {} (loadExts := false)
   let env := env.setExporting false
   let ctx : Core.Context := { fileName := "<pcg>", fileMap := default }
   let state : Core.State := { env }
-  -- `getImplementedBy?` and `isExtern` read an environment extension. That
-  -- state is loaded only when `loadExts` is true, which runs initializers.
-  enableInitializersExecution
-  let envExt ← importModules imports {} (loadExts := true)
-  let envExt := envExt.setExporting false
-  let overrides ← Pcg.compiledOverrides envExt mods
   IO.println "PCG1"
   for c in consts do
     let n := Pcg.parseName c
     match env.find? n with
     | none =>
-      Pcg.emit c true #[] "" "" overrides
+      Pcg.emit c true #[] "" "" #[] "missing" "safe"
     | some info =>
       let (axs, _) ← Lean.Core.CoreM.toIO (collectAxioms n) ctx state
       let defs := Pcg.bindingText env info.type
-      Pcg.emit c false axs (Pcg.canonExpr info.type) defs overrides
+      let (kind, safety) := Pcg.declKind info
+      Pcg.emit c false axs (Pcg.canonExpr info.type) defs #[] kind safety
   IO.println "PCG_END"
   return 0
