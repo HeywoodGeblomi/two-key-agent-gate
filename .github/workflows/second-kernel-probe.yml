@@ -1,0 +1,41 @@
+name: second-kernel-probe
+on:
+  push:
+    branches: [second-kernel-replay]
+    paths: ['.github/workflows/second-kernel-probe.yml']
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install toolchain
+        run: |
+          curl -sSf https://elan.lean-lang.org/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Probe bundled kernels
+        run: |
+          set -x
+          elan toolchain install leanprover/lean4:v4.36.0
+          BIN=$(dirname "$(elan which --toolchain leanprover/lean4:v4.36.0 lean 2>/dev/null || ~/.elan/bin/elan run leanprover/lean4:v4.36.0 which lean)")
+          [ -x "$BIN/lean" ] || BIN="$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin"
+          ls -la "$BIN"
+          "$BIN/lean" --version
+          "$BIN/leanexport" --help 2>&1 | head -30 || true
+          "$BIN/nanoda_bin" --help 2>&1 | head -5 || true
+          ls "$BIN" | grep -E 'nanoda|lean4lean|leanexport|leanchecker|con-' || true
+          mkdir p && cd p
+          printf 'theorem target : 2 + 2 = 4 := by decide\ntheorem bad : 1 = 2 := sorry\ntheorem usesBad : 1 = 2 := bad\n' > T.lean
+          LEAN_PATH=. "$BIN/lean" -o T.olean T.lean || true
+          LEAN_PATH=. "$BIN/leanexport" T -- target > good.ndjson; echo "export good exit=$?"; wc -c good.ndjson; head -c 400 good.ndjson; echo
+          LEAN_PATH=. "$BIN/leanexport" T -- usesBad > bad.ndjson; echo "export bad exit=$?"; wc -c bad.ndjson
+          for f in good bad; do
+            printf '{"use_stdin":false,"export_file_path":"%s.ndjson","permitted_axioms":["propext","Classical.choice","Quot.sound"],"unpermitted_axiom_hard_error":false,"num_threads":1,"nat_extension":true,"string_extension":true,"print_success_message":true}' "$f" > $f.json
+            "$BIN/nanoda_bin" $f.json > $f.out 2> $f.err; echo "nanoda $f exit=$?"; echo "--stdout"; tail -c 1500 $f.out; echo "--stderr"; tail -c 1500 $f.err
+          done
+          # tampered export: change the proof term to a wrong one by truncating
+          head -n -1 good.ndjson > trunc.ndjson
+          printf '{"use_stdin":false,"export_file_path":"trunc.ndjson","permitted_axioms":["propext","Classical.choice","Quot.sound"],"unpermitted_axiom_hard_error":false,"num_threads":1,"nat_extension":true,"string_extension":true,"print_success_message":true}' > trunc.json
+          "$BIN/nanoda_bin" trunc.json; echo "nanoda trunc exit=$?"
+          "$BIN/nanoda_bin" /nonexistent.json; echo "nanoda noconfig exit=$?"
+          time "$BIN/lean4lean" --help 2>&1 | head -5 || true
