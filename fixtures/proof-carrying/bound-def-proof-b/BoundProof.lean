@@ -1,6 +1,6 @@
 namespace BoundProof
 
-def pos : { n : Nat // 0 < n } := ⟨1, Nat.succ_pos 0⟩
+def pos : { n : Nat // 0 < n } := ⟨1, by omega⟩
 
 theorem target : pos.val = 1 := rfl
 

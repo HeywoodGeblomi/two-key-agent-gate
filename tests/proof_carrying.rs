@@ -964,7 +964,7 @@ fn sorry_in_a_proof_only_def_helper_is_refused_on_axiom_closure() {
 
 /// The other side of the boundary. A proof term inside a definition that the
 /// statement mentions is part of that definition's value, so it is in the
-/// binding. Variant a proves 0 < 1 by decide and variant b by Nat.succ_pos.
+/// binding. Variant a proves 0 < 1 by decide and variant b by omega.
 /// The statement is the same, the definition hash is not, and a spec probed
 /// from variant a refuses variant b as definition drift. This is a refusal of
 /// a harmless edit, not an unsound admission. It follows from hashing the value
