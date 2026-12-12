@@ -167,6 +167,17 @@ fn process_left_running_that_rewrites_the_olean_does_not_admit() {
     assert!(!decision.admitted(), "{decision:?}");
 }
 
+/// `#eval` replaces the `lean-toolchain` the gate wrote into the build
+/// directory. The patch can turn its own verdict into a hold (the checker
+/// run fails); it cannot turn it into an admission.
+#[test]
+fn planted_build_toolchain_file_is_held_not_admitted() {
+    let _guard = lock();
+    let decision = admit_unprobed(&project("meta-plant-toolchain"), TOOLCHAIN, "Plant", "Plant.target");
+    assert!(!decision.admitted(), "{decision:?}");
+    assert!(matches!(decision.outcome, Outcome::NoVerdict(_)), "{decision:?}");
+}
+
 /// A process left behind by `#eval` finds the private checker directory
 /// (same uid, under the same temp root) and replaces check.lean with a
 /// program that prints a clean record for `theorem target : True := by
