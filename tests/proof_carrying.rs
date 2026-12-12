@@ -1056,3 +1056,148 @@ fn override_free_helper_module_and_toolchain_externs_are_not_flagged() {
     assert_eq!(wide.reasons, vec!["admitted".to_string()]);
     assert_replay_passed(&wide);
 }
+
+// Independent second kernel (scenarios/rust-lean-boundary.md, section 7).
+// The toolchain's bundled leanexport and nanoda_bin check the same replayed
+// .olean files as leanchecker --fresh. The stub cases replace nanoda_bin
+// only; the export still runs for real.
+
+fn signed_spec_for(dir: &Path, decls: &[(&str, &str)]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let pairs: Vec<(String, String)> = decls
+        .iter()
+        .map(|(m, c)| ((*m).to_string(), (*c).to_string()))
+        .collect();
+    let rows = probe(&session(), dir, TOOLCHAIN, &pairs, None).unwrap_or_else(|decision| {
+        panic!("probe failed: {decision:?}");
+    });
+    let entries: Vec<SpecEntry> = rows
+        .iter()
+        .map(|row| SpecEntry {
+            module: row.module.clone(),
+            constant: row.constant.clone(),
+            statement_hash: row.statement_hash.clone(),
+            definition_hash: row.definition_hash.clone(),
+        })
+        .collect();
+    let spec = render_spec(TOOLCHAIN, &entries);
+    let (signature, public_key) = sign_spec(&SEED, &spec);
+    (spec, signature.to_vec(), public_key.to_vec())
+}
+
+fn stub_nanoda(name: &str, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("pcg-stub-nanoda-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("stub dir");
+    let path = dir.join("nanoda_bin");
+    std::fs::write(&path, body).expect("write stub");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod stub");
+    path
+}
+
+#[test]
+fn second_kernel_admit_requires_both_kernels() {
+    let _guard = LEAN.lock().expect("lean lock");
+    let dir = project("clean");
+    let (spec, signature, public_key) = signed_spec_for(&dir, &[("Clean", "Clean.target")]);
+    let admit_with = |configure: &dyn Fn(&mut AdmitInput)| {
+        let mut input = AdmitInput::new(dir.clone(), spec.clone(), signature.clone(), public_key.clone());
+        configure(&mut input);
+        session().admit(input)
+    };
+
+    // 1. Both kernels accept: admitted, and the second kernel logs passed.
+    let both = admit_with(&|i: &mut AdmitInput| {
+        i.bundled_second_kernel = true;
+        i.require_second_kernel = true;
+    });
+    assert!(both.admitted(), "{both:?}");
+    assert_eq!(both.reasons, vec!["admitted".to_string()]);
+    assert_eq!(both.second_kernel, Some(SecondKernelStatus::Passed));
+    assert_replay_passed(&both);
+
+    // 2. Required, none configured: held, never allowed.
+    let none = admit_with(&|i: &mut AdmitInput| {
+        i.require_second_kernel = true;
+    });
+    assert!(matches!(none.outcome, Outcome::NoVerdict(_)), "{none:?}");
+    assert!(!none.admitted());
+    assert!(
+        none.reasons.contains(&"second_kernel:required_not_reached".to_string()),
+        "{:?}",
+        none.reasons
+    );
+    assert_ne!(none.second_kernel, Some(SecondKernelStatus::Passed));
+
+    // 3. Bundled kernel unavailable (binary missing): held.
+    let missing = admit_with(&|i: &mut AdmitInput| {
+        i.bundled_second_kernel = true;
+        i.nanoda_bin = Some(PathBuf::from("/nonexistent/pcg/nanoda_bin"));
+    });
+    assert!(matches!(missing.outcome, Outcome::NoVerdict(_)), "{missing:?}");
+    assert!(
+        missing.reasons.contains(&"second_kernel:nanoda_no_verdict".to_string()),
+        "{:?}",
+        missing.reasons
+    );
+    assert_ne!(missing.second_kernel, Some(SecondKernelStatus::Passed));
+
+    // 4. Second kernel crashes (killed by a signal): held.
+    let crash = stub_nanoda("crash", "#!/bin/sh\nkill -SEGV $$\n");
+    let crashed = admit_with(&|i: &mut AdmitInput| {
+        i.bundled_second_kernel = true;
+        i.nanoda_bin = Some(crash.clone());
+    });
+    assert!(matches!(crashed.outcome, Outcome::NoVerdict(_)), "{crashed:?}");
+    assert!(!crashed.admitted());
+
+    // 5. Kernels disagree: leanchecker passed, the second kernel rejects in
+    //    nanoda's own form (a checker assertion, exit 101). Refused.
+    let reject = stub_nanoda(
+        "reject",
+        "#!/bin/sh\nprintf '%s\\n' \"thread 'main' panicked at src/tc.rs:955:71:\" 'assertion failed: self.def_eq(u, v)' >&2\nexit 101\n",
+    );
+    let disagree = admit_with(&|i: &mut AdmitInput| {
+        i.bundled_second_kernel = true;
+        i.require_second_kernel = true;
+        i.nanoda_bin = Some(reject.clone());
+    });
+    assert_eq!(disagree.outcome, Outcome::Refuse, "{disagree:?}");
+    assert_eq!(
+        disagree.reasons,
+        vec![
+            "second_kernel:failed".to_string(),
+            "kernel_disagreement:leanchecker=passed,nanoda=failed".to_string()
+        ]
+    );
+    assert_eq!(disagree.second_kernel, Some(SecondKernelStatus::Failed));
+    assert_replay_passed(&disagree);
+
+    // 6. A vacuous success (nanoda accepts an export with 0 declarations,
+    //    observed on v4.36.0): not a pass.
+    let vacuous = stub_nanoda(
+        "vacuous",
+        "#!/bin/sh\necho 'Checked 0 declarations with no typechecker errors'\n",
+    );
+    let empty = admit_with(&|i: &mut AdmitInput| {
+        i.bundled_second_kernel = true;
+        i.nanoda_bin = Some(vacuous.clone());
+    });
+    assert!(matches!(empty.outcome, Outcome::NoVerdict(_)), "{empty:?}");
+}
+
+#[test]
+fn second_kernel_does_not_change_an_axiom_closure_refusal() {
+    // A sorry is refused on the axiom closure before the second kernel is
+    // reached; requiring the second kernel does not change that outcome.
+    let _guard = LEAN.lock().expect("lean lock");
+    let dir = project("direct-sorry");
+    let (spec, signature, public_key) =
+        signed_spec_for(&dir, &[("SorryDirect", "SorryDirect.target")]);
+    let mut input = AdmitInput::new(dir.clone(), spec, signature, public_key);
+    input.bundled_second_kernel = true;
+    input.require_second_kernel = true;
+    let decision = session().admit(input);
+    assert_eq!(decision.outcome, Outcome::Refuse);
+    assert_eq!(decision.reasons, vec!["extra_axiom:sorryAx".to_string()]);
+    assert_eq!(decision.second_kernel, Some(SecondKernelStatus::NotReached));
+}
