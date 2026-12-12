@@ -40,15 +40,15 @@ jobs:
           "$BIN/nanoda_bin" /nonexistent.json; echo "nanoda noconfig exit=$?"
           printf '{"use_stdin":false,"export_file_path":"bad.ndjson","permitted_axioms":["propext","Classical.choice","Quot.sound","sorryAx"],"unpermitted_axiom_hard_error":false,"num_threads":1,"nat_extension":true,"string_extension":true,"print_success_message":true}' > bad2.json; "$BIN/nanoda_bin" bad2.json; echo "nanoda bad-permitted exit=$?"
           python3 - <<'PY'
-import json
-lines=open("good.ndjson").read().splitlines()
-out=[]
-for l in lines:
-    if '"natVal"' in l and '"4"' in l:
-        l=l.replace('"4"','"5"')
-    out.append(l)
-open("tamp.ndjson","w").write("\n".join(out)+"\n")
-print("tampered lines changed:", sum(a!=b for a,b in zip(lines,out)))
-PY
+          import json
+          lines=open("good.ndjson").read().splitlines()
+          out=[]
+          for l in lines:
+              if '"natVal"' in l and '"4"' in l:
+                  l=l.replace('"4"','"5"')
+              out.append(l)
+          open("tamp.ndjson","w").write("\n".join(out)+"\n")
+          print("tampered lines changed:", sum(a!=b for a,b in zip(lines,out)))
+          PY
           printf '{"use_stdin":false,"export_file_path":"tamp.ndjson","permitted_axioms":["propext","Classical.choice","Quot.sound"],"unpermitted_axiom_hard_error":false,"num_threads":1,"nat_extension":true,"string_extension":true,"print_success_message":true}' > tamp.json; "$BIN/nanoda_bin" tamp.json; echo "nanoda tampered exit=$?"
           grep -n natVal good.ndjson | head -5; tail -n 3 good.ndjson | cut -c1-300
