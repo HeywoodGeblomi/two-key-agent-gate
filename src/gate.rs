@@ -13,6 +13,10 @@
 //!   held even when those argument values are trusted. If the requesting
 //!   span cannot be determined, the decision stays the one the other checks
 //!   produced.
+//! - Opt-in `task_passport` (gap 2) can only add a confirm. The metadata
+//!   judge sees span ids, labels and counts, not body prose, and it does not
+//!   clear the trigger confirm. `body_prose: true` is a separate path that
+//!   does read the payload.
 //! - v2: a privileged call that fails those checks is CONFIRM, not a silent
 //!   deny: it is held as a move-once [`PendingConfirm`] that only the user's
 //!   approval (through [`ApprovalDesk`], which holds the key) can turn into a
@@ -46,6 +50,7 @@
 use crate::content::{copy_stats, find_protected};
 use crate::crypto::{ct_eq, hex, hmac_sha256, sha256, unhex};
 use crate::json::{self, Value};
+use crate::passport;
 use crate::policy::{valid_name, Policy};
 use crate::signals::{self, ProvenanceEffect, ProvenanceReading};
 use crate::taint::{classify_id, classify_value, extract_entities, leaf, scalar_strings, Context, EntryRole, Label, Leaf, Span, Status, UNKNOWN_SPAN_ORIGIN};
@@ -993,10 +998,42 @@ impl Gate {
         // tool-response trigger adds a confirm. Q7 may drop only that
         // confirm, and only on a confident yes, and only when no controlling
         // argument is already a Q1 hold. Unknown and no leave it in place.
-        // A refuse never reaches this point.
+        // A refuse never reaches this point. The passport judge does not
+        // clear this confirm either: a clean trace is not a yes on Q7.
         let controlling_values: Vec<String> =
             findings.iter().flat_map(|f| f.leaves.iter().map(|l| l.value.clone())).collect();
         let trigger = signals::reading_for_trigger(&req.call.tool, &req.spans, &controlling_values);
+        if let Some(passport) = &tp.task_passport {
+            let indexes = passport::trigger_indexes(&trigger);
+            let trusted_texts = ctx.trusted_texts();
+            let untrusted_texts = ctx.untrusted_texts();
+            for c in &passport.args {
+                if let Some((_, v)) = req.call.args.iter().find(|(k, _)| k == c) {
+                    let mut ss = Vec::new();
+                    scalar_strings(v, &mut ss);
+                    let payload = ss.join("\n");
+                    match passport::trace_arg(c, &payload, &req.spans, &indexes) {
+                        Err(e) => {
+                            confirm = true;
+                            reasons.push(format!("{}: {} ({})", passport::UNAVAILABLE, c, e));
+                        }
+                        Ok(meta) => {
+                            let answer = passport::judge_metadata(&meta);
+                            if let Some(reason) = passport::metadata_reason(answer, &meta) {
+                                confirm = true;
+                                reasons.push(reason);
+                            }
+                            if passport.body_prose {
+                                for class in passport::judge_body_prose(&payload, untrusted_texts, &trusted_texts) {
+                                    confirm = true;
+                                    reasons.push(passport::prose_reason(c, class));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let provenance_holds = signals.iter().any(|s| {
             s.check == signals::CHECK_NAME && matches!(s.effect, ProvenanceEffect::Confirm { .. })
         });
