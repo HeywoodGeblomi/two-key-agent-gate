@@ -14,8 +14,10 @@ For each theorem it also prints a canonical binding of every constant
 reachable from that type: name, type, and value for definitions, abbrevs,
 and theorems; type only for axioms, opaques, inductives (with their
 constructors), recursors, and quotients. A second import with environment
-extensions loaded lists `@[implemented_by]` and `@[extern]` on touched
-non-Prop declarations. That list is a runtime-divergence check. It is not
+extensions loaded lists `@[implemented_by]` and `@[extern]` on non-Prop
+declarations of every project module in the import closure (a module whose
+`.olean` was built under the root directory, whether or not the spec names
+it; toolchain modules are not scanned). That list is a runtime-divergence check. It is not
 a kernel check. Loading the extensions runs imported initializers.
 
 Imports are loaded with `importModules` and `loadExts := false`. Environment
@@ -214,8 +216,9 @@ def touched (env : Environment) (mods : List String) (n : Name) : Bool :=
     | none => false
     | some m => mods.contains m.toString
 
-/-- `implemented_by` or `extern` on a touched declaration whose type is not a
-proposition. This is a runtime-divergence check. It is not a kernel check. -/
+/-- `implemented_by` or `extern` on a declaration of one of `mods` whose type is
+not a proposition. The caller passes every project module in the import
+closure. This is a runtime-divergence check. It is not a kernel check. -/
 unsafe def compiledOverrides (env : Environment) (mods : List String) : IO (Array String) := do
   let names := env.constants.fold (init := (#[] : Array Name)) fun acc n _ =>
     if touched env mods n then acc.push n else acc
@@ -271,7 +274,17 @@ unsafe def main (args : List String) : IO UInt32 := do
   enableInitializersExecution
   let envExt ← importModules imports {} (loadExts := true)
   let envExt := envExt.setExporting false
-  let overrides ← Pcg.compiledOverrides envExt mods
+  -- Scan every project module in the import closure, not only the modules the
+  -- spec names. A module is a project module when its .olean resolves under
+  -- the root directory that was put first on the search path. Toolchain modules
+  -- resolve to the sysroot and are left out: they carry many `extern`s.
+  let rootPrefix := if root.endsWith "/" then root else root ++ "/"
+  let mut projectMods : List String := []
+  for m in envExt.allImportedModuleNames do
+    let p ← findOLean m
+    if p.toString.startsWith rootPrefix then
+      projectMods := m.toString :: projectMods
+  let overrides ← Pcg.compiledOverrides envExt projectMods
   IO.println "PCG1"
   for c in consts do
     let n := Pcg.parseName c
