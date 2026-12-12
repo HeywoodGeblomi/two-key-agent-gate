@@ -761,11 +761,19 @@ accepted. The human signs the SHA-256 of a spec file with an ed25519 key.
 The gate stores only the public key. That key is not the HMAC key on the
 decision log, so an agent that can write log lines still cannot sign a spec.
 
-The spec is a small text file. The first line is `proof-carrying-spec 2`.
-A file that still says `proof-carrying-spec 1` is rejected (`bad_spec`).
-Version 1 did not bind definitions. It is not interpreted as version 2.
-Re-probe the project and sign the new file. The second line is `toolchain`
-and a toolchain id, such as `leanprover/lean4:v4.36.0`. Each later line is
+The spec is a small text file. The first line is `proof-carrying-spec 2` or
+`proof-carrying-spec 3` (version 3 is described under "Bundled second
+kernel and spec version 3" below). A file that still says
+`proof-carrying-spec 1`, or any other version line, is rejected
+(`bad_spec`). Version 1 did not bind definitions. It is not interpreted as
+version 2. Re-probe the project and sign the new file. The second line is
+`toolchain` and a toolchain id. It must be the toolchain of the replay pin,
+`leanprover/lean4:v4.36.0`, and the project's `lean-toolchain` must say the
+same. A project that says something else is refused with
+`toolchain_mismatch`. A spec and project that agree on some other
+toolchain (Lean 4.35.0, say) are refused with `toolchain_unpinned`, before
+Lean runs: otherwise that toolchain would elaborate and replay the patch
+while the verdict named the 4.36.0 pin. Each later line is
 a module, a constant, the SHA-256 of that constant's elaborated statement,
 and the SHA-256 of the definition binding described below. The signature is
 over the raw file bytes. Changing a hash digit, the toolchain, or a newline
@@ -946,6 +954,78 @@ checker, and it does not run one. The tests of the hook use fixture
 scripts that print JSON. Those tests show how the three statuses are
 logged. A log line from a fixture script is not a second kernel accepting
 a theorem.
+
+### Bundled second kernel and spec version 3
+
+The Lean v4.36.0 toolchain ships an exporter and an independent kernel next
+to `leanchecker`: `leanexport` writes declarations as NDJSON and
+`nanoda_bin` 0.4.17 (a type checker written in Rust) checks that export.
+Three flags on `admit` use them. All three are off by default, and with all
+three off every earlier outcome is unchanged.
+
+- `--second-kernel-bundled` runs, after replay and the statement checker
+  passed, `leanexport <spec modules> -- <spec constants>` over the same
+  read-only `.olean` files and then `nanoda_bin` over the export. The `.olean`
+  hashes are compared again afterwards. The existing `--second-kernel PATH`
+  hook still runs after a bundled pass.
+- `--nanoda-bin PATH` replaces the toolchain's `nanoda_bin`. It implies
+  `--second-kernel-bundled`. The tests use it to put a stub in place.
+- `--require-second-kernel` holds any admission in which no second kernel
+  reported `passed`.
+
+**Spec version 3** puts that last requirement in the signed bytes. A
+version 3 file is a version 2 file with one more line, third, after
+`toolchain`:
+
+```
+proof-carrying-spec 3
+toolchain leanprover/lean4:v4.36.0
+require_second_kernel true
+<module> <constant> <statement hash> <definition hash>
+```
+
+The third line is exactly `require_second_kernel true` or
+`require_second_kernel false`. Anything else, a missing line, a repeated
+line, or the line after an entry is `bad_spec` (refused). A version 2 file
+that contains the line is also `bad_spec`: it is an entry with too few
+fields. Version 2 files parse and behave exactly as before. Because the
+line is under the signature, the patch cannot drop it, and neither can
+whoever starts the gate: changing `true` to `false`, or rewriting the file
+as version 2, changes the signed bytes and is `bad_signature`. With `true`
+the gate behaves as if `--require-second-kernel` were set, whatever flags
+the caller passed. The flag is not a substitute for a second kernel: a
+version 3 spec with `true` still needs one to be configured
+(`--second-kernel-bundled`, `--nanoda-bin`, or `--second-kernel`) and to
+report `passed`. `probe` does not write specs; a person writes the file and
+signs it.
+
+Outcomes of the second kernel (precedence is refuse, then hold, then
+confirm, then allow, so a refusal found earlier is never turned into a hold):
+
+| situation | outcome | reasons |
+| --- | --- | --- |
+| `nanoda_bin` rejects (a panic in its checker sources, exit 101) after `leanchecker --fresh` passed | Refuse | `second_kernel:failed`, `kernel_disagreement:leanchecker=passed,nanoda=failed` |
+| `leanchecker --fresh` rejects | Refuse | `olean_replay:failed` (the second kernel is not run) |
+| `nanoda_bin` or `leanexport` missing, a crash or signal, any other exit, a timeout, an export that fails, an export of 16 MiB or more, a spec constant missing from the export, or `Checked 0` declarations | Hold | `no_verdict:<reason>`, `second_kernel:nanoda_no_verdict` |
+| the second kernel is required (flag or version 3 `true`) and none was configured or none reported `passed` | Hold | `no_verdict:error`, `second_kernel:required_not_reached` |
+| `Checked N` with N > 0, no errors, every spec constant in the export | Allow if every other check passed | `admitted`, `second_kernel: passed` |
+
+nanoda exits 0 on an empty or truncated export, so the gate itself requires
+N > 0 and every spec constant to be present in the export.
+
+**The 16 MiB cap.** The gate keeps at most 16 MiB (16 * 1024 * 1024 bytes)
+of output from any Lean-side process. An export that reaches that size may
+have been cut off, and nanoda would accept the cut-off export, so an export
+of 16 MiB or more is not checked: it is a hold
+(`second_kernel:nanoda_no_verdict`), never a pass. The cap is a constant in
+`src/admit.rs`; it is not a flag. A unit test (`second_kernel_export_cap_is_16_mib`)
+covers the cut at the cap and the one-byte boundary. No test builds a real
+16 MiB export.
+
+The checked-in disagreement test (`second_kernel_admit_requires_both_kernels`)
+uses a stub `nanoda_bin` that panics the way nanoda does. It is not a
+declaration that the two real kernels disagree on. No such declaration is
+known: see `scenarios/rust-lean-boundary.md`, section 7.
 
 ### What the tests show
 

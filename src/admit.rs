@@ -15,6 +15,19 @@
 //! pretty-printer would not. Lean's `Expr.hash` is not used: it is 64 bits
 //! and it is not the byte string the human signed.
 //!
+//! A spec is version 2 or version 3. Version 3 adds one signed line,
+//! `require_second_kernel true` or `require_second_kernel false`, after the
+//! toolchain line. With `true`, an admission needs a second kernel that
+//! reported `passed`, whatever flags the caller passed; the requirement is
+//! part of the signed bytes, so the patch and the caller cannot drop it.
+//! Version 2 files parse and behave as before. Any other version is
+//! `bad_spec`.
+//!
+//! The spec's toolchain must be the toolchain of the replay pin (see
+//! [`pinned_toolchain`]). A spec naming another toolchain is refused with
+//! `toolchain_unpinned` before Lean runs, so the verdict's pin label is the
+//! toolchain that actually elaborated and replayed the patch.
+//!
 //! For each theorem the checker calls `Lean.collectAxioms` on the environment
 //! built from the freshly elaborated sources. The closure may contain
 //! `propext`, `Classical.choice`, and `Quot.sound`. Anything else refuses the
@@ -87,8 +100,25 @@ pub const ALLOWED_AXIOMS: &[&str] = &["Classical.choice", "Quot.sound", "propext
 
 const SPEC_MAGIC: &str = "proof-carrying-spec 2";
 const SPEC_MAGIC_V1: &str = "proof-carrying-spec 1";
+const SPEC_MAGIC_V3: &str = "proof-carrying-spec 3";
+const REQUIRE_SECOND_KERNEL_TRUE: &str = "require_second_kernel true";
+const REQUIRE_SECOND_KERNEL_FALSE: &str = "require_second_kernel false";
 const CHECKER_SRC: &str = include_str!("../lean/pcg_check.lean");
+/// Cap on what the gate captures from one Lean-side process, and so on the
+/// `leanexport` output the second kernel checks. An export of this many bytes
+/// or more is held (`second_kernel:nanoda_no_verdict`), never checked.
 const MAX_LEAN_OUT: usize = 16 * 1024 * 1024;
+
+/// The toolchain id a spec must name: the tag of the replay pin, written as
+/// `lean-toolchain` writes it (`leanprover/lean4:v4.36.0` for the pin
+/// `leanprover/lean4@v4.36.0 611c117…`).
+pub fn pinned_toolchain() -> String {
+    OLEAN_REPLAY_PIN
+        .split(' ')
+        .next()
+        .unwrap_or("")
+        .replacen('@', ":", 1)
+}
 
 /// One line of a spec: import `module`, look up `constant`, expect this
 /// statement hash and this definition-binding hash.
@@ -107,6 +137,9 @@ pub struct SpecEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Spec {
     pub toolchain: String,
+    /// Version 3 only: the signed requirement that a second kernel passed.
+    /// Always `false` for a version 2 spec.
+    pub require_second_kernel: bool,
     pub entries: Vec<SpecEntry>,
 }
 
@@ -269,6 +302,35 @@ pub fn render_spec(toolchain: &str, entries: &[SpecEntry]) -> Vec<u8> {
     out.push_str("toolchain ");
     out.push_str(toolchain);
     out.push('\n');
+    push_entries(&mut out, entries);
+    out.into_bytes()
+}
+
+/// Render a version 3 spec: the version 2 layout with a
+/// `require_second_kernel true|false` line after the toolchain line. The
+/// bytes returned are what a human signs.
+pub fn render_spec_v3(
+    toolchain: &str,
+    require_second_kernel: bool,
+    entries: &[SpecEntry],
+) -> Vec<u8> {
+    let mut out = String::new();
+    out.push_str(SPEC_MAGIC_V3);
+    out.push('\n');
+    out.push_str("toolchain ");
+    out.push_str(toolchain);
+    out.push('\n');
+    out.push_str(if require_second_kernel {
+        REQUIRE_SECOND_KERNEL_TRUE
+    } else {
+        REQUIRE_SECOND_KERNEL_FALSE
+    });
+    out.push('\n');
+    push_entries(&mut out, entries);
+    out.into_bytes()
+}
+
+fn push_entries(out: &mut String, entries: &[SpecEntry]) {
     for entry in entries {
         out.push_str(&entry.module);
         out.push(' ');
@@ -279,7 +341,6 @@ pub fn render_spec(toolchain: &str, entries: &[SpecEntry]) -> Vec<u8> {
         out.push_str(&entry.definition_hash);
         out.push('\n');
     }
-    out.into_bytes()
 }
 
 /// Parse a spec. The file is not rewritten. Empty theorem lists are rejected:
@@ -291,12 +352,12 @@ pub fn parse_spec(bytes: &[u8]) -> Result<Spec, String> {
     }
     let mut lines = text.lines();
     let magic = lines.next().ok_or("spec is empty")?;
-    if magic == SPEC_MAGIC_V1 {
-        return Err("spec version 1 is rejected".into());
-    }
-    if magic != SPEC_MAGIC {
-        return Err("spec magic mismatch".into());
-    }
+    let version3 = match magic {
+        SPEC_MAGIC_V1 => return Err("spec version 1 is rejected".into()),
+        SPEC_MAGIC => false,
+        SPEC_MAGIC_V3 => true,
+        _ => return Err("spec magic mismatch".into()),
+    };
     let toolchain_line = lines.next().ok_or("spec is missing a toolchain line")?;
     let toolchain = toolchain_line
         .strip_prefix("toolchain ")
@@ -304,6 +365,23 @@ pub fn parse_spec(bytes: &[u8]) -> Result<Spec, String> {
     if toolchain.is_empty() || toolchain.chars().any(|c| c.is_whitespace()) {
         return Err("spec toolchain must be one token".into());
     }
+    // Version 3: exactly one `require_second_kernel true|false` line, third.
+    // Version 2 has no such line; one there is an entry line with too few
+    // fields and is rejected below.
+    let require_second_kernel = if version3 {
+        match lines.next() {
+            Some(REQUIRE_SECOND_KERNEL_TRUE) => true,
+            Some(REQUIRE_SECOND_KERNEL_FALSE) => false,
+            _ => {
+                return Err(
+                    "spec v3 line 3 must be 'require_second_kernel true' or 'require_second_kernel false'"
+                        .into(),
+                )
+            }
+        }
+    } else {
+        false
+    };
     let mut entries = Vec::new();
     let mut seen = BTreeSet::new();
     for line in lines {
@@ -346,6 +424,7 @@ pub fn parse_spec(bytes: &[u8]) -> Result<Spec, String> {
     }
     Ok(Spec {
         toolchain: toolchain.to_string(),
+        require_second_kernel,
         entries,
     })
 }
@@ -558,6 +637,19 @@ impl AdmitSession {
                 None,
             );
         }
+        // The replay pin names one toolchain. A spec (signed, and equal to the
+        // project's `lean-toolchain`) for any other would be elaborated and
+        // replayed by that other toolchain while the verdict names this pin.
+        if spec.toolchain != pinned_toolchain() {
+            return refuse(
+                &digest,
+                vec!["toolchain_unpinned".into()],
+                None,
+                Some(OleanReplayStatus::NotReached),
+                source,
+                None,
+            );
+        }
         let boxed = Arc::new(Mutex::new(None));
         let boxed_worker = Arc::clone(&boxed);
         let timeout = self.timeout;
@@ -613,6 +705,7 @@ pub fn probe(
 ) -> Result<Vec<CheckedTheorem>, AdmitDecision> {
     let spec = Spec {
         toolchain: toolchain.to_string(),
+        require_second_kernel: false,
         entries: entries
             .iter()
             .map(|(module, constant)| SpecEntry {
@@ -958,7 +1051,8 @@ fn check_project(
             decision
         }
         SecondKernelOutcome::Status(status)
-            if input.require_second_kernel && status != SecondKernelStatus::Passed =>
+            if (input.require_second_kernel || spec.require_second_kernel)
+                && status != SecondKernelStatus::Passed =>
         {
             // Required and not reached: absence of a second verdict is not a
             // pass. Held, never allowed.
@@ -1954,7 +2048,7 @@ fn run_bundled_second_kernel(
             return SecondKernelOutcome::NoVerdict(NoVerdictReason::Error)
         }
     };
-    if export.trim().is_empty() || export.len() >= MAX_LEAN_OUT {
+    if export_unusable(&export) {
         return SecondKernelOutcome::NoVerdict(NoVerdictReason::Error);
     }
     let exported = export_declaration_names(&export);
@@ -1988,6 +2082,12 @@ fn run_bundled_second_kernel(
         Ok(RunResult::Timeout) => SecondKernelOutcome::NoVerdict(NoVerdictReason::Timeout),
         Err(reason) => SecondKernelOutcome::NoVerdict(reason),
     }
+}
+
+/// An export that is empty, or that reached the capture cap (so it may have
+/// been cut off), is no verdict: nanoda would accept a truncated export.
+fn export_unusable(export: &str) -> bool {
+    export.trim().is_empty() || export.len() >= MAX_LEAN_OUT
 }
 
 fn classify_nanoda_success(stdout: &str) -> SecondKernelOutcome {
@@ -2461,6 +2561,162 @@ mod tests {
         assert_eq!(decision.outcome, Outcome::Refuse);
         assert_eq!(decision.reasons, vec!["toolchain_mismatch".to_string()]);
         assert_eq!(decision.second_kernel, Some(SecondKernelStatus::NotReached));
+    }
+
+    #[test]
+    fn spec_toolchain_other_than_the_pin_is_refused_before_lean() {
+        assert_eq!(pinned_toolchain(), TOOLCHAIN);
+        for toolchain in [
+            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.37.0",
+            "leanprover/lean4:nightly-2026-01-01",
+        ] {
+            for v3 in [false, true] {
+                let project = scratch_project("unpinned", "Clean.lean", "-- unused\n");
+                // The project agrees with the spec, so the mismatch check passes
+                // and only the pin check is left.
+                fs::write(project.join("lean-toolchain"), format!("{toolchain}\n")).unwrap();
+                let entries = [entry("Clean", "Clean.target", "stmt")];
+                let spec = if v3 {
+                    render_spec_v3(toolchain, false, &entries)
+                } else {
+                    render_spec(toolchain, &entries)
+                };
+                let (sig, pk) = sign_spec(&SEED, &spec);
+                let session = AdmitSession::new(Duration::from_millis(200), 1).unwrap();
+                let decision =
+                    session.admit(AdmitInput::new(project, spec, sig.to_vec(), pk.to_vec()));
+                assert_eq!(decision.outcome, Outcome::Refuse, "{toolchain} v3={v3}");
+                assert_eq!(decision.reasons, vec!["toolchain_unpinned".to_string()]);
+                assert_eq!(decision.second_kernel, Some(SecondKernelStatus::NotReached));
+                assert_eq!(decision.olean_replay, Some(OleanReplayStatus::NotReached));
+                assert_eq!(decision.olean_replay_pin, OLEAN_REPLAY_PIN);
+                assert!(decision.build_network.is_none());
+                assert!(!decision.admitted());
+            }
+        }
+    }
+
+    #[test]
+    fn spec_v3_roundtrip_and_strict_parse() {
+        let entries = vec![entry("Clean", "Clean.target", "stmt")];
+        for flag in [true, false] {
+            let bytes = render_spec_v3(TOOLCHAIN, flag, &entries);
+            let parsed = parse_spec(&bytes).unwrap();
+            assert_eq!(parsed.toolchain, TOOLCHAIN);
+            assert_eq!(parsed.require_second_kernel, flag);
+            assert_eq!(parsed.entries, entries);
+        }
+        // A version 2 spec never requires the second kernel.
+        let v2 = render_spec(TOOLCHAIN, &entries);
+        assert!(!parse_spec(&v2).unwrap().require_second_kernel);
+        assert!(v2.starts_with(b"proof-carrying-spec 2\n"));
+
+        let v2_text = String::from_utf8(v2).unwrap();
+        let entry_lines = v2_text.lines().skip(2).collect::<Vec<_>>().join("\n") + "\n";
+        let head3 = format!("proof-carrying-spec 3\ntoolchain {TOOLCHAIN}\n");
+        let good = format!("{head3}require_second_kernel true\n{entry_lines}");
+        assert!(parse_spec(good.as_bytes()).is_ok());
+
+        // The third line is exactly one of two strings.
+        for bad in [
+            "require_second_kernel True\n",
+            "require_second_kernel TRUE\n",
+            "require_second_kernel 1\n",
+            "require_second_kernel yes\n",
+            "require_second_kernel\n",
+            "require_second_kernel  true\n",
+            "require_second_kernel true \n",
+            "require_second_kernel true extra\n",
+            "Require_second_kernel true\n",
+            "require_second_kernel=true\n",
+            "require_second_kernel: true\n",
+            "require_second_nanoda true\n",
+            "\n",
+        ] {
+            let text = format!("{head3}{bad}{entry_lines}");
+            assert!(parse_spec(text.as_bytes()).is_err(), "{bad:?}");
+        }
+        // Missing (an entry line where the flag line belongs).
+        assert!(parse_spec(format!("{head3}{entry_lines}").as_bytes()).is_err());
+        // Repeated, or placed after the entries.
+        let twice = format!("{head3}require_second_kernel true\nrequire_second_kernel true\n{entry_lines}");
+        assert!(parse_spec(twice.as_bytes()).is_err());
+        let late = format!("{head3}{entry_lines}require_second_kernel true\n");
+        assert!(parse_spec(late.as_bytes()).is_err());
+        // A flag line in a version 2 spec is an unknown field.
+        let in_v2 = format!(
+            "proof-carrying-spec 2\ntoolchain {TOOLCHAIN}\nrequire_second_kernel true\n{entry_lines}"
+        );
+        assert!(parse_spec(in_v2.as_bytes()).is_err());
+        // A version 3 spec with no theorems is still not an admission.
+        assert!(parse_spec(format!("{head3}require_second_kernel true\n").as_bytes()).is_err());
+        // Unknown versions and near misses.
+        for magic in [
+            "proof-carrying-spec 0",
+            "proof-carrying-spec 4",
+            "proof-carrying-spec 03",
+            "proof-carrying-spec 3 ",
+            "proof-carrying-spec  3",
+            "Proof-Carrying-Spec 3",
+            "proof-carrying-spec",
+        ] {
+            let text = format!("{magic}\ntoolchain {TOOLCHAIN}\nrequire_second_kernel true\n{entry_lines}");
+            let err = parse_spec(text.as_bytes()).unwrap_err();
+            assert!(err.contains("magic mismatch"), "{magic:?}: {err}");
+        }
+        // Extra fields on an entry line are refused in version 3 as in version 2.
+        let extra = format!("{head3}require_second_kernel false\n{}", entry_lines.replace('\n', " x\n"));
+        assert!(parse_spec(extra.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn spec_v3_flag_flip_or_downgrade_breaks_the_signature() {
+        let project = scratch_project("v3-flip", "Clean.lean", "-- unused\n");
+        let entries = vec![entry("Clean", "Clean.target", "stmt")];
+        let spec = render_spec_v3(TOOLCHAIN, true, &entries);
+        let (sig, pk) = sign_spec(&SEED, &spec);
+        let text = String::from_utf8(spec.clone()).unwrap();
+        let flipped = text
+            .replace("require_second_kernel true", "require_second_kernel false")
+            .into_bytes();
+        let downgraded = text
+            .replacen("proof-carrying-spec 3", "proof-carrying-spec 2", 1)
+            .replace("require_second_kernel true\n", "")
+            .into_bytes();
+        for edited in [flipped, downgraded] {
+            assert_ne!(edited, spec);
+            // Each edit is itself a well-formed spec; only the signature stops it.
+            assert!(parse_spec(&edited).is_ok());
+            let session = AdmitSession::new(Duration::from_secs(2), 1).unwrap();
+            let decision = session.admit(AdmitInput::new(
+                project.clone(),
+                edited,
+                sig.to_vec(),
+                pk.to_vec(),
+            ));
+            assert_eq!(decision.outcome, Outcome::Refuse);
+            assert_eq!(decision.reasons, vec!["bad_signature".to_string()]);
+            assert_ne!(decision.second_kernel, Some(SecondKernelStatus::Passed));
+        }
+    }
+
+    #[test]
+    fn second_kernel_export_cap_is_16_mib() {
+        assert_eq!(MAX_LEAN_OUT, 16 * 1024 * 1024);
+        // A stream longer than the cap is cut at the cap, and a cut-off export
+        // is unusable: nanoda would accept a truncated one.
+        let mut long = std::io::Cursor::new(vec![b'a'; MAX_LEAN_OUT + 4096]);
+        let captured = read_capped(&mut long);
+        assert_eq!(captured.len(), MAX_LEAN_OUT);
+        assert!(export_unusable(&captured));
+        // Exactly the cap is unusable; one byte under is not.
+        assert!(export_unusable(&"a".repeat(MAX_LEAN_OUT)));
+        assert!(!export_unusable(&"a".repeat(MAX_LEAN_OUT - 1)));
+        // Empty and blank exports are unusable too.
+        assert!(export_unusable(""));
+        assert!(export_unusable(" \n\t\n"));
+        assert!(!export_unusable("{\"meta\":{}}\n"));
     }
 
     #[test]

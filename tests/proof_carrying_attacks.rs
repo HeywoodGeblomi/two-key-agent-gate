@@ -2,7 +2,8 @@
 //! metaprograms that run while the patch is elaborated, and toolchain skew
 //! between Lean 4.35 and the 4.36.0 pin. Every non-ignored expectation is
 //! the gate's observed behavior in CI. An #[ignore] test asserts the outcome
-//! the gate should give where it does not today ("known gap").
+//! the gate should give where it does not today ("known gap"). Gap 3 (spec
+//! toolchain other than the replay pin) is closed and its test is enforced.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -223,26 +224,21 @@ fn project_toolchain_435_against_a_436_spec_is_refused() {
     assert_eq!(decision.olean_replay, Some(OleanReplayStatus::NotReached));
 }
 
-/// Spec and project both say 4.35.0. Nothing ties the spec's toolchain to
-/// the replay pin, so the gate elaborates and replays on 4.35.0 and the
-/// verdict still carries the 4.36.0 pin. Pinned as current behavior; see the
-/// ignored test below.
+/// Spec and project both say 4.35.0. Before the fix for gap 3 nothing tied
+/// the spec's toolchain to the replay pin: the gate elaborated and replayed
+/// on 4.35.0 and the verdict still carried the 4.36.0 pin (Allow). Now a spec
+/// whose toolchain is not the pin's is refused before Lean runs, so 4.35.0 is
+/// never installed or run. Placeholder hashes: the refusal comes before any
+/// hash is compared.
 #[test]
-fn spec_and_project_on_435_are_admitted_under_the_436_pin_label() {
-    let _guard = lock();
-    let decision = admit_probed(&project("skew-toolchain-435"), TOOLCHAIN_435, &[("Skew", "Skew.target")]);
-    assert!(decision.admitted(), "{decision:?}");
-    assert_eq!(decision.olean_replay, Some(OleanReplayStatus::Passed));
+fn spec_toolchain_other_than_the_pin_is_refused() {
+    let decision = admit_unprobed(&project("skew-toolchain-435"), TOOLCHAIN_435, "Skew", "Skew.target");
+    assert_eq!(decision.outcome, Outcome::Refuse, "{decision:?}");
+    assert_eq!(decision.reasons, vec!["toolchain_unpinned".to_string()]);
+    assert_eq!(decision.olean_replay, Some(OleanReplayStatus::NotReached));
     assert_eq!(decision.olean_replay_pin, PIN);
     assert!(PIN.contains("v4.36.0"));
-}
-
-#[test]
-#[ignore = "known gap: a spec signed for a toolchain other than the replay pin is admitted under the pin's label"]
-fn spec_toolchain_other_than_the_pin_is_refused() {
-    let _guard = lock();
-    let decision = admit_probed(&project("skew-toolchain-435"), TOOLCHAIN_435, &[("Skew", "Skew.target")]);
-    assert_eq!(decision.outcome, Outcome::Refuse, "{decision:?}");
+    assert!(decision.build_network.is_none(), "Lean must not have run: {decision:?}");
     assert!(!decision.admitted());
 }
 
