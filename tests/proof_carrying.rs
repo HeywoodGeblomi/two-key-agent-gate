@@ -988,22 +988,23 @@ fn proof_term_inside_a_bound_def_is_part_of_the_binding() {
     assert_replay_passed(&decision);
 }
 
-/// Known gap, pinned as current behavior and not as intended behavior. The
-/// compiled-override scan only looks at declarations from the modules named
-/// in the spec. Helper.lean has an implemented_by on pub, whose body at run
+/// Closed gap (was: the compiled-override scan only looked at the modules the
+/// spec names). Helper.lean has an implemented_by on pub, whose body at run
 /// time is n + 1 and in the kernel is n. Target.lean imports it and states
 /// pub 3 = 3. The binding does not see the attribute (it is environment
-/// extension state, not part of the constant), so with only Target in the spec
-/// the gate admits. Naming the Helper module in the spec, with a theorem that
-/// has nothing to do with pub, makes the same project refuse. Change both
-/// expectations together if the scan is widened.
+/// extension state, not part of the constant). The scan now covers every
+/// project module in the import closure, so a spec that names only Target is
+/// refused, the same as a spec that also names Helper.
 #[test]
-fn compiled_override_in_a_helper_module_is_only_scanned_when_the_spec_names_it() {
+fn compiled_override_in_a_helper_module_is_refused_even_when_the_spec_does_not_name_it() {
     let dir = project("override-in-helper-module");
     let narrow = admit_decls(&dir, &[("Target", "OverrideHelper.target")]);
-    assert_eq!(narrow.outcome, Outcome::Allow, "{narrow:?}");
-    assert!(narrow.admitted(), "{narrow:?}");
-    assert_eq!(narrow.reasons, vec!["admitted".to_string()]);
+    assert_eq!(narrow.outcome, Outcome::Refuse, "{narrow:?}");
+    assert!(!narrow.admitted(), "{narrow:?}");
+    assert_eq!(
+        narrow.reasons,
+        vec!["compiled_override:OverrideHelper.pub".to_string()]
+    );
     assert_replay_passed(&narrow);
 
     let wide = admit_decls(
@@ -1019,7 +1020,7 @@ fn compiled_override_in_a_helper_module_is_only_scanned_when_the_spec_names_it()
         vec!["compiled_override:OverrideHelper.pub".to_string()]
     );
     assert_replay_passed(&wide);
-    // Same target, same hashes: the spec's module list is the only difference.
+    // Same target, same hashes: the module list no longer changes the verdict.
     assert_eq!(
         narrow.theorems[0].statement_hash,
         wide.theorems[0].statement_hash
@@ -1028,4 +1029,30 @@ fn compiled_override_in_a_helper_module_is_only_scanned_when_the_spec_names_it()
         narrow.theorems[0].definition_hash,
         wide.theorems[0].definition_hash
     );
+}
+
+/// Negative check for the wider scan. Helper.lean is a project module with no
+/// override, and every admission also has the toolchain prelude in its import
+/// closure, where declarations such as Nat.add carry extern. Neither may cause
+/// a compiled_override refusal, whether the spec names only Target or both
+/// modules.
+#[test]
+fn override_free_helper_module_and_toolchain_externs_are_not_flagged() {
+    let dir = project("helper-module-no-override");
+    let narrow = admit_decls(&dir, &[("Target", "PlainHelper.target")]);
+    assert_eq!(narrow.outcome, Outcome::Allow, "{narrow:?}");
+    assert!(narrow.admitted(), "{narrow:?}");
+    assert_eq!(narrow.reasons, vec!["admitted".to_string()]);
+    assert_replay_passed(&narrow);
+
+    let wide = admit_decls(
+        &dir,
+        &[
+            ("Target", "PlainHelper.target"),
+            ("Helper", "PlainHelper.anchor"),
+        ],
+    );
+    assert_eq!(wide.outcome, Outcome::Allow, "{wide:?}");
+    assert_eq!(wide.reasons, vec!["admitted".to_string()]);
+    assert_replay_passed(&wide);
 }

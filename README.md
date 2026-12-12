@@ -844,7 +844,10 @@ is `olean_replay:changed`. This reason is a runtime-divergence guard. It
 is not a kernel-soundness check. The kernel accepts the declaration either
 way. A declaration whose type is a proposition is not flagged: it is erased
 at runtime. Declarations from the toolchain prelude are not flagged, even
-when they carry `extern`.
+when they carry `extern`. The scan covers every project module in the import
+closure, whether or not a spec entry names it. A module counts as a project
+module when its `.olean` resolves under the build directory; toolchain
+modules resolve to the sysroot.
 On Lean 4.36.0, `sorry` and `admit` appear as `sorryAx`. `native_decide`
 does not use `Lean.ofReduceBool` or `Lean.ofReduceNat` on that toolchain.
 It adds a fresh axiom named like `<decl>._native.native_decide.ax_1_1`;
@@ -978,8 +981,8 @@ type is admitted when its closure stays inside the allowlist, replay
 accepts the `.olean`, and the definition binding matches. A helper used
 only in the proof is outside that binding, so changing its value does not
 change either hash. `compiled_override` does not make compiled code follow
-the kernel term. It refuses `@[implemented_by]` and `@[extern]` on touched
-non-Prop declarations. A proposition with those attributes is not refused
+the kernel term. It refuses `@[implemented_by]` and `@[extern]` on non-Prop
+declarations of any project module in the import closure. A proposition with those attributes is not refused
 for this reason. `not_reached` on either replay field is not a check.
 `olean_replay: passed` is not a second kernel.
 

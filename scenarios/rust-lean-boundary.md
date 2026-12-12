@@ -23,7 +23,7 @@ In order, all in Rust except the Lean processes it starts:
 3. Replay: `leanchecker --fresh` on each spec module, with `.olean` hashes taken before and after replay and around the statement checker.
 4. Statement match on the elaborated term (statement hash) and definition binding (definition hash). Not source text and not a pretty-printed string.
 5. Axiom closure: `Lean.collectAxioms` per theorem against the closed allowlist `propext`, `Classical.choice`, `Quot.sound`. Anything else refuses.
-6. Compiled overrides: `@[implemented_by]` / `@[extern]` on non-proposition project declarations.
+6. Compiled overrides: `@[implemented_by]` / `@[extern]` on non-proposition declarations of every project module in the import closure, whether or not the spec names the module. Toolchain modules are not scanned.
 
 The source scan for `sorry`, `admit`, `native_decide`, `axiom` is logged as `advisory` only. **The boundary is not a token scan**: no step admits or refuses on source tokens.
 
@@ -57,7 +57,7 @@ The opposite error is pinned by `type_of_sorry_statement_is_admitted_on_axiom_cl
 ## 5. Out of scope and still open
 
 - Prose ↔ statement faithfulness: the gate checks that the signed statement is the one proved, not that it means what a claim says (sorry-detect `claims/` is the place for that).
-- Proof-only helpers are outside the definition binding (by design, PR #33); they are covered by the axiom closure and replay, not by the hash. Section 6 pins what that does and does not cover, and one gap in the compiled-override scan.
+- Proof-only helpers are outside the definition binding (by design, PR #33); they are covered by the axiom closure and replay, not by the hash. Section 6 pins what that does and does not cover, and records one gap in the compiled-override scan that is now closed.
 - Replay uses the same kernel that elaborated the patch; no independent second kernel is run in CI (`--second-kernel` is a hook).
 - Metaprograms run during elaboration (file writes, processes); see README "What this does not catch".
 - Toolchain skew: this gate pins Lean 4.36.0, sorry-detect pins 4.35.0. The axiom-name shapes above were observed on 4.35.0 in sorry-detect and on 4.36.0 here; a future toolchain may name them differently, which the closed allowlist tolerates.
@@ -72,11 +72,11 @@ What the binding hashes (`lean/pcg_check.lean`, `bindingText`): it starts from t
 | public helper theorem, then a different helper (other statement, other body, a private definition) with the same target | unchanged | clean | admitted under the old spec | `proof_only_helper_can_change_body_and_statement_without_changing_binding` |
 | data helper with a placeholder body, used only as a witness | unchanged (same hashes as the honest witness) | `sorryAx` through the helper's value | Refuse `extra_axiom:sorryAx`; the honest twin is admitted | `sorry_in_a_proof_only_def_helper_is_refused_on_axiom_closure` |
 | proof term inside a definition that the statement mentions | changes with the proof term | clean | Refuse `definition_drift` on a harmless edit | `proof_term_inside_a_bound_def_is_part_of_the_binding` |
-| `implemented_by` on a statement-bound definition in a module the spec does not name | does not see the attribute | clean | **admitted** (gap) | `compiled_override_in_a_helper_module_is_only_scanned_when_the_spec_names_it` |
+| `implemented_by` on a statement-bound definition in a module the spec does not name | does not see the attribute | clean | Refuse `compiled_override:<name>` (gap closed; was admitted) | `compiled_override_in_a_helper_module_is_refused_even_when_the_spec_does_not_name_it` |
 
 Readings:
 
 - A changed helper cannot make the admitted theorem false: the kernel replays the proof against the signed statement. The binding is therefore not needed for helpers that are only in the proof, and it gives no pin on them either. If a human wants a helper fixed, it has to appear in the statement or get its own spec entry.
 - The closure is transitive through helper values as well as helper theorems (the earlier hidden-sorry and native fixtures are theorems and macros; this adds a data definition).
 - The binding hashes the value of every reachable definition, so proofs embedded in a bound definition are part of it. That produces a false refusal on a semantically empty edit, never a false admission.
-- **Gap.** `touched` in `compiledOverrides` keeps only constants whose defining module is in the spec's module list, and `src/admit.rs` passes `spec_modules(spec)`. A helper module that carries `@[implemented_by]` or `@[extern]` on a non-proposition is not scanned unless a spec entry names that module. The binding cannot catch it either: the attribute is extension state, not part of the `ConstantInfo`. The theorem stays true about the kernel definition, so this is a runtime-versus-kernel divergence of the kind step 6 of section 2 is meant to refuse. This change does not alter the gate. Suggested fix, for the owner to decide: scan every project module in the import closure (all modules the build produced, not the toolchain's), or have the Rust side add them to the checker's override-scan list while leaving replay on the spec modules. Both expectations in the pinned test change with it.
+- **Gap, closed.** The compiled-override scan used to keep only constants whose defining module was in the spec's module list (`src/admit.rs` passes `spec_modules(spec)`), so a helper module carrying `@[implemented_by]` or `@[extern]` on a non-proposition was admitted unless a spec entry named it. The binding cannot catch these either: the attribute is extension state, not part of the `ConstantInfo`. The theorem stays true about the kernel definition, so this was a runtime-versus-kernel divergence of the kind step 6 of section 2 refuses. Fix, in `lean/pcg_check.lean` only: `main` now passes `compiledOverrides` every module of the import closure whose `.olean` resolves under the build root (the first search-path entry). Toolchain modules resolve to the sysroot and are excluded, so `Nat.add` and the other prelude `extern`s are not flagged. Replay stays on the spec modules. The pinned test was renamed and its narrow-spec expectation changed from Allow to Refuse `compiled_override:OverrideHelper.pub`; `override_free_helper_module_and_toolchain_externs_are_not_flagged` is the negative check.
