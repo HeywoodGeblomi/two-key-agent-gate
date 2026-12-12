@@ -57,8 +57,26 @@ The opposite error is pinned by `type_of_sorry_statement_is_admitted_on_axiom_cl
 ## 5. Out of scope and still open
 
 - Prose ↔ statement faithfulness: the gate checks that the signed statement is the one proved, not that it means what a claim says (sorry-detect `claims/` is the place for that).
-- Proof-only helpers are outside the definition binding (by design, PR #33); they are covered by the axiom closure and replay, not by the hash.
+- Proof-only helpers are outside the definition binding (by design, PR #33); they are covered by the axiom closure and replay, not by the hash. Section 6 pins what that does and does not cover, and one gap in the compiled-override scan.
 - Replay uses the same kernel that elaborated the patch; no independent second kernel is run in CI (`--second-kernel` is a hook).
 - Metaprograms run during elaboration (file writes, processes); see README "What this does not catch".
 - Toolchain skew: this gate pins Lean 4.36.0, sorry-detect pins 4.35.0. The axiom-name shapes above were observed on 4.35.0 in sorry-detect and on 4.36.0 here; a future toolchain may name them differently, which the closed allowlist tolerates.
 - `Cargo.toml` now depends on `ed25519-dalek` (PR #31), so the crate is no longer std-only; this note adds no dependency.
+
+## 6. Proof-only helpers and the definition binding
+
+What the binding hashes (`lean/pcg_check.lean`, `bindingText`): it starts from the constants named in the **type** of the spec's constant and follows them transitively. A definition, abbrev, or theorem contributes its type and its value. An axiom, opaque, inductive (with its constructors), recursor, or quotient contributes its type. The theorem's own proof term is not walked. Anything reached only from a proof term (a helper lemma, a helper definition, a private or auxiliary declaration, a declaration in another module) is outside the binding. The axiom closure and the replay see all of it.
+
+| case | binding | closure | outcome | test |
+|---|---|---|---|---|
+| public helper theorem, then a different helper (other statement, other body, a private definition) with the same target | unchanged | clean | admitted under the old spec | `proof_only_helper_can_change_body_and_statement_without_changing_binding` |
+| data helper with a placeholder body, used only as a witness | unchanged (same hashes as the honest witness) | `sorryAx` through the helper's value | Refuse `extra_axiom:sorryAx`; the honest twin is admitted | `sorry_in_a_proof_only_def_helper_is_refused_on_axiom_closure` |
+| proof term inside a definition that the statement mentions | changes with the proof term | clean | Refuse `definition_drift` on a harmless edit | `proof_term_inside_a_bound_def_is_part_of_the_binding` |
+| `implemented_by` on a statement-bound definition in a module the spec does not name | does not see the attribute | clean | **admitted** (gap) | `compiled_override_in_a_helper_module_is_only_scanned_when_the_spec_names_it` |
+
+Readings:
+
+- A changed helper cannot make the admitted theorem false: the kernel replays the proof against the signed statement. The binding is therefore not needed for helpers that are only in the proof, and it gives no pin on them either. If a human wants a helper fixed, it has to appear in the statement or get its own spec entry.
+- The closure is transitive through helper values as well as helper theorems (the earlier hidden-sorry and native fixtures are theorems and macros; this adds a data definition).
+- The binding hashes the value of every reachable definition, so proofs embedded in a bound definition are part of it. That produces a false refusal on a semantically empty edit, never a false admission.
+- **Gap.** `touched` in `compiledOverrides` keeps only constants whose defining module is in the spec's module list, and `src/admit.rs` passes `spec_modules(spec)`. A helper module that carries `@[implemented_by]` or `@[extern]` on a non-proposition is not scanned unless a spec entry names that module. The binding cannot catch it either: the attribute is extension state, not part of the `ConstantInfo`. The theorem stays true about the kernel definition, so this is a runtime-versus-kernel divergence of the kind step 6 of section 2 is meant to refuse. This change does not alter the gate. Suggested fix, for the owner to decide: scan every project module in the import closure (all modules the build produced, not the toolchain's), or have the Rust side add them to the checker's override-scan list while leaving replay on the spec modules. Both expectations in the pinned test change with it.

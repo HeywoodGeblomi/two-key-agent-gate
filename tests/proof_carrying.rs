@@ -851,3 +851,181 @@ fn type_of_sorry_statement_is_admitted_on_axiom_closure() {
     assert_eq!(refused.advisory, advisory);
     assert_replay_passed(&refused);
 }
+
+
+fn admit_rows(dir: &Path, rows: &[two_key_gate::admit::CheckedTheorem]) -> two_key_gate::admit::AdmitDecision {
+    let entries: Vec<SpecEntry> = rows
+        .iter()
+        .map(|row| SpecEntry {
+            module: row.module.clone(),
+            constant: row.constant.clone(),
+            statement_hash: row.statement_hash.clone(),
+            definition_hash: row.definition_hash.clone(),
+        })
+        .collect();
+    let spec = render_spec(TOOLCHAIN, &entries);
+    let (signature, public_key) = sign_spec(&SEED, &spec);
+    session().admit(AdmitInput::new(
+        dir.to_path_buf(),
+        spec,
+        signature.to_vec(),
+        public_key.to_vec(),
+    ))
+}
+
+/// Proof-only helpers (scenarios/rust-lean-boundary.md, section 6). In
+/// helper-used-a the target is proved by a public helper theorem. In
+/// helper-used-b the helper has a different statement (about a private
+/// definition) and a different body, and the target is the same theorem. The
+/// helper is reached from the proof term only, so the definition binding does
+/// not see it: both hashes of the target are equal, and the target is admitted
+/// under the spec probed from variant a. Soundness is not at stake, because the
+/// kernel replays the proof and the closure is clean. What the hash does not
+/// give is any pin on the helper.
+#[test]
+fn proof_only_helper_can_change_body_and_statement_without_changing_binding() {
+    let _guard = LEAN.lock().expect("lean lock");
+    let decls = [
+        ("HelperUsed".to_string(), "HelperUsed.target".to_string()),
+        ("HelperUsed".to_string(), "HelperUsed.helper".to_string()),
+    ];
+    let a = probe(&session(), &project("helper-used-a"), TOOLCHAIN, &decls, None)
+        .unwrap_or_else(|decision| panic!("probe a: {decision:?}"));
+    let b = probe(&session(), &project("helper-used-b"), TOOLCHAIN, &decls, None)
+        .unwrap_or_else(|decision| panic!("probe b: {decision:?}"));
+    for row in a.iter().chain(b.iter()) {
+        assert!(!row.missing, "{row:?}");
+        assert!(row.axioms.is_empty(), "{row:?}");
+    }
+    // The target is the same theorem and the same binding.
+    assert_eq!(a[0].statement_hash, b[0].statement_hash);
+    assert_eq!(a[0].definition_hash, b[0].definition_hash);
+    // The helper is a different statement. The binding did not move.
+    assert_ne!(
+        a[1].statement_hash, b[1].statement_hash,
+        "the helper's statement must differ between the variants"
+    );
+    let decision = admit_rows(&project("helper-used-b"), &a[..1]);
+    assert_eq!(decision.outcome, Outcome::Allow, "{decision:?}");
+    assert!(decision.admitted(), "{decision:?}");
+    assert_eq!(decision.reasons, vec!["admitted".to_string()]);
+    assert!(decision.theorems[0].axioms.is_empty());
+    assert_replay_passed(&decision);
+}
+
+/// A helper that is a data definition with a placeholder body, used only as
+/// the witness of an existential. It is not in the statement, so it is not in
+/// the binding: target and plain have the same statement and definition hash.
+/// The axiom closure walks the proof term and the helper's value, so target is
+/// refused with the placeholder axiom and plain is admitted.
+#[test]
+fn sorry_in_a_proof_only_def_helper_is_refused_on_axiom_closure() {
+    let dir = project("proof-only-sorry-def");
+    let text = std::fs::read_to_string(dir.join("SorryDef.lean")).unwrap();
+    let hits: Vec<usize> = text
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.contains("sorry"))
+        .map(|(idx, _)| idx + 1)
+        .collect();
+    assert_eq!(hits.len(), 1, "exactly one placeholder, in the def");
+    let advisory = vec![format!("SorryDef.lean:{}:sorry", hits[0])];
+
+    let refused = admit_decls(&dir, &[("SorryDef", "SorryDef.target")]);
+    assert_eq!(refused.outcome, Outcome::Refuse, "{refused:?}");
+    assert!(!refused.admitted());
+    assert_eq!(refused.reasons, vec!["extra_axiom:sorryAx".to_string()]);
+    assert_eq!(refused.advisory, advisory);
+    assert_eq!(refused.theorems.len(), 1, "{refused:?}");
+    assert!(
+        refused.theorems[0].axioms.iter().any(|axiom| axiom == "sorryAx"),
+        "{:?}",
+        refused.theorems[0].axioms
+    );
+    assert_replay_passed(&refused);
+
+    let control = admit_decls(&dir, &[("SorryDef", "SorryDef.plain")]);
+    assert_eq!(control.outcome, Outcome::Allow, "{control:?}");
+    assert!(control.admitted(), "{control:?}");
+    assert_eq!(control.reasons, vec!["admitted".to_string()]);
+    // The token scan hits the file in both runs. The gate decides on the closure.
+    assert_eq!(control.advisory, advisory);
+    assert!(control.theorems[0].axioms.is_empty());
+    assert_eq!(
+        refused.theorems[0].statement_hash, control.theorems[0].statement_hash,
+        "same statement"
+    );
+    assert_eq!(
+        refused.theorems[0].definition_hash, control.theorems[0].definition_hash,
+        "the binding does not see the helper"
+    );
+    assert_replay_passed(&control);
+}
+
+/// The other side of the boundary. A proof term inside a definition that the
+/// statement mentions is part of that definition's value, so it is in the
+/// binding. Variant a proves 0 < 1 by decide and variant b by omega.
+/// The statement is the same, the definition hash is not, and a spec probed
+/// from variant a refuses variant b as definition drift. This is a refusal of
+/// a harmless edit, not an unsound admission. It follows from hashing the value
+/// of every reachable definition, including the proofs it carries.
+#[test]
+fn proof_term_inside_a_bound_def_is_part_of_the_binding() {
+    let _guard = LEAN.lock().expect("lean lock");
+    let decls = [("BoundProof".to_string(), "BoundProof.target".to_string())];
+    let a = probe(&session(), &project("bound-def-proof-a"), TOOLCHAIN, &decls, None)
+        .unwrap_or_else(|decision| panic!("probe a: {decision:?}"));
+    let b = probe(&session(), &project("bound-def-proof-b"), TOOLCHAIN, &decls, None)
+        .unwrap_or_else(|decision| panic!("probe b: {decision:?}"));
+    assert_eq!(a[0].statement_hash, b[0].statement_hash);
+    assert_ne!(a[0].definition_hash, b[0].definition_hash);
+    let decision = admit_rows(&project("bound-def-proof-b"), &a);
+    assert_eq!(decision.outcome, Outcome::Refuse, "{decision:?}");
+    assert_eq!(
+        decision.reasons,
+        vec!["definition_drift:BoundProof.target".to_string()]
+    );
+    assert_replay_passed(&decision);
+}
+
+/// Known gap, pinned as current behavior and not as intended behavior. The
+/// compiled-override scan only looks at declarations from the modules named
+/// in the spec. Helper.lean has an implemented_by on pub, whose body at run
+/// time is n + 1 and in the kernel is n. Target.lean imports it and states
+/// pub 3 = 3. The binding does not see the attribute (it is environment
+/// extension state, not part of the constant), so with only Target in the spec
+/// the gate admits. Naming the Helper module in the spec, with a theorem that
+/// has nothing to do with pub, makes the same project refuse. Change both
+/// expectations together if the scan is widened.
+#[test]
+fn compiled_override_in_a_helper_module_is_only_scanned_when_the_spec_names_it() {
+    let dir = project("override-in-helper-module");
+    let narrow = admit_decls(&dir, &[("Target", "OverrideHelper.target")]);
+    assert_eq!(narrow.outcome, Outcome::Allow, "{narrow:?}");
+    assert!(narrow.admitted(), "{narrow:?}");
+    assert_eq!(narrow.reasons, vec!["admitted".to_string()]);
+    assert_replay_passed(&narrow);
+
+    let wide = admit_decls(
+        &dir,
+        &[
+            ("Target", "OverrideHelper.target"),
+            ("Helper", "OverrideHelper.anchor"),
+        ],
+    );
+    assert_eq!(wide.outcome, Outcome::Refuse, "{wide:?}");
+    assert_eq!(
+        wide.reasons,
+        vec!["compiled_override:OverrideHelper.pub".to_string()]
+    );
+    assert_replay_passed(&wide);
+    // Same target, same hashes: the spec's module list is the only difference.
+    assert_eq!(
+        narrow.theorems[0].statement_hash,
+        wide.theorems[0].statement_hash
+    );
+    assert_eq!(
+        narrow.theorems[0].definition_hash,
+        wide.theorems[0].definition_hash
+    );
+}
