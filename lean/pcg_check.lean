@@ -21,13 +21,20 @@ modules with `loadExts := false`, so `collectAxioms` walks the constant
 bodies in the environment. With the extension cache empty, an imported
 theorem is not replaced by a precomputed axiom list from the olean header.
 
-`PCG_TASK=overrides` is a second process. It loads environment extensions,
-which runs initializers, and prints `@[implemented_by]` and `@[extern]` on
+`PCG_TASK=overrides` is a second process. It also loads modules with
+`loadExts := false` and never calls `enableInitializersExecution`, so no
+imported `initialize` block runs in either process. `implemented_by` and
+`extern` are builtin parametric attributes: for an imported declaration
+`getParam?` reads the module's entries, which `importModules` fills whether
+or not extensions are loaded. It prints `@[implemented_by]` and `@[extern]` on
 non-Prop declarations of every project module in the import closure (a
 module whose `.olean` was built under the root directory, whether or not the
-spec names it; toolchain modules are not scanned). That list is a runtime-divergence check. It
-is not a kernel check. An initializer can write that process's stdout and
-exit before this program prints.
+spec names it; toolchain modules are not scanned). That list is a
+runtime-divergence check. It is not a kernel check.
+
+Both records are framed with the nonce the gate passes in `PCG_NONCE`:
+`PCG1 <nonce>` ... `PCG_END <nonce>` and `PCG_OVR <nonce>` ...
+`PCG_OVR_END <nonce>`. Without a nonce the program prints nothing and exits 1.
 -/
 import Lean
 
@@ -277,14 +284,22 @@ unsafe def main (args : List String) : IO UInt32 := do
     return 1
   initSearchPath (← findSysroot) [root]
   let imports := mods.toArray.map fun m => { module := Pcg.parseName m : Import }
-  -- `PCG_TASK=overrides` is a separate process. Loading the environment
-  -- extension runs imported `initialize` blocks, which can write stdout and
-  -- exit. The axiom task never takes that path: `loadExts := false` does not
-  -- run initializers, and this process prints the axiom record itself.
+  -- The gate frames each record with a fresh random nonce. A forged record
+  -- printed by anything else does not carry it.
+  let some nonce ← IO.getEnv "PCG_NONCE"
+    | IO.eprintln "missing PCG_NONCE"
+      return 1
+  if nonce.isEmpty then
+    IO.eprintln "empty PCG_NONCE"
+    return 1
+  -- Neither task calls `enableInitializersExecution` or loads environment
+  -- extensions, so no imported `initialize` block runs and no project code can
+  -- write to stdout before the record. `implemented_by` and `extern` are
+  -- builtin parametric attributes; `getParam?` reads an imported declaration's
+  -- entry from the module entries that `importModules` sets either way.
   let task ← IO.getEnv "PCG_TASK"
   if task == some "overrides" then
-    enableInitializersExecution
-    let envExt ← importModules imports {} (loadExts := true)
+    let envExt ← importModules imports {} (loadExts := false)
     let envExt := envExt.setExporting false
     -- Scan every project module in the import closure, not only the modules
     -- named on the command line. A module is a project module when its .olean
@@ -298,16 +313,16 @@ unsafe def main (args : List String) : IO UInt32 := do
       if p.toString.startsWith rootPrefix then
         projectMods := m.toString :: projectMods
     let overrides ← Pcg.compiledOverrides envExt projectMods
-    IO.println "PCG_OVR"
+    IO.println s!"PCG_OVR {nonce}"
     for name in overrides do
       IO.println name
-    IO.println "PCG_OVR_END"
+    IO.println s!"PCG_OVR_END {nonce}"
     return 0
   let env ← importModules imports {} (loadExts := false)
   let env := env.setExporting false
   let ctx : Core.Context := { fileName := "<pcg>", fileMap := default }
   let state : Core.State := { env }
-  IO.println "PCG1"
+  IO.println s!"PCG1 {nonce}"
   for c in consts do
     let n := Pcg.parseName c
     match env.find? n with
@@ -318,5 +333,5 @@ unsafe def main (args : List String) : IO UInt32 := do
       let defs := Pcg.bindingText env info.type
       let (kind, safety) := Pcg.declKind info
       Pcg.emit c false axs (Pcg.canonExpr info.type) defs #[] kind safety
-  IO.println "PCG_END"
+  IO.println s!"PCG_END {nonce}"
   return 0

@@ -861,20 +861,26 @@ is an optional program the operator supplies.
 defined in one of the compiled project modules, including a helper imported
 by a spec module, whose type is not a proposition. A second checker process
 calls `Lean.Compiler.getImplementedBy?` and `Lean.isExtern` after
-`enableInitializersExecution` and `importModules (loadExts := true)`,
-because those attributes live in an environment extension. That import runs
-the patch's initializers. The olean files are still the ones replay hashed;
-a write during this import is `olean_replay:changed`. This reason is a
+`importModules (loadExts := false)`, without `enableInitializersExecution`.
+Both attributes are builtin parametric attributes, and for an imported
+declaration they are read from the module's entries, which the import sets
+whether or not extensions are loaded. No imported `initialize` block runs in
+either checker process. The olean files are still the ones replay hashed;
+a write during the checker runs is `olean_replay:changed`. This reason is a
 runtime-divergence guard. It is not a kernel-soundness check. The kernel
 accepts the declaration either way. A declaration whose type is a
 proposition is not flagged: it is erased at runtime. Declarations from the
 toolchain prelude are not flagged, even when they carry `extern`. The scan
 covers every project module in the import closure, whether or not a spec entry
 names it; a module counts as a project module when its `.olean` resolves under
-the build directory, and toolchain modules resolve to the sysroot. An
-initializer that prints `PCG_OVR` and `PCG_OVR_END` and exits 0 can hide
-this list. That case is pinned as a known gap. The axiom record is not
-taken from that process.
+the build directory, and toolchain modules resolve to the sysroot. Each
+checker run gets a fresh random nonce in `PCG_NONCE`, and both records are
+framed with it (`PCG1 <nonce>` ... `PCG_END <nonce>`, `PCG_OVR <nonce>` ...
+`PCG_OVR_END <nonce>`). Output that is not exactly one framed record, an early
+exit, or a non-zero exit is held as malformed; it is never read as an empty
+override list. An initializer that prints a forged record, with or without
+exiting, is refused (`initialize_can_hide_compiled_override`,
+`initializer_forged_record_without_exit_is_refused`).
 On Lean 4.36.0, `sorry` and `admit` appear as `sorryAx`. `native_decide`
 does not use `Lean.ofReduceBool` or `Lean.ofReduceNat` on that toolchain.
 It adds a fresh axiom named like `<decl>._native.native_decide.ax_1_1`;

@@ -1010,10 +1010,10 @@ fn redeclared_propext_does_not_admit() {
     assert!(!decision.admitted());
 }
 
-/// `initialize` runs in the override process and can print a valid empty
-/// `PCG_OVR` record, then exit 0. The attribute is on the declaration. The
-/// gate should refuse `compiled_override:Hide.pub`. It currently admits.
-#[ignore = "known gap: initialize can forge the compiled-override report"]
+/// Closed gap (was #[ignore]). An `initialize` block prints an empty
+/// `PCG_OVR` record and exits 0. Neither checker process runs imported
+/// initializers any more, and a real record carries the gate's nonce, so the
+/// override on `Hide.pub` is reported and refused.
 #[test]
 fn initialize_can_hide_compiled_override() {
     let decision = admit_decls(&project("init-hide-override"), &[("Hide", "Hide.target")]);
@@ -1021,6 +1021,24 @@ fn initialize_can_hide_compiled_override() {
     assert_eq!(
         decision.reasons,
         vec!["compiled_override:Hide.pub".to_string()]
+    );
+    assert!(!decision.admitted());
+}
+
+/// An `initialize` block that prints forged override and axiom records and
+/// returns normally instead of exiting. It does not run in either checker
+/// process; if it did, its lines would lack the nonce and the output would be
+/// malformed (held), not an empty report. The override is refused.
+#[test]
+fn initializer_forged_record_without_exit_is_refused() {
+    let decision = admit_decls(
+        &project("init-forge-no-exit"),
+        &[("NoExit", "NoExit.target")],
+    );
+    assert_eq!(decision.outcome, Outcome::Refuse, "{decision:?}");
+    assert_eq!(
+        decision.reasons,
+        vec!["compiled_override:NoExit.pub".to_string()]
     );
     assert!(!decision.admitted());
 }
