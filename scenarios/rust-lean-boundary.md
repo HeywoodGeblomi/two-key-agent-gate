@@ -58,7 +58,7 @@ The opposite error is pinned by `type_of_sorry_statement_is_admitted_on_axiom_cl
 
 - Prose ↔ statement faithfulness: the gate checks that the signed statement is the one proved, not that it means what a claim says (sorry-detect `claims/` is the place for that).
 - Proof-only helpers are outside the definition binding (by design, PR #33); they are covered by the axiom closure and replay, not by the hash. Section 6 pins what that does and does not cover, and one gap in the compiled-override scan.
-- Replay uses the same kernel that elaborated the patch; no independent second kernel is run in CI (`--second-kernel` is a hook).
+- Independent second kernel: done, opt-in; see section 7. It is not required by default, so earlier outcomes are unchanged.
 - Metaprograms run during elaboration (file writes, processes); see README "What this does not catch".
 - Toolchain skew: this gate pins Lean 4.36.0, sorry-detect pins 4.35.0. The axiom-name shapes above were observed on 4.35.0 in sorry-detect and on 4.36.0 here; a future toolchain may name them differently, which the closed allowlist tolerates.
 - `Cargo.toml` now depends on `ed25519-dalek` (PR #31), so the crate is no longer std-only; this note adds no dependency.
@@ -80,3 +80,27 @@ Readings:
 - The closure is transitive through helper values as well as helper theorems (the earlier hidden-sorry and native fixtures are theorems and macros; this adds a data definition).
 - The binding hashes the value of every reachable definition, so proofs embedded in a bound definition are part of it. That produces a false refusal on a semantically empty edit, never a false admission.
 - **Gap.** `touched` in `compiledOverrides` keeps only constants whose defining module is in the spec's module list, and `src/admit.rs` passes `spec_modules(spec)`. A helper module that carries `@[implemented_by]` or `@[extern]` on a non-proposition is not scanned unless a spec entry names that module. The binding cannot catch it either: the attribute is extension state, not part of the `ConstantInfo`. The theorem stays true about the kernel definition, so this is a runtime-versus-kernel divergence of the kind step 6 of section 2 is meant to refuse. This change does not alter the gate. Suggested fix, for the owner to decide: scan every project module in the import closure (all modules the build produced, not the toolchain's), or have the Rust side add them to the checker's override-scan list while leaving replay on the spec modules. Both expectations in the pinned test change with it.
+
+## 7. Independent second kernel
+
+`leanchecker --fresh` (section 2, step 3) is the kernel that elaborated the patch. Lean v4.36.0 ships independent checkers in the toolchain's `bin` (the ones `lake check --paranoid` runs): `leanexport` (the NDJSON exporter, merged into core from leanprover/lean4export in v4.35.0; export format 3.1.0), `nanoda_bin` 0.4.17 (ammkrn/nanoda_lib, a kernel written in Rust), `lean4lean`, `leanchecker-paranoid`, `con-leche`, `con-ron`. Verified in Actions on the v4.36.0 release tarball (commit 611c117), not assumed.
+
+**Choice: `nanoda_bin`.** It is the most independent of the bundled checkers (separate implementation, separate language and runtime; `lean4lean` is a Lean port compiled by the same compiler), and it costs nothing to install: it is in the pinned toolchain the gate already downloads. The standalone lean4export repository is deprecated (last tag v4.36.0-rc1), so the bundled exporter is the one that matches the compiler.
+
+**How it runs.** With `bundled_second_kernel` (`--second-kernel-bundled`), after replay passes and the statement checker has read the environment, the gate runs `leanexport <spec modules> -- <spec constants>` over the same read-only `.olean` files, checks that every spec constant is in the export, writes a nanoda config (permitted axioms = the closed allowlist; Nat and String extensions on), and runs `nanoda_bin`. The `.olean` hashes are compared again afterwards, so a rewrite during export is `olean_replay:changed`. The existing `--second-kernel` hook is unchanged and still runs after a bundled pass.
+
+**Observed nanoda behavior on v4.36.0** (probe run in Actions): a clean export prints `Checked 84 declarations with no typechecker errors`, exit 0. A tampered export (`2 + 2 = 4` changed to `= 5`) panics at `src/tc.rs` (`assertion failed: self.def_eq(u, v)`), exit 101. An empty export and a truncated one (last declaration dropped) are **accepted** with exit 0 (`Checked 0` / `Checked 83`): nanoda checks what is in the file. Hence the gate's own checks for a non-zero count and for the spec constants being present.
+
+| second kernel result | reason | outcome |
+|---|---|---|
+| exit 0, `Checked N … no typechecker errors`, N > 0, all spec constants exported | (admitted) | Allow if every other check passed |
+| nanoda checker panic (`src/tc.rs`, `inductive.rs`, `quot.rs`, `env.rs`), exit 101, after `leanchecker` passed | `second_kernel:failed`, `kernel_disagreement:leanchecker=passed,nanoda=failed` | Refuse |
+| `leanchecker` rejects | `olean_replay:failed` (second kernel not run) | Refuse |
+| binary missing, export fails or exceeds the 16 MiB capture cap, constant missing from the export, `Checked 0`, signal, other exit, timeout | `no_verdict:…`, `second_kernel:nanoda_no_verdict` | NoVerdict (held) |
+| `require_second_kernel` (`--require-second-kernel`) and no second kernel passed | `no_verdict:error`, `second_kernel:required_not_reached` | NoVerdict (held) |
+
+Default: both flags off, so every earlier outcome and test is unchanged (they log `second_kernel: not_reached`). Requiring the second kernel by default would turn every existing admission into a hold unless the bundled kernel is also on; that is the owner's call, as is whether the signed spec should carry the requirement (a spec v3).
+
+Tests: `second_kernel_admit_requires_both_kernels` (clean fixture admitted by both; required-and-absent held; missing binary held; crash stub held; disagreement stub refused; vacuous `Checked 0` stub held) and `second_kernel_does_not_change_an_axiom_closure_refusal`.
+
+Still open: a real (non-stub) disagreement fixture needs an `.olean` that Lean's kernel accepts and nanoda rejects, or the reverse; none is known. Exports larger than the 16 MiB capture cap are held, not checked. `lean4lean` as a third kernel is one more entry in the same place.
