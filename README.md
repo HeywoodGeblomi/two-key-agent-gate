@@ -827,27 +827,54 @@ checker's result is discarded and the patch is refused the same way. Nothing
 between replay and the statement checker rebuilds the project or runs `lake`.
 
 The statement checker imports the modules with environment extensions left
-uninitialized and calls `Lean.collectAxioms` for each named constant. The
-closure may contain `propext`, `Classical.choice`, and `Quot.sound`. Any
-other constant refuses the patch. The logged reasons are
-`extra_axiom:<names>`, `statement_drift:<thm>`, `definition_drift:<thm>`,
-`compiled_override:<name>`, and `missing_theorem:<thm>`.
+uninitialized and calls `Lean.collectAxioms` for each named constant. That
+process does not run imported `initialize` blocks, so an initializer cannot
+print the axiom record and exit. The closure may contain `propext`,
+`Classical.choice`, and `Quot.sound`. Any other constant refuses the patch.
+The named constant must be a theorem or a safe definition. The logged
+reasons are `extra_axiom:<names>`, `decl_kind:<kind>:<constant>`,
+`statement_drift:<thm>`, `definition_drift:<thm>`,
+`compiled_override:<name>`, `missing_theorem:<thm>`, and
+`toolchain_shadow:<root>`.
+
+`decl_kind` is `unsafe`, `opaque`, or another non-theorem kind.
+`unsafe def p : False := p` elaborates on this toolchain with an empty axiom
+list. The kind check refuses it. A `partial def` is stored as an opaque
+constant, also with an empty axiom list, and is refused as
+`decl_kind:opaque`. A safe `def` of a proposition is admitted when the
+other checks pass: the kernel checked the body.
+
+`toolchain_shadow` refuses a project module whose root is `Init`, `Lean`,
+`Lake`, or `Std`. `LEAN_PATH` lists the build directory before the
+toolchain, so a file with one of those names would be the module the
+compiler loads. A partial tree fails closed today; the reason is the
+refusal, before Lean runs.
+
+`--public-key`, `--lean-bin`, `--replay-bin`, `--elan-bin`, and
+`--second-kernel` are arguments of the process that invokes the gate. The
+patch does not select them. `--public-key` is the trust root for the spec
+signature. `--lean-bin` and `--replay-bin` replace the pinned toolchain, and
+the verdict records `olean_replay_source` as `override`. `--second-kernel`
+is an optional program the operator supplies.
 
 `compiled_override` is `@[implemented_by]` or `@[extern]` on a declaration
-defined in one of the compiled project modules whose type is not a
-proposition. The checker calls `Lean.Compiler.getImplementedBy?` and
-`Lean.isExtern` after `enableInitializersExecution` and
-`importModules (loadExts := true)`, because those attributes live in an
-environment extension. That import runs the patch's initializers. The
-olean files are still the ones replay hashed; a write during this import
-is `olean_replay:changed`. This reason is a runtime-divergence guard. It
-is not a kernel-soundness check. The kernel accepts the declaration either
-way. A declaration whose type is a proposition is not flagged: it is erased
-at runtime. Declarations from the toolchain prelude are not flagged, even
-when they carry `extern`. The scan covers every project module in the import
-closure, whether or not a spec entry names it. A module counts as a project
-module when its `.olean` resolves under the build directory; toolchain
-modules resolve to the sysroot.
+defined in one of the compiled project modules, including a helper imported
+by a spec module, whose type is not a proposition. A second checker process
+calls `Lean.Compiler.getImplementedBy?` and `Lean.isExtern` after
+`enableInitializersExecution` and `importModules (loadExts := true)`,
+because those attributes live in an environment extension. That import runs
+the patch's initializers. The olean files are still the ones replay hashed;
+a write during this import is `olean_replay:changed`. This reason is a
+runtime-divergence guard. It is not a kernel-soundness check. The kernel
+accepts the declaration either way. A declaration whose type is a
+proposition is not flagged: it is erased at runtime. Declarations from the
+toolchain prelude are not flagged, even when they carry `extern`. The scan
+covers every project module in the import closure, whether or not a spec entry
+names it; a module counts as a project module when its `.olean` resolves under
+the build directory, and toolchain modules resolve to the sysroot. An
+initializer that prints `PCG_OVR` and `PCG_OVR_END` and exits 0 can hide
+this list. That case is pinned as a known gap. The axiom record is not
+taken from that process.
 On Lean 4.36.0, `sorry` and `admit` appear as `sorryAx`. `native_decide`
 does not use `Lean.ofReduceBool` or `Lean.ofReduceNat` on that toolchain.
 It adds a fresh axiom named like `<decl>._native.native_decide.ax_1_1`;
@@ -969,9 +996,14 @@ and `compiled_override:Override.pub`. `Override.propProof : True` carries
 ### What this does not catch
 
 Elaboration runs the patch's metaprograms before replay, so a patch can
-write files or spawn a process during the build. Replay reads the `.olean`
-files that are on disk after that build. It does not re-run the patch's
-elaborator. A process that changes an `.olean` and restores the same bytes
+write files or spawn a process during the build. After that compiler
+exits, the gate kills its process group, and the checker source is written
+outside the build directory. A child that stays in the group, or that only
+watches the build directory for `pcg_check.lean`, does not replace the
+checker. A child that calls `setsid` and then finds the private checker
+file can still replace it; that replacement was not shown to admit. Replay
+reads the `.olean` files that are on disk after that build. It does not
+re-run the patch's elaborator. A process that changes an `.olean` and restores the same bytes
 before replay exits is not distinguished from one that did not write. The
 toolchain's own `.olean` files live outside the hashed build directory;
 replay trusts them. The allowlist includes the standard classical axioms,
