@@ -29,11 +29,12 @@
 //! `decl_kind:<kind>:<constant>`. `unsafe def p : False := p` elaborates and
 //! its axiom closure is empty; the kind check is what refuses it.
 //!
-//! The axiom record is printed by a Lean process that does not run imported
-//! `initialize` blocks. A second process reports `@[implemented_by]` and
-//! `@[extern]`. That second process does run initializers, and an initializer
-//! that prints `PCG_OVR` / `PCG_OVR_END` and exits 0 can hide those
-//! attributes. The checker source is not written into the build directory.
+//! The axiom record and the `@[implemented_by]` / `@[extern]` report come from
+//! two Lean processes. Neither runs imported `initialize` blocks: both load
+//! modules with `loadExts := false` and never enable initializer execution.
+//! Each record is framed with a fresh random nonce passed in `PCG_NONCE`;
+//! output that is not exactly one framed record is malformed (held), never an
+//! empty report. The checker source is not written into the build directory.
 //!
 //! A timeout, a non-zero Lean exit, or checker output that is not the
 //! expected record is [`Outcome::NoVerdict`]. The patch is held. The wait and
@@ -1374,11 +1375,20 @@ fn run_statement_checker(
     for entry in &spec.entries {
         args.push(entry.constant.clone());
     }
+    let nonce = checker_nonce()?;
     let left = time_left(started, timeout)?;
-    let mut rows = match run_tool(lean, build, &args, left, iso.network, None, Some("axioms"))? {
+    let mut rows = match run_tool(
+        lean,
+        build,
+        &args,
+        left,
+        iso.network,
+        None,
+        Some(("axioms", nonce.as_str())),
+    )? {
         RunResult::Timeout => return Err(NoVerdictReason::Timeout),
         RunResult::Exit(_) => return Err(NoVerdictReason::Error),
-        RunResult::Ok(captured) => parse_checker_output(&captured.stdout, spec)?,
+        RunResult::Ok(captured) => parse_checker_output(&captured.stdout, spec, &nonce)?,
     };
     let left = time_left(started, timeout)?;
     let overrides = match run_tool(
@@ -1388,11 +1398,11 @@ fn run_statement_checker(
         left,
         iso.network,
         None,
-        Some("overrides"),
+        Some(("overrides", nonce.as_str())),
     )? {
         RunResult::Timeout => Err(NoVerdictReason::Timeout),
         RunResult::Exit(_) => Err(NoVerdictReason::Error),
-        RunResult::Ok(captured) => parse_override_output(&captured.stdout),
+        RunResult::Ok(captured) => parse_override_output(&captured.stdout, &nonce),
     };
     match overrides {
         Ok(names) => {
@@ -1435,22 +1445,40 @@ fn private_checker_dir() -> Result<PathBuf, NoVerdictReason> {
     Ok(dir)
 }
 
-fn parse_override_output(stdout: &str) -> Result<Vec<String>, NoVerdictReason> {
+/// 16 random bytes as hex. Each checker run gets its own. A record printed by
+/// anything that does not know it is malformed.
+fn checker_nonce() -> Result<String, NoVerdictReason> {
+    let mut bytes = [0u8; 16];
+    fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .map_err(|_| NoVerdictReason::Error)?;
+    Ok(hex(&bytes))
+}
+
+/// Exactly one record: `PCG_OVR <nonce>` first, `PCG_OVR_END <nonce>` last,
+/// names in between. Any other first line, an unframed `PCG` line inside, a
+/// missing end, or output after the end is malformed.
+fn parse_override_output(stdout: &str, nonce: &str) -> Result<Vec<String>, NoVerdictReason> {
+    let start = format!("PCG_OVR {nonce}");
+    let end = format!("PCG_OVR_END {nonce}");
     let mut lines = stdout
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty());
-    if lines.next() != Some("PCG_OVR") {
+    if lines.next() != Some(start.as_str()) {
         return Err(NoVerdictReason::Malformed);
     }
     let mut names = Vec::new();
     let mut saw_end = false;
     for line in lines {
-        if line == "PCG_OVR_END" {
+        if saw_end {
+            return Err(NoVerdictReason::Malformed);
+        }
+        if line == end {
             saw_end = true;
             continue;
         }
-        if saw_end {
+        if line.starts_with("PCG") {
             return Err(NoVerdictReason::Malformed);
         }
         names.push(line.to_string());
@@ -1481,20 +1509,29 @@ fn spec_modules(spec: &Spec) -> Vec<String> {
     modules
 }
 
-fn parse_checker_output(stdout: &str, spec: &Spec) -> Result<Vec<EnvRow>, NoVerdictReason> {
+fn parse_checker_output(
+    stdout: &str,
+    spec: &Spec,
+    nonce: &str,
+) -> Result<Vec<EnvRow>, NoVerdictReason> {
+    let start = format!("PCG1 {nonce}");
+    let end = format!("PCG_END {nonce}");
     let mut lines = stdout.lines().filter(|line| !line.trim().is_empty());
-    if lines.next().map(str::trim) != Some("PCG1") {
+    if lines.next().map(str::trim) != Some(start.as_str()) {
         return Err(NoVerdictReason::Malformed);
     }
     let mut body = Vec::new();
     let mut saw_end = false;
     for line in lines {
         let line = line.trim();
-        if line == "PCG_END" {
+        if saw_end {
+            return Err(NoVerdictReason::Malformed);
+        }
+        if line == end {
             saw_end = true;
             continue;
         }
-        if saw_end {
+        if line.starts_with("PCG") {
             return Err(NoVerdictReason::Malformed);
         }
         body.push(line.to_string());
@@ -1800,14 +1837,15 @@ fn run_tool(
     timeout: Duration,
     network: BuildNetwork,
     path_prefix: Option<&Path>,
-    checker_task: Option<&str>,
+    checker_task: Option<(&str, &str)>,
 ) -> Result<RunResult, NoVerdictReason> {
     let mut cmd = wrap_command(bin, network);
     cmd.args(args);
     cmd.current_dir(build);
     cmd.env("LEAN_PATH", build);
-    if let Some(task) = checker_task {
+    if let Some((task, nonce)) = checker_task {
         cmd.env("PCG_TASK", task);
+        cmd.env("PCG_NONCE", nonce);
     }
     if let Some(prefix) = path_prefix {
         let mut path = std::ffi::OsString::from(prefix);
@@ -2425,6 +2463,51 @@ mod tests {
         assert_eq!(decision.second_kernel, Some(SecondKernelStatus::NotReached));
     }
 
+    #[test]
+    fn override_record_must_carry_the_nonce() {
+        let n = "00ff";
+        assert_eq!(
+            super::parse_override_output("PCG_OVR 00ff\nA.pub\nPCG_OVR_END 00ff\n", n),
+            Ok(vec!["A.pub".to_string()])
+        );
+        assert_eq!(
+            super::parse_override_output("PCG_OVR 00ff\nPCG_OVR_END 00ff\n", n),
+            Ok(Vec::new())
+        );
+        // A forged record without the nonce, then the real one.
+        assert_eq!(
+            super::parse_override_output(
+                "PCG_OVR\nPCG_OVR_END\nPCG_OVR 00ff\nA.pub\nPCG_OVR_END 00ff\n",
+                n
+            ),
+            Err(NoVerdictReason::Malformed)
+        );
+        // A forged empty record and an early exit.
+        assert_eq!(
+            super::parse_override_output("PCG_OVR\nPCG_OVR_END\n", n),
+            Err(NoVerdictReason::Malformed)
+        );
+        assert_eq!(
+            super::parse_override_output("PCG_OVR 1234\nPCG_OVR_END 1234\n", n),
+            Err(NoVerdictReason::Malformed)
+        );
+        assert_eq!(
+            super::parse_override_output("PCG_OVR 00ff\nA.pub\n", n),
+            Err(NoVerdictReason::Malformed)
+        );
+        assert_eq!(
+            super::parse_override_output("PCG_OVR 00ff\nPCG_OVR_END 00ff\nextra\n", n),
+            Err(NoVerdictReason::Malformed)
+        );
+        assert_eq!(
+            super::parse_override_output("PCG_OVR 00ff\nPCG_OVR_END\nPCG_OVR_END 00ff\n", n),
+            Err(NoVerdictReason::Malformed)
+        );
+        assert_eq!(super::parse_override_output("", n), Err(NoVerdictReason::Malformed));
+        assert_ne!(super::checker_nonce().unwrap(), super::checker_nonce().unwrap());
+        assert_eq!(super::checker_nonce().unwrap().len(), 32);
+    }
+
     fn fake_lean_ok() -> String {
         r#"#!/bin/sh
 out=""
@@ -2441,10 +2524,10 @@ if [ -n "$out" ]; then
   exit 0
 fi
 if [ "$PCG_TASK" = "overrides" ]; then
-  printf '%s\n' 'PCG_OVR' 'PCG_OVR_END'
+  printf '%s\n' "PCG_OVR $PCG_NONCE" "PCG_OVR_END $PCG_NONCE"
   exit 0
 fi
-printf '%s\n' 'PCG1' '{"theorem":"Clean.target","missing":false,"axioms":[],"statement":"stmt-v1","definitions":"","compiled_overrides":[],"kind":"thm","safety":"safe"}' 'PCG_END'
+printf '%s\n' "PCG1 $PCG_NONCE" '{"theorem":"Clean.target","missing":false,"axioms":[],"statement":"stmt-v1","definitions":"","compiled_overrides":[],"kind":"thm","safety":"safe"}' "PCG_END $PCG_NONCE"
 "#
         .to_string()
     }
