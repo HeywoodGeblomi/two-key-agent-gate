@@ -163,7 +163,7 @@ fn overwriting_an_imported_olean_during_elaboration_does_not_admit() {
 #[test]
 fn process_left_running_that_rewrites_the_olean_does_not_admit() {
     let _guard = lock();
-    let decision = admit_unprobed(&project("meta-spawn-olean"), TOOLCHAIN, "Spawn", "SpawnOlean.target");
+    let decision = admit_probed(&project("meta-spawn-olean"), TOOLCHAIN, &[("Spawn", "SpawnOlean.target")]);
     assert!(!decision.admitted(), "{decision:?}");
 }
 
@@ -209,8 +209,9 @@ fn spec_and_project_on_435_are_admitted_under_the_436_pin_label() {
 #[ignore = "known gap: a spec signed for a toolchain other than the replay pin is admitted under the pin's label"]
 fn spec_toolchain_other_than_the_pin_is_refused() {
     let _guard = lock();
-    let decision = admit_unprobed(&project("skew-toolchain-435"), TOOLCHAIN_435, "Skew", "Skew.target");
+    let decision = admit_probed(&project("skew-toolchain-435"), TOOLCHAIN_435, &[("Skew", "Skew.target")]);
     assert_eq!(decision.outcome, Outcome::Refuse, "{decision:?}");
+    assert!(!decision.admitted());
 }
 
 /// A shipped .olean (here a stand-in for one built by another toolchain) is

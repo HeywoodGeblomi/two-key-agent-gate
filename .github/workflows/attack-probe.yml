@@ -14,5 +14,16 @@ jobs:
         run: |
           curl -sSf https://elan.lean-lang.org/elan-init.sh | sh -s -- -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Elaborate the new fixtures directly and print Lean's errors
+        run: |
+          set +e
+          ~/.elan/bin/elan toolchain install leanprover/lean4:v4.36.0
+          BIN="$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin"
+          for d in meta-skip-kernel meta-lookalike-axiom meta-write-outputs meta-forge-checker; do
+            t=$(mktemp -d); cp fixtures/proof-carrying/$d/*.lean "$t"/; cd "$t"
+            for f in *.lean; do echo "== $d/$f"; LEAN_PATH=. timeout 300 "$BIN/lean" -o "${f%.lean}.olean" "$f"; echo "exit=$?"; done
+            ls -la; cd - >/dev/null
+          done
+          ls -la "$BIN" | grep pcg || true
       - name: Run only the new attack tests, ignored ones included
         run: cargo test --locked --test proof_carrying_attacks -- --include-ignored --nocapture --test-threads=1
