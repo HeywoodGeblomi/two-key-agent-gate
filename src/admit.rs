@@ -1909,7 +1909,7 @@ fn run_bundled_second_kernel(
     }
     // `leanexport` starts the toolchain's `lean`, so the toolchain goes first
     // on PATH, as for the replay.
-    let export = match run_tool(&exporter, build, &args, left, iso.network, lean.parent()) {
+    let export = match run_tool(&exporter, build, &args, left, iso.network, lean.parent(), None) {
         Ok(RunResult::Ok(captured)) => captured.stdout,
         Ok(RunResult::Timeout) => return SecondKernelOutcome::NoVerdict(NoVerdictReason::Timeout),
         Ok(RunResult::Exit(_)) | Err(_) => {
@@ -1944,7 +1944,7 @@ fn run_bundled_second_kernel(
         Err(reason) => return SecondKernelOutcome::NoVerdict(reason),
     };
     let config_arg = vec![config_path.to_string_lossy().into_owned()];
-    match run_tool(&nanoda, build, &config_arg, left, iso.network, None) {
+    match run_tool(&nanoda, build, &config_arg, left, iso.network, None, None) {
         Ok(RunResult::Ok(captured)) => classify_nanoda_success(&captured.stdout),
         Ok(RunResult::Exit(captured)) => classify_nanoda_exit(&captured),
         Ok(RunResult::Timeout) => SecondKernelOutcome::NoVerdict(NoVerdictReason::Timeout),
