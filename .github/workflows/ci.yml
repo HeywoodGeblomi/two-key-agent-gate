@@ -17,12 +17,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       # The pinned toolchain (with its bundled leanexport and nanoda_bin, the
       # independent second kernel) is cached on the replay pin, so runs after
-      # the first do not download it again. Nothing extra is built.
+      # the first do not download it again. Nothing extra is built. The key also
+      # covers leanprover/lean4:v4.35.0, which the toolchain-skew tests install.
       - name: Cache the pinned Lean toolchain
         uses: actions/cache@v4
         with:
           path: ~/.elan/toolchains
-          key: lean-toolchain-${{ hashFiles('lean/olean-replay-pin.txt') }}
+          key: lean-toolchain-${{ hashFiles('lean/olean-replay-pin.txt') }}-with-v4.35.0
       - name: Install elan
         run: |
           curl -sSf https://elan.lean-lang.org/elan-init.sh | sh -s -- -y --default-toolchain none

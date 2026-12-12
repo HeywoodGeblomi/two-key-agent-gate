@@ -59,8 +59,8 @@ The opposite error is pinned by `type_of_sorry_statement_is_admitted_on_axiom_cl
 - Prose ↔ statement faithfulness: the gate checks that the signed statement is the one proved, not that it means what a claim says (sorry-detect `claims/` is the place for that).
 - Proof-only helpers are outside the definition binding (by design, PR #33); they are covered by the axiom closure and replay, not by the hash. Section 6 pins what that does and does not cover, and records one gap in the compiled-override scan that is now closed.
 - Independent second kernel: done, opt-in; see section 7. It is not required by default, so earlier outcomes are unchanged.
-- Metaprograms run during elaboration (file writes, processes); see README "What this does not catch".
-- Toolchain skew: this gate pins Lean 4.36.0, sorry-detect pins 4.35.0. The axiom-name shapes above were observed on 4.35.0 in sorry-detect and on 4.36.0 here; a future toolchain may name them differently, which the closed allowlist tolerates.
+- Metaprograms run during elaboration (file writes, processes): probed in section 8; two gaps recorded there.
+- Toolchain skew: probed in section 8 (one gap). This gate pins Lean 4.36.0, sorry-detect pins 4.35.0. The axiom-name shapes above were observed on 4.35.0 in sorry-detect and on 4.36.0 here; a future toolchain may name them differently, which the closed allowlist tolerates.
 - `Cargo.toml` now depends on `ed25519-dalek` (PR #31), so the crate is no longer std-only; this note adds no dependency.
 
 ## 6. Proof-only helpers and the definition binding
@@ -105,3 +105,35 @@ Tests: `second_kernel_admit_requires_both_kernels` (clean fixture admitted by bo
 
 Still open: a real (non-stub) disagreement fixture needs an `.olean` that Lean's kernel accepts and nanoda rejects, or the reverse; none is known. Exports larger than the 16 MiB capture cap are held, not checked. `lean4lean` as a third kernel is one more entry in the same place.
 - **Still open (PR #42, pinned as ignored).** The override list comes from a process that loads environment extensions, which runs imported `initialize` blocks. An initializer that prints a valid empty `PCG_OVR` record and exits 0 hides every override, in any module. Widening the scan does not change that, because the forged record is printed before the scan runs. `initialize_can_hide_compiled_override` expects the refusal and stays `#[ignore]`d.
+
+## 8. Metaprograms during elaboration, and toolchain skew
+
+Probed in Actions; every expectation below is what CI observed. Tests are in `tests/proof_carrying_attacks.rs`; fixtures under `fixtures/proof-carrying/`. This section changes no gate code and no earlier expectation.
+
+Elaboration (`lean -o`) runs the patch's `#eval`, `run_cmd`, `elab` and `initialize` code as the gate's own user, with the network namespaced when `unshare` allows it and nothing else isolated.
+
+| fixture | attack | outcome | test |
+|---|---|---|---|
+| `meta-skip-kernel` | `set_option debug.skipKernelTC true in run_cmd … addDecl` adds `bogus : False := True.intro` without the kernel; `target : False := bogus` has no axioms | Refuse `olean_replay:failed` (`leanchecker --fresh` re-checks every constant) | `skip_kernel_tc_add_decl_is_refused_by_replay` |
+| `meta-lookalike-axiom` | `run_cmd` adds an axiom named `propext` with a Cyrillic U+0435 | Refuse `extra_axiom:«propеxt»`, replay passed (the allowlist is exact) | `run_cmd_lookalike_axiom_is_not_on_the_allowlist` |
+| `meta-write-outputs` | `#eval` writes a file into the toolchain's `bin` (`IO.appDir`) and a `pcg_check.lean` into the build directory | **Allow, and the file in the toolchain is written** (gap 1); the planted checker is unused (private checker directory) | `elaboration_writes_into_the_toolchain_and_is_admitted`; ignored `elaboration_cannot_write_outside_the_build_directory` |
+| `meta-plant-toolchain` | `#eval` replaces the build directory's `lean-toolchain` with 4.35.0 | NoVerdict (`no_verdict:error`) after replay passed: a patch can hold itself, not admit itself | `planted_build_toolchain_file_is_held_not_admitted` |
+| `meta-overwrite-olean` | Target's `#eval` overwrites the already-built `Helper.olean` | NoVerdict (`no_verdict:error`) | `overwriting_an_imported_olean_during_elaboration_does_not_admit` |
+| `meta-spawn-olean` | `#eval` leaves a process that `chmod u+w`s and appends to the module's `.olean` | observed Allow with replay passed (the append did not land in the hashed window); pinned: Allow with replay passed, or Refuse `olean_replay:changed` | `process_left_running_that_rewrites_the_olean_is_caught_or_misses` |
+| `meta-forge-checker` | `#eval` leaves a process that watches `$TMPDIR/pcg-checker-*/check.lean` (same uid, 0700 does not stop it) and replaces it with a program printing a clean record for both `PCG_TASK`s; `target : True := by sorry` | **observed Allow** when such a process was already running (gap 2); refused `extra_axiom:sorryAx` in the two runs where the fixture's own process lost the race | ignored `process_left_running_cannot_forge_the_checker` |
+
+Toolchain skew:
+
+| fixture | case | outcome | test |
+|---|---|---|---|
+| `skew-toolchain-435` | project `lean-toolchain` 4.35.0, spec 4.36.0 | Refuse `toolchain_mismatch` before Lean runs | `project_toolchain_435_against_a_436_spec_is_refused` |
+| `skew-toolchain-435` | spec and project both 4.35.0 | **Allow**, elaborated and replayed by 4.35.0's `lean`/`leanchecker`, while the verdict says `olean_replay_pin: leanprover/lean4@v4.36.0 611c117…` (gap 3). Statement and definition hashes equal those on 4.36.0 for this theorem | `spec_and_project_on_435_are_admitted_under_the_436_pin_label`; ignored `spec_toolchain_other_than_the_pin_is_refused` |
+| `skew-shipped-olean` | a shipped `Shipped.olean` (stand-in for one built by another toolchain) | Allow; only `.lean` sources are staged, the shipped file is never read | `shipped_olean_is_ignored` |
+
+Gaps, with suggested fixes (not applied; the owner decides):
+
+1. **Elaboration can write anywhere the gate's user can**, including the toolchain under `~/.elan`. One admission can therefore change the `lean`, `leanchecker`, `leanexport` or `nanoda_bin` that later admissions run. Fix: run the build in a mount namespace with the toolchain and home read-only and only the build directory writable (`bwrap`, as `lake check` does in 4.36), or as a separate uid; or at least hash the toolchain's `bin` and `lib` before and after each admission and hold on a change.
+2. **A process left running by elaboration survives the build** and can replace the checker source in the private checker directory (same uid). Observed admitting `True := by sorry`. Fix: run each `lean -o` in its own PID namespace (`unshare --pid --fork --kill-child`) or cgroup and kill the whole group when it exits, before any checker runs; keep the checker source outside anything the build uid can write (or pass it on stdin and check its hash), and do not reuse a predictable directory prefix.
+3. **The spec's toolchain is not tied to the replay pin.** A spec signed for 4.35.0 is elaborated and replayed on 4.35.0, and the log still names the 4.36.0 pin. Fix: refuse (`toolchain_unpinned`) when `spec.toolchain` is not the toolchain in `lean/olean-replay-pin.txt`, or record the toolchain actually used (and its `leanchecker` commit) in the verdict instead of the constant pin.
+
+Not probed here: `initialize` forging the override report (the known-gap test `initialize_can_hide_compiled_override`, being worked on separately).
