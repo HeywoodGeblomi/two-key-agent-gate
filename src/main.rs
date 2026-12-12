@@ -39,7 +39,9 @@
 //!       [--second-kernel-bundled] [--nanoda-bin PATH] [--require-second-kernel]
 //!       --second-kernel-bundled also checks the replayed .olean files with the
 //!       toolchain's leanexport + nanoda_bin; --require-second-kernel holds any
-//!       admission that no second kernel passed.
+//!       admission that no second kernel passed. A spec version 3 can carry
+//!       the same requirement in its signed bytes (require_second_kernel true).
+//!       The spec's toolchain must be the replay pin's (toolchain_unpinned).
 //!       Admit a Lean patch, or hold it. Exit 0 admits, 1 refuses, 3 is no verdict.
 //!       `--public-key`, `--lean-bin`, `--replay-bin`, `--elan-bin`, and
 //!       `--second-kernel` are chosen by the caller. The patch does not set them.

@@ -16,7 +16,7 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::time::Duration;
 use two_key_gate::admit::{
-    probe, render_spec, sign_spec, spec_hash, AdmitInput, AdmitSession, SpecEntry,
+    probe, render_spec, render_spec_v3, sign_spec, spec_hash, AdmitInput, AdmitSession, SpecEntry,
 };
 use two_key_gate::gate::{NoVerdictReason, Outcome};
 use two_key_gate::json;
@@ -1520,4 +1520,93 @@ fn second_kernel_does_not_change_an_axiom_closure_refusal() {
     assert_eq!(decision.outcome, Outcome::Refuse);
     assert_eq!(decision.reasons, vec!["extra_axiom:sorryAx".to_string()]);
     assert_eq!(decision.second_kernel, Some(SecondKernelStatus::NotReached));
+}
+
+// Spec v3 (scenarios/rust-lean-boundary.md, section 7): a signed
+// 'require_second_kernel true' line makes the requirement part of the signed
+// bytes. A v2 spec, and a v3 spec with 'false', behave as before.
+
+#[test]
+fn spec_v3_carries_the_second_kernel_requirement() {
+    let _guard = LEAN.lock().expect("lean lock");
+    let dir = project("clean");
+    let pairs = vec![("Clean".to_string(), "Clean.target".to_string())];
+    let rows = probe(&session(), &dir, TOOLCHAIN, &pairs, None).unwrap_or_else(|decision| {
+        panic!("probe failed: {decision:?}");
+    });
+    let entries: Vec<SpecEntry> = rows
+        .iter()
+        .map(|row| SpecEntry {
+            module: row.module.clone(),
+            constant: row.constant.clone(),
+            statement_hash: row.statement_hash.clone(),
+            definition_hash: row.definition_hash.clone(),
+        })
+        .collect();
+    let signed = |spec: Vec<u8>| {
+        let (signature, public_key) = sign_spec(&SEED, &spec);
+        (spec, signature.to_vec(), public_key.to_vec())
+    };
+    let admit_with = |spec: &(Vec<u8>, Vec<u8>, Vec<u8>), configure: &dyn Fn(&mut AdmitInput)| {
+        let mut input =
+            AdmitInput::new(dir.clone(), spec.0.clone(), spec.1.clone(), spec.2.clone());
+        configure(&mut input);
+        session().admit(input)
+    };
+    let no_flags = |_input: &mut AdmitInput| {};
+    let bundled = |input: &mut AdmitInput| {
+        input.bundled_second_kernel = true;
+    };
+
+    // 1. v3 'true', no second kernel configured: held, never allowed.
+    let v3_true = signed(render_spec_v3(TOOLCHAIN, true, &entries));
+    let held = admit_with(&v3_true, &no_flags);
+    assert_eq!(held.outcome, Outcome::NoVerdict(NoVerdictReason::Error), "{held:?}");
+    assert!(!held.admitted());
+    assert!(
+        held.reasons.contains(&"second_kernel:required_not_reached".to_string()),
+        "{:?}",
+        held.reasons
+    );
+    assert_ne!(held.second_kernel, Some(SecondKernelStatus::Passed));
+
+    // 2. The same signed spec, the bundled second kernel on: admitted. The
+    //    caller passed no --require-second-kernel; the spec carries it.
+    let allowed = admit_with(&v3_true, &bundled);
+    assert!(allowed.admitted(), "{allowed:?}");
+    assert_eq!(allowed.reasons, vec!["admitted".to_string()]);
+    assert_eq!(allowed.second_kernel, Some(SecondKernelStatus::Passed));
+    assert_replay_passed(&allowed);
+
+    // 3. v3 'false': the same as v2, admitted with the second kernel not reached.
+    let v3_false = signed(render_spec_v3(TOOLCHAIN, false, &entries));
+    let relaxed = admit_with(&v3_false, &no_flags);
+    assert!(relaxed.admitted(), "{relaxed:?}");
+    assert_eq!(relaxed.reasons, vec!["admitted".to_string()]);
+    assert_eq!(relaxed.second_kernel, Some(SecondKernelStatus::NotReached));
+    assert_replay_passed(&relaxed);
+
+    // 4. A v2 spec, unchanged: admitted, second kernel not reached.
+    let v2 = signed(render_spec(TOOLCHAIN, &entries));
+    let old = admit_with(&v2, &no_flags);
+    assert!(old.admitted(), "{old:?}");
+    assert_eq!(old.reasons, relaxed.reasons);
+    assert_eq!(old.second_kernel, relaxed.second_kernel);
+    assert_eq!(old.theorems, relaxed.theorems);
+    assert_replay_passed(&old);
+
+    // 5. Tamper: the signature is over the 'true' bytes. Flipping the flag to
+    //    'false', or downgrading the file to v2, is bad_signature (no Lean).
+    let text = String::from_utf8(v3_true.0.clone()).expect("spec is utf-8");
+    let flipped = text.replace("require_second_kernel true", "require_second_kernel false");
+    let downgraded = text
+        .replacen("proof-carrying-spec 3", "proof-carrying-spec 2", 1)
+        .replace("require_second_kernel true\n", "");
+    for edited in [flipped, downgraded] {
+        assert_ne!(edited.as_bytes(), v3_true.0.as_slice());
+        let forged = (edited.into_bytes(), v3_true.1.clone(), v3_true.2.clone());
+        let refused = admit_with(&forged, &no_flags);
+        assert_eq!(refused.outcome, Outcome::Refuse, "{refused:?}");
+        assert_eq!(refused.reasons, vec!["bad_signature".to_string()]);
+    }
 }
