@@ -780,3 +780,74 @@ fn sorry_detect_matrix_outcomes() {
         }
     }
 }
+
+/// The opposite error from `native_macro_in_other_file_is_refused_on_axiom_closure`.
+/// synsis/CanonLeanBridge#1 record 148339: `variant : type_of% conj := by ...`
+/// where `conj` is proved by `sorry`. `type_of%` takes only the statement of
+/// `conj`, so the elaborated proof term of `variant` never mentions it and its
+/// axiom closure is clean. A name-based dependency scan links the two and
+/// labels the record as sorry-dependent, which is a false positive. The gate
+/// decides on the closure, so it admits `borrowed`, and it still refuses
+/// `conj`, the real sorry in the same file. The advisory token scan does hit
+/// `sorry` in this file, which shows that a token scan would have refused it.
+#[test]
+fn type_of_sorry_statement_is_admitted_on_axiom_closure() {
+    let dir = project("type-of-sorry-statement");
+    let text = std::fs::read_to_string(dir.join("TypeOfSorry.lean")).unwrap();
+    let sorry_lines: Vec<usize> = text
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.contains("sorry"))
+        .map(|(idx, _)| idx + 1)
+        .collect();
+    assert_eq!(sorry_lines.len(), 1, "exactly one sorry, in `conj`");
+    assert!(text.contains("theorem borrowed : type_of% conj"));
+    let advisory = vec![format!("TypeOfSorry.lean:{}:sorry", sorry_lines[0])];
+
+    // `borrowed` borrows the statement of the sorry theorem. `plain` is the
+    // same statement written out. Both are admitted.
+    let decision = admit_decls(
+        &dir,
+        &[
+            ("TypeOfSorry", "TypeOfSorry.borrowed"),
+            ("TypeOfSorry", "TypeOfSorry.plain"),
+        ],
+    );
+    assert_eq!(decision.outcome, Outcome::Allow, "{decision:?}");
+    assert!(decision.admitted(), "{decision:?}");
+    assert_eq!(decision.reasons, vec!["admitted".to_string()]);
+    // A token scan sees `sorry` and would refuse. The gate does not use it.
+    assert_eq!(decision.advisory, advisory);
+    assert_eq!(decision.theorems.len(), 2, "{decision:?}");
+    for row in &decision.theorems {
+        assert!(!row.missing, "{row:?}");
+        assert!(
+            row.axioms.iter().all(|axiom| {
+                ["propext", "Classical.choice", "Quot.sound"].contains(&axiom.as_str())
+            }),
+            "{row:?}"
+        );
+        assert!(
+            !row.axioms.iter().any(|axiom| axiom == "sorryAx"),
+            "{row:?}"
+        );
+    }
+    assert_replay_passed(&decision);
+    // `type_of%` elaborates to the same kernel statement as writing it out.
+    assert_eq!(
+        decision.theorems[0].statement_hash, decision.theorems[1].statement_hash,
+        "type_of% statement differs from the written-out statement"
+    );
+    assert_eq!(
+        decision.theorems[0].definition_hash, decision.theorems[1].definition_hash,
+        "definition binding differs"
+    );
+
+    // The real sorry in the same file is still refused on the closure.
+    let refused = admit_decls(&dir, &[("TypeOfSorry", "TypeOfSorry.conj")]);
+    assert_eq!(refused.outcome, Outcome::Refuse, "{refused:?}");
+    assert!(!refused.admitted());
+    assert_eq!(refused.reasons, vec!["extra_axiom:sorryAx".to_string()]);
+    assert_eq!(refused.advisory, advisory);
+    assert_replay_passed(&refused);
+}

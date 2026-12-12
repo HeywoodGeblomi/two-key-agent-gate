@@ -52,6 +52,8 @@ The generated axioms are named per proof: `LucasMplus.A_eig._native.native_decid
 
 The test `native_macro_in_other_file_is_refused_on_axiom_closure` (`tests/proof_carrying.rs`, fixture `fixtures/proof-carrying/native-macro-other-file/`) pins this here: a macro in `Tactics.lean` expands to `decide +native`, `Target.lean` calls the macro, and neither file spells `sorry`, `admit`, `native_decide`, or `axiom`. The test asserts the advisory scan is empty, the outcome is Refuse with one `extra_axiom:` reason containing `._native.` and not `native_decide`, and replay passed (the kernel accepts the axiom; the allowlist refuses it). The existing README sentence that the native axiom name "contains `native_decide`" holds for `native_decide` and not for `decide +native`; the allowlist does not depend on it.
 
+The opposite error is pinned by `type_of_sorry_statement_is_admitted_on_axiom_closure` (fixture `fixtures/proof-carrying/type-of-sorry-statement/`), the shape of CanonLeanBridge#1 record 148339: `theorem borrowed : type_of% conj := by decide`, where `conj` is proved by `sorry` in the same file. `type_of%` uses only the statement of `conj`, so the proof term of `borrowed` never mentions it and its closure is clean. The test asserts `borrowed` is admitted (the advisory scan does hit `sorry`, so a token scan would have refused it), that its statement hash equals that of the written-out statement, and that `conj` itself is still refused with `extra_axiom:sorryAx`.
+
 ## 5. Out of scope and still open
 
 - Prose ↔ statement faithfulness: the gate checks that the signed statement is the one proved, not that it means what a claim says (sorry-detect `claims/` is the place for that).
