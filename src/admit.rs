@@ -416,6 +416,16 @@ pub struct AdmitInput {
     pub replay_bin: Option<PathBuf>,
     pub second_kernel: Option<PathBuf>,
     pub parser: Arc<dyn SecondKernelParser>,
+    /// Run the toolchain's bundled `leanexport` and `nanoda_bin` (an
+    /// independent kernel written in Rust) over the same `.olean` files
+    /// `leanchecker --fresh` replayed. See [`run_bundled_second_kernel`].
+    pub bundled_second_kernel: bool,
+    /// Replaces the toolchain's `nanoda_bin`. Tests use a stub here.
+    pub nanoda_bin: Option<PathBuf>,
+    /// An admission needs a second kernel that reported `passed`. Without one
+    /// (none configured, or it reports `not_reached`) the patch is held.
+    /// Off by default, so earlier outcomes do not change.
+    pub require_second_kernel: bool,
 }
 
 impl AdmitInput {
@@ -435,6 +445,9 @@ impl AdmitInput {
             replay_bin: None,
             second_kernel: None,
             parser: Arc::new(TolerantSecondKernelParser),
+            bundled_second_kernel: false,
+            nanoda_bin: None,
+            require_second_kernel: false,
         }
     }
 }
@@ -628,6 +641,9 @@ pub fn probe(
         replay_bin: None,
         second_kernel: None,
         parser: Arc::new(TolerantSecondKernelParser),
+        bundled_second_kernel: false,
+        nanoda_bin: None,
+        require_second_kernel: false,
     };
     let boxed = Arc::new(Mutex::new(None));
     let boxed_worker = Arc::clone(&boxed);
@@ -814,6 +830,7 @@ fn check_project(
     };
     let iso = elaborated.iso;
     let replay = elaborated.replay;
+    let bundled = elaborated.second;
     let rows = match elaborated.rows {
         Ok(rows) => rows,
         Err(reason) => {
@@ -888,20 +905,71 @@ fn check_project(
         return decision;
     }
     let remaining = timeout.saturating_sub(started.elapsed());
-    let second = match &input.second_kernel {
+    let hook = |remaining: Duration| match &input.second_kernel {
         None => SecondKernelOutcome::Status(SecondKernelStatus::NotReached),
         Some(path) => run_second_kernel(input, spec, digest, path, remaining),
     };
+    // The bundled kernel goes first. Only its `passed` lets the external
+    // hook run as well; the hook may then still fail or hold the patch.
+    let mut bundled_failed = false;
+    let mut bundled_no_verdict = false;
+    let second = match bundled {
+        None => hook(remaining),
+        Some(SecondKernelOutcome::Status(SecondKernelStatus::Passed)) => match hook(remaining) {
+            SecondKernelOutcome::Status(SecondKernelStatus::NotReached) => {
+                SecondKernelOutcome::Status(SecondKernelStatus::Passed)
+            }
+            other => other,
+        },
+        Some(SecondKernelOutcome::Status(SecondKernelStatus::Failed)) => {
+            bundled_failed = true;
+            SecondKernelOutcome::Status(SecondKernelStatus::Failed)
+        }
+        Some(SecondKernelOutcome::NoVerdict(reason)) => {
+            bundled_no_verdict = true;
+            SecondKernelOutcome::NoVerdict(reason)
+        }
+        // The bundled kernel never reports `not_reached`; treat it as no
+        // verdict rather than as a pass.
+        Some(SecondKernelOutcome::Status(SecondKernelStatus::NotReached)) => {
+            bundled_no_verdict = true;
+            SecondKernelOutcome::NoVerdict(NoVerdictReason::Malformed)
+        }
+    };
     match second {
         SecondKernelOutcome::Status(SecondKernelStatus::Failed) => {
+            let mut reasons = vec!["second_kernel:failed".to_string()];
+            if bundled_failed {
+                // Every check above passed, including `leanchecker --fresh`,
+                // so this is the two kernels disagreeing.
+                reasons.push("kernel_disagreement:leanchecker=passed,nanoda=failed".into());
+            }
             let mut decision = refuse(
                 digest,
-                vec!["second_kernel:failed".into()],
+                reasons,
                 Some(SecondKernelStatus::Failed),
                 Some(replay),
                 source,
                 Some(iso),
             );
+            decision.advisory = advisory;
+            decision.theorems = checked;
+            decision
+        }
+        SecondKernelOutcome::Status(status)
+            if input.require_second_kernel && status != SecondKernelStatus::Passed =>
+        {
+            // Required and not reached: absence of a second verdict is not a
+            // pass. Held, never allowed.
+            let mut decision = no_verdict(
+                digest,
+                NoVerdictReason::Error,
+                Some(replay),
+                source,
+                Some(iso),
+            );
+            decision.reasons.push("second_kernel:required_not_reached".into());
+            decision.second_kernel = Some(status);
             decision.advisory = advisory;
             decision.theorems = checked;
             decision
@@ -921,6 +989,9 @@ fn check_project(
         },
         SecondKernelOutcome::NoVerdict(reason) => {
             let mut decision = no_verdict(digest, reason, Some(replay), source, Some(iso));
+            if bundled_no_verdict {
+                decision.reasons.push("second_kernel:nanoda_no_verdict".into());
+            }
             decision.advisory = advisory;
             decision.theorems = checked;
             decision
@@ -1007,6 +1078,8 @@ struct ElabOk {
     rows: Result<Vec<EnvRow>, NoVerdictReason>,
     replay: OleanReplayStatus,
     iso: Isolation,
+    /// The bundled second kernel's result, when it was asked for and ran.
+    second: Option<SecondKernelOutcome>,
 }
 
 enum ElabFail {
@@ -1147,6 +1220,21 @@ fn elaborate(
         OleanReplayStatus::NotReached
     };
     let checked = run_statement_checker(spec, &lean, &build, &order, started, timeout, iso);
+    // The second kernel reads the same `.olean` files, before the build
+    // directory is removed and before the final hash comparison, so a
+    // rewrite during export is caught as `olean_replay:changed`. Its result
+    // is used only when every other check passed (see `check_project`).
+    let second = if do_replay
+        && input.bundled_second_kernel
+        && checked.is_ok()
+        && replay == OleanReplayStatus::Passed
+    {
+        Some(run_bundled_second_kernel(
+            input, spec, &lean, &build, &modules, started, timeout, iso,
+        ))
+    } else {
+        None
+    };
     if let Some(snap) = &snap {
         if oleans_differ(&build, snap) {
             return Err(ElabFail::Changed { iso });
@@ -1157,11 +1245,13 @@ fn elaborate(
             rows: Ok(rows),
             replay,
             iso,
+            second,
         }),
         Err(reason) if do_replay => Ok(ElabOk {
             rows: Err(reason),
             replay,
             iso,
+            second,
         }),
         Err(reason) => Err(ElabFail::BeforeReplay { reason, iso }),
     }
@@ -1640,6 +1730,8 @@ fn project_imports(project: &Path, source: &Path) -> Result<Vec<String>, ()> {
 struct Captured {
     stdout: String,
     stderr: String,
+    /// `None` when the process was ended by a signal.
+    exit_code: Option<i32>,
 }
 
 enum RunResult {
@@ -1774,6 +1866,180 @@ fn run_second_kernel(
     }
 }
 
+/// Independent second kernel: the toolchain's bundled `leanexport` writes
+/// the spec constants and their dependencies from the replayed `.olean`
+/// files as NDJSON, and the bundled `nanoda_bin` (ammkrn/nanoda_lib, a
+/// separate kernel written in Rust) type-checks that export. Lean v4.36.0
+/// ships both in the toolchain's `bin` next to `lean` and `leanchecker`.
+///
+/// Passed needs a zero exit, a `Checked N declarations with no typechecker
+/// errors` line with N > 0, and an export that contains every spec constant
+/// (nanoda accepts an empty or truncated export, so the gate checks that the
+/// constants are there). A nanoda panic in its checker sources is how it
+/// rejects a declaration: that is Failed. Everything else (a missing binary,
+/// an export that fails or is too large to capture, a signal, any other exit)
+/// is no verdict, never a pass.
+#[allow(clippy::too_many_arguments)]
+fn run_bundled_second_kernel(
+    input: &AdmitInput,
+    spec: &Spec,
+    lean: &Path,
+    build: &Path,
+    modules: &[String],
+    started: Instant,
+    timeout: Duration,
+    iso: Isolation,
+) -> SecondKernelOutcome {
+    let exporter = lean.with_file_name("leanexport");
+    let nanoda = input
+        .nanoda_bin
+        .clone()
+        .unwrap_or_else(|| lean.with_file_name("nanoda_bin"));
+    if !exporter.is_file() || !nanoda.is_file() {
+        return SecondKernelOutcome::NoVerdict(NoVerdictReason::Error);
+    }
+    let left = match time_left(started, timeout) {
+        Ok(left) => left,
+        Err(reason) => return SecondKernelOutcome::NoVerdict(reason),
+    };
+    let mut args: Vec<String> = modules.to_vec();
+    args.push("--".into());
+    for entry in &spec.entries {
+        args.push(entry.constant.clone());
+    }
+    // `leanexport` starts the toolchain's `lean`, so the toolchain goes first
+    // on PATH, as for the replay.
+    let export = match run_tool(&exporter, build, &args, left, iso.network, lean.parent()) {
+        Ok(RunResult::Ok(captured)) => captured.stdout,
+        Ok(RunResult::Timeout) => return SecondKernelOutcome::NoVerdict(NoVerdictReason::Timeout),
+        Ok(RunResult::Exit(_)) | Err(_) => {
+            return SecondKernelOutcome::NoVerdict(NoVerdictReason::Error)
+        }
+    };
+    if export.trim().is_empty() || export.len() >= MAX_LEAN_OUT {
+        return SecondKernelOutcome::NoVerdict(NoVerdictReason::Error);
+    }
+    let exported = export_declaration_names(&export);
+    if spec
+        .entries
+        .iter()
+        .any(|entry| !exported.contains(&entry.constant))
+    {
+        return SecondKernelOutcome::NoVerdict(NoVerdictReason::Malformed);
+    }
+    let export_path = build.join("pcg_second_kernel.ndjson");
+    let config_path = build.join("pcg_second_kernel.json");
+    if fs::write(&export_path, &export).is_err() {
+        return SecondKernelOutcome::NoVerdict(NoVerdictReason::Error);
+    }
+    let config = format!(
+        "{{\"use_stdin\":false,\"export_file_path\":{},\"permitted_axioms\":[\"propext\",\"Classical.choice\",\"Quot.sound\"],\"unpermitted_axiom_hard_error\":false,\"num_threads\":1,\"nat_extension\":true,\"string_extension\":true,\"print_success_message\":true}}",
+        json::quote(&export_path.to_string_lossy())
+    );
+    if fs::write(&config_path, config).is_err() {
+        return SecondKernelOutcome::NoVerdict(NoVerdictReason::Error);
+    }
+    let left = match time_left(started, timeout) {
+        Ok(left) => left,
+        Err(reason) => return SecondKernelOutcome::NoVerdict(reason),
+    };
+    let config_arg = vec![config_path.to_string_lossy().into_owned()];
+    match run_tool(&nanoda, build, &config_arg, left, iso.network, None) {
+        Ok(RunResult::Ok(captured)) => classify_nanoda_success(&captured.stdout),
+        Ok(RunResult::Exit(captured)) => classify_nanoda_exit(&captured),
+        Ok(RunResult::Timeout) => SecondKernelOutcome::NoVerdict(NoVerdictReason::Timeout),
+        Err(reason) => SecondKernelOutcome::NoVerdict(reason),
+    }
+}
+
+fn classify_nanoda_success(stdout: &str) -> SecondKernelOutcome {
+    for line in stdout.lines() {
+        let Some(rest) = line.trim().strip_prefix("Checked ") else {
+            continue;
+        };
+        let Some((count, tail)) = rest.split_once(' ') else {
+            continue;
+        };
+        let clean = tail.starts_with("declarations with no typechecker errors")
+            || tail.starts_with("declarations with no errors");
+        if clean && count.parse::<u64>().map(|n| n > 0).unwrap_or(false) {
+            return SecondKernelOutcome::Status(SecondKernelStatus::Passed);
+        }
+    }
+    SecondKernelOutcome::NoVerdict(NoVerdictReason::Malformed)
+}
+
+fn classify_nanoda_exit(captured: &Captured) -> SecondKernelOutcome {
+    // Rust panics exit 101. nanoda's checker asserts (src/tc.rs and the
+    // inductive, quotient and environment checks) are its rejection. A panic
+    // anywhere else, a signal, or another exit code is a crash.
+    let checker_panic = ["src/tc.rs", "src/inductive.rs", "src/quot.rs", "src/env.rs"]
+        .iter()
+        .any(|file| captured.stderr.contains(&format!("panicked at {file}")));
+    if captured.exit_code == Some(101) && checker_panic {
+        SecondKernelOutcome::Status(SecondKernelStatus::Failed)
+    } else {
+        SecondKernelOutcome::NoVerdict(NoVerdictReason::Error)
+    }
+}
+
+/// Full names of the declarations in an NDJSON export (format 3.x): name
+/// components are `{"in":k,"str":{"pre":p,"str":s}}` (or `"num"`), and a
+/// declaration is an object such as `{"thm":{"name":k,...}}`.
+fn export_declaration_names(export: &str) -> BTreeSet<String> {
+    let mut names: std::collections::BTreeMap<u64, String> = std::collections::BTreeMap::new();
+    names.insert(0, String::new());
+    let mut decls = BTreeSet::new();
+    for line in export.lines() {
+        let Ok(value) = json::parse(line.trim()) else {
+            continue;
+        };
+        let Some(fields) = value.as_object() else {
+            continue;
+        };
+        let index = fields
+            .iter()
+            .find(|(k, _)| k == "in")
+            .and_then(|(_, v)| number(v));
+        if let Some(index) = index {
+            for (kind, part) in fields {
+                if kind != "str" && kind != "num" {
+                    continue;
+                }
+                let pre = part.get("pre").and_then(number).unwrap_or(0);
+                let piece = match part.get(kind.as_str()) {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(other) => number(other).map(|n| n.to_string()).unwrap_or_default(),
+                    None => continue,
+                };
+                let prefix = names.get(&pre).cloned().unwrap_or_default();
+                let full = if prefix.is_empty() {
+                    piece
+                } else {
+                    format!("{prefix}.{piece}")
+                };
+                names.insert(index, full);
+            }
+            continue;
+        }
+        for (_, body) in fields {
+            if let Some(name) = body.get("name").and_then(number) {
+                if let Some(full) = names.get(&name) {
+                    decls.insert(full.clone());
+                }
+            }
+        }
+    }
+    decls
+}
+
+fn number(value: &Value) -> Option<u64> {
+    match value {
+        Value::Number(n) if *n >= 0.0 && n.fract() == 0.0 => Some(*n as u64),
+        _ => None,
+    }
+}
+
 fn spawn_wait(cmd: &mut Command, timeout: Duration) -> Result<RunResult, ()> {
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
@@ -1815,10 +2081,12 @@ fn spawn_wait(cmd: &mut Command, timeout: Duration) -> Result<RunResult, ()> {
         Some(status) if status.success() => Ok(RunResult::Ok(Captured {
             stdout,
             stderr: _stderr,
+            exit_code: status.code(),
         })),
-        Some(_) => Ok(RunResult::Exit(Captured {
+        Some(status) => Ok(RunResult::Exit(Captured {
             stdout,
             stderr: _stderr,
+            exit_code: status.code(),
         })),
     }
 }
