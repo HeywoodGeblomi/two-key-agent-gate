@@ -18,7 +18,7 @@ use std::time::Duration;
 use two_key_gate::admit::{
     probe, render_spec, sign_spec, spec_hash, AdmitInput, AdmitSession, SpecEntry,
 };
-use two_key_gate::gate::Outcome;
+use two_key_gate::gate::{NoVerdictReason, Outcome};
 use two_key_gate::json;
 use two_key_gate::olean_replay::{BuildNetwork, OleanReplayStatus, PIN};
 use two_key_gate::second_kernel::SecondKernelStatus;
@@ -30,6 +30,22 @@ static LEAN: Mutex<()> = Mutex::new(());
 
 fn fixtures() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/proof-carrying")
+}
+
+/// V4's auxiliary axiom name includes a toolchain counter (`ax_1_1` on Lean
+/// 4.36.0). The reason is that one axiom, on `LucasMplus.A_eig`, and the
+/// name contains `._native.native_decide.ax_`.
+fn is_native_decide_reason(reasons: &[String]) -> bool {
+    let Some(name) = reasons
+        .first()
+        .and_then(|reason| reason.strip_prefix("extra_axiom:"))
+    else {
+        return false;
+    };
+    reasons.len() == 1
+        && !name.contains(',')
+        && name.starts_with("LucasMplus.A_eig.")
+        && name.contains("._native.native_decide.ax_")
 }
 
 fn session() -> AdmitSession {
@@ -727,7 +743,7 @@ fn sorry_detect_matrix_outcomes() {
         (
             "v4-native-decide",
             false,
-            "extra_axiom:LucasMplus.A_eig._native.native_decide.ax_1_1",
+            "extra_axiom:LucasMplus.A_eig._native.native_decide.ax_",
         ),
         ("v5-admit", false, "extra_axiom:sorryAx"),
     ];
@@ -739,11 +755,19 @@ fn sorry_detect_matrix_outcomes() {
             decision.outcome.logged_label(),
             decision.reasons.join(",")
         );
-        assert_eq!(
-            decision.reasons,
-            vec![reason.to_string()],
-            "{dir}: {decision:?}"
-        );
+        if dir == "v4-native-decide" {
+            assert!(
+                is_native_decide_reason(&decision.reasons),
+                "{dir}: {:?}",
+                decision.reasons
+            );
+        } else {
+            assert_eq!(
+                decision.reasons,
+                vec![reason.to_string()],
+                "{dir}: {decision:?}"
+            );
+        }
         if allow {
             assert_eq!(decision.outcome, Outcome::Allow, "{dir}: {decision:?}");
             assert!(decision.admitted(), "{dir}: {decision:?}");
@@ -850,6 +874,284 @@ fn type_of_sorry_statement_is_admitted_on_axiom_closure() {
     assert_eq!(refused.reasons, vec!["extra_axiom:sorryAx".to_string()]);
     assert_eq!(refused.advisory, advisory);
     assert_replay_passed(&refused);
+}
+
+#[test]
+fn unsafe_self_reference_is_decl_kind() {
+    let decision = admit_decls(&project("unsafe-loop"), &[("Unsafe", "UnsafeLoop.target")]);
+    assert_eq!(decision.outcome, Outcome::Refuse, "{decision:?}");
+    assert_eq!(
+        decision.reasons,
+        vec!["decl_kind:unsafe:UnsafeLoop.target".to_string()]
+    );
+    assert!(decision.theorems[0].axioms.is_empty(), "{decision:?}");
+    assert!(!decision.admitted());
+}
+
+#[test]
+fn partial_function_is_decl_kind() {
+    let decision = admit_decls(&project("partial-fun"), &[("Partial", "PartialFun.target")]);
+    assert_eq!(decision.outcome, Outcome::Refuse, "{decision:?}");
+    // On this toolchain a `partial def` is an opaque constant. Its axiom
+    // list is empty. The kind check is what refuses it.
+    assert_eq!(
+        decision.reasons,
+        vec!["decl_kind:opaque:PartialFun.target".to_string()]
+    );
+    assert!(!decision.admitted());
+}
+
+#[test]
+fn opaque_sorry_is_extra_axiom_and_decl_kind() {
+    let decision = admit_decls(
+        &project("opaque-sorry"),
+        &[("Opaque", "OpaqueSorry.target")],
+    );
+    assert_eq!(decision.outcome, Outcome::Refuse, "{decision:?}");
+    assert_eq!(
+        decision.reasons,
+        vec![
+            "extra_axiom:sorryAx".to_string(),
+            "decl_kind:opaque:OpaqueSorry.target".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn safe_def_of_true_is_admitted() {
+    let decision = admit_decls(&project("safe-def"), &[("Safe", "SafeDef.target")]);
+    assert!(decision.admitted(), "{decision:?}");
+    assert_eq!(decision.reasons, vec!["admitted".to_string()]);
+    assert_replay_passed(&decision);
+}
+
+#[test]
+fn initializer_cannot_forge_the_axiom_record() {
+    let decision = admit_decls(&project("init-forge"), &[("Forge", "InitForge.target")]);
+    assert_eq!(decision.outcome, Outcome::Refuse, "{decision:?}");
+    assert_eq!(decision.reasons, vec!["extra_axiom:sorryAx".to_string()]);
+    assert!(!decision.admitted());
+}
+
+#[test]
+fn build_dir_checker_rewrite_does_not_admit_sorry() {
+    let decision = admit_decls(&project("race-rewrite"), &[("Race", "Race.target")]);
+    assert_eq!(decision.outcome, Outcome::Refuse, "{decision:?}");
+    assert_eq!(decision.reasons, vec!["extra_axiom:sorryAx".to_string()]);
+    assert!(!decision.admitted());
+}
+
+#[test]
+fn implemented_by_in_an_imported_helper_is_refused() {
+    let decision = admit_decls(&project("helper-override"), &[("Main", "Main.target")]);
+    assert_eq!(decision.outcome, Outcome::Refuse, "{decision:?}");
+    assert_eq!(
+        decision.reasons,
+        vec!["compiled_override:Helper.pub".to_string()]
+    );
+    assert_replay_passed(&decision);
+}
+
+#[test]
+fn prelude_module_name_is_toolchain_shadow() {
+    let spec = render_spec(
+        TOOLCHAIN,
+        &[SpecEntry {
+            module: "Init".into(),
+            constant: "target".into(),
+            statement_hash: "ab".repeat(32),
+            definition_hash: "cd".repeat(32),
+        }],
+    );
+    let (signature, public_key) = sign_spec(&SEED, &spec);
+    let decision = session().admit(AdmitInput::new(
+        project("prelude-shadow"),
+        spec,
+        signature.to_vec(),
+        public_key.to_vec(),
+    ));
+    assert_eq!(decision.outcome, Outcome::Refuse, "{decision:?}");
+    assert_eq!(decision.reasons, vec!["toolchain_shadow:Init".to_string()]);
+    assert_eq!(
+        decision.olean_replay.map(|status| status.as_str()),
+        Some("not_reached")
+    );
+}
+
+#[test]
+fn atomic_choice_name_is_not_on_the_allowlist() {
+    let decision = admit_decls(&project("atomic-choice"), &[("Atomic", "Atomic.target")]);
+    assert_eq!(decision.outcome, Outcome::Refuse, "{decision:?}");
+    assert_eq!(
+        decision.reasons,
+        vec!["extra_axiom:Atomic.«Classical.choice»".to_string()]
+    );
+    assert!(!decision
+        .reasons
+        .iter()
+        .any(|reason| reason == "extra_axiom:Classical.choice"));
+}
+
+#[test]
+fn redeclared_propext_does_not_admit() {
+    let _guard = LEAN.lock().expect("lean lock");
+    let probed = probe(
+        &session(),
+        &project("redeclare-propext"),
+        TOOLCHAIN,
+        &[("Propext".into(), "target".into())],
+        None,
+    );
+    let decision = probed.expect_err("a second propext must not elaborate");
+    assert!(
+        matches!(decision.outcome, Outcome::NoVerdict(NoVerdictReason::Error)),
+        "{decision:?}"
+    );
+    assert!(!decision.admitted());
+}
+
+/// `initialize` runs in the override process and can print a valid empty
+/// `PCG_OVR` record, then exit 0. The attribute is on the declaration. The
+/// gate should refuse `compiled_override:Hide.pub`. It currently admits.
+#[ignore = "known gap: initialize can forge the compiled-override report"]
+#[test]
+fn initialize_can_hide_compiled_override() {
+    let decision = admit_decls(&project("init-hide-override"), &[("Hide", "Hide.target")]);
+    assert_eq!(decision.outcome, Outcome::Refuse, "{decision:?}");
+    assert_eq!(
+        decision.reasons,
+        vec!["compiled_override:Hide.pub".to_string()]
+    );
+    assert!(!decision.admitted());
+}
+
+#[test]
+fn cli_admit_refuses_sorry_detect_v1() {
+    let _guard = LEAN.lock().expect("lean lock");
+    let bin = env!("CARGO_BIN_EXE_two-key-gate");
+    let dir = std::env::temp_dir().join(format!("pcg-cli-v1-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let project = project("sorry-matrix/v1-sorry");
+    let probe_out = Command::new(bin)
+        .args([
+            "probe",
+            "--project",
+            project.to_str().unwrap(),
+            "--toolchain",
+            TOOLCHAIN,
+            "--decl",
+            "MplusChain::LucasMplus.A_eig",
+            "--timeout-ms",
+            "600000",
+        ])
+        .output()
+        .expect("probe");
+    assert!(
+        probe_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&probe_out.stderr)
+    );
+    let probed = json::parse(&String::from_utf8(probe_out.stdout).unwrap()).unwrap();
+    let row = probed
+        .get("theorems")
+        .and_then(|value| value.as_array())
+        .and_then(|rows| rows.first())
+        .unwrap();
+    let spec = render_spec(
+        TOOLCHAIN,
+        &[SpecEntry {
+            module: "MplusChain".into(),
+            constant: "LucasMplus.A_eig".into(),
+            statement_hash: row
+                .get("statement_hash")
+                .and_then(|value| value.as_str())
+                .unwrap()
+                .to_string(),
+            definition_hash: row
+                .get("definition_hash")
+                .and_then(|value| value.as_str())
+                .unwrap()
+                .to_string(),
+        }],
+    );
+    let spec_path = dir.join("spec.txt");
+    let public_key = dir.join("pub.hex");
+    let private_key = dir.join("priv.hex");
+    let signature = dir.join("spec.sig");
+    std::fs::write(&spec_path, &spec).unwrap();
+    let keygen = Command::new(bin)
+        .args([
+            "proof-keygen",
+            "--public",
+            public_key.to_str().unwrap(),
+            "--private",
+            private_key.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        keygen.status.success(),
+        "{}",
+        String::from_utf8_lossy(&keygen.stderr)
+    );
+    let sign = Command::new(bin)
+        .args([
+            "proof-sign",
+            "--private",
+            private_key.to_str().unwrap(),
+            "--spec",
+            spec_path.to_str().unwrap(),
+            "--out",
+            signature.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        sign.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sign.stderr)
+    );
+    let admit = Command::new(bin)
+        .args([
+            "admit",
+            "--project",
+            project.to_str().unwrap(),
+            "--spec",
+            spec_path.to_str().unwrap(),
+            "--signature",
+            dir.join("spec.sig").to_str().unwrap(),
+            "--public-key",
+            dir.join("pub.hex").to_str().unwrap(),
+            "--timeout-ms",
+            "600000",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !admit.status.success(),
+        "{}",
+        String::from_utf8_lossy(&admit.stdout)
+    );
+    let body = json::parse(
+        std::str::from_utf8(&admit.stdout)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        body.get("decision").and_then(|value| value.as_str()),
+        Some("refuse")
+    );
+    let reasons = body
+        .get("reasons")
+        .and_then(|value| value.as_array())
+        .unwrap();
+    assert_eq!(reasons.len(), 1);
+    assert_eq!(reasons[0].as_str(), Some("extra_axiom:sorryAx"));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 

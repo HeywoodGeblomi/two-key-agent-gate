@@ -24,6 +24,17 @@
 //! `native_decide`. That name is outside the allowlist, and so are
 //! `Lean.ofReduceBool` and `Lean.ofReduceNat` if a proof ever mentions them.
 //!
+//! The named constant must be a theorem or a safe definition. An `unsafe`
+//! definition, a `partial` definition, and an `opaque` are refused with
+//! `decl_kind:<kind>:<constant>`. `unsafe def p : False := p` elaborates and
+//! its axiom closure is empty; the kind check is what refuses it.
+//!
+//! The axiom record is printed by a Lean process that does not run imported
+//! `initialize` blocks. A second process reports `@[implemented_by]` and
+//! `@[extern]`. That second process does run initializers, and an initializer
+//! that prints `PCG_OVR` / `PCG_OVR_END` and exits 0 can hide those
+//! attributes. The checker source is not written into the build directory.
+//!
 //! A timeout, a non-zero Lean exit, or checker output that is not the
 //! expected record is [`Outcome::NoVerdict`]. The patch is held. The wait and
 //! the judge-thread cap are the same `run_bounded` path the tool-call gate
@@ -781,6 +792,22 @@ fn check_project(
     let started = Instant::now();
     let advisory = scan_advisory(&input.project_dir);
     let source = replay_source(input);
+    if let Ok(order) = compile_order(&input.project_dir, spec) {
+        for module in &order {
+            if let Some(root) = toolchain_shadow_root(module) {
+                let mut decision = refuse(
+                    digest,
+                    vec![format!("toolchain_shadow:{root}")],
+                    None,
+                    Some(OleanReplayStatus::NotReached),
+                    source,
+                    None,
+                );
+                decision.advisory = advisory;
+                return decision;
+            }
+        }
+    }
     let elaborated = match elaborate(input, spec, timeout, true) {
         Ok(out) => out,
         Err(fail) => return fail_decision(digest, source, advisory, fail),
@@ -834,6 +861,9 @@ fn check_project(
             let extra = extra_axioms(&row.axioms);
             if !extra.is_empty() {
                 reasons.push(format!("extra_axiom:{}", extra.join(",")));
+            }
+            if let Some(reason) = decl_kind_reason(&entry.constant, &row.kind, &row.safety) {
+                reasons.push(reason);
             }
         }
         for name in &row.compiled_overrides {
@@ -939,7 +969,38 @@ struct EnvRow {
     definition_hash: String,
     axioms: Vec<String>,
     compiled_overrides: Vec<String>,
+    /// `thm`, `def`, `axiom`, `opaque`, `induct`, `ctor`, `rec`, `quot`, or
+    /// `missing`.
+    kind: String,
+    /// `safe`, `unsafe`, or `partial` for a definition. `safe` otherwise.
+    safety: String,
     missing: bool,
+}
+
+/// A project module whose root is a toolchain package. `LEAN_PATH` searches
+/// the build directory before the toolchain, so a file named `Init` or
+/// `Lean.Foo` would be the one the compiler loads.
+fn toolchain_shadow_root(module: &str) -> Option<&str> {
+    let root = module.split('.').next().unwrap_or(module);
+    match root {
+        "Init" | "Lean" | "Lake" | "Std" => Some(root),
+        _ => None,
+    }
+}
+
+/// `None` when the constant is a theorem or a safe definition. Anything else
+/// is named in the reason: `decl_kind:unsafe:<constant>`.
+fn decl_kind_reason(constant: &str, kind: &str, safety: &str) -> Option<String> {
+    let bad = match (kind, safety) {
+        ("thm", _) => None,
+        ("def", "safe") => None,
+        ("def", safety) => Some(safety),
+        (kind, _) => Some(kind),
+    }?;
+    if bad.is_empty() {
+        return Some(format!("decl_kind:unknown:{constant}"));
+    }
+    Some(format!("decl_kind:{bad}:{constant}"))
 }
 
 struct ElabOk {
@@ -1026,7 +1087,7 @@ fn elaborate(
             olean.to_string_lossy().into_owned(),
             rel.to_string_lossy().into_owned(),
         ];
-        match run_tool(&lean, &build, &args, left, iso.network, None) {
+        match run_tool(&lean, &build, &args, left, iso.network, None, None) {
             Ok(RunResult::Ok(_)) => {}
             Ok(RunResult::Timeout) => {
                 return Err(ElabFail::BeforeReplay {
@@ -1085,7 +1146,7 @@ fn elaborate(
     } else {
         OleanReplayStatus::NotReached
     };
-    let checked = run_statement_checker(spec, &lean, &build, &modules, started, timeout, iso);
+    let checked = run_statement_checker(spec, &lean, &build, &order, started, timeout, iso);
     if let Some(snap) = &snap {
         if oleans_differ(&build, snap) {
             return Err(ElabFail::Changed { iso });
@@ -1134,7 +1195,15 @@ fn replay_modules(
             Err(reason) => return Err(ElabFail::ReplayNoStatus { reason, iso }),
         };
         let args = vec!["--fresh".into(), module.clone()];
-        let ran = run_tool(replay_bin, build, &args, left, iso.network, lean.parent());
+        let ran = run_tool(
+            replay_bin,
+            build,
+            &args,
+            left,
+            iso.network,
+            lean.parent(),
+            None,
+        );
         if oleans_differ(build, snap) {
             return Err(ElabFail::Changed { iso });
         }
@@ -1200,8 +1269,9 @@ fn run_statement_checker(
     timeout: Duration,
     iso: Isolation,
 ) -> Result<Vec<EnvRow>, NoVerdictReason> {
-    let left = time_left(started, timeout)?;
-    let checker = build.join("pcg_check.lean");
+    let checker_dir = private_checker_dir()?;
+    let _guard = DirGuard(checker_dir.clone());
+    let checker = checker_dir.join("check.lean");
     fs::write(&checker, CHECKER_SRC).map_err(|_| NoVerdictReason::Error)?;
     let mut args = vec![
         "--run".into(),
@@ -1214,10 +1284,91 @@ fn run_statement_checker(
     for entry in &spec.entries {
         args.push(entry.constant.clone());
     }
-    match run_tool(lean, build, &args, left, iso.network, None)? {
+    let left = time_left(started, timeout)?;
+    let mut rows = match run_tool(lean, build, &args, left, iso.network, None, Some("axioms"))? {
+        RunResult::Timeout => return Err(NoVerdictReason::Timeout),
+        RunResult::Exit(_) => return Err(NoVerdictReason::Error),
+        RunResult::Ok(captured) => parse_checker_output(&captured.stdout, spec)?,
+    };
+    let left = time_left(started, timeout)?;
+    let overrides = match run_tool(
+        lean,
+        build,
+        &args,
+        left,
+        iso.network,
+        None,
+        Some("overrides"),
+    )? {
         RunResult::Timeout => Err(NoVerdictReason::Timeout),
         RunResult::Exit(_) => Err(NoVerdictReason::Error),
-        RunResult::Ok(captured) => parse_checker_output(&captured.stdout, spec),
+        RunResult::Ok(captured) => parse_override_output(&captured.stdout),
+    };
+    match overrides {
+        Ok(names) => {
+            for row in &mut rows {
+                row.compiled_overrides = names.clone();
+            }
+        }
+        // A row that already carries an extra axiom or a rejected declaration
+        // kind does not need the override list to be refused. A clean row
+        // does: a missing override report is not an empty one.
+        Err(reason) if rows.iter().all(row_already_refused) => {
+            let _ = reason;
+        }
+        Err(reason) => return Err(reason),
+    }
+    Ok(rows)
+}
+
+fn row_already_refused(row: &EnvRow) -> bool {
+    row.missing
+        || !extra_axioms(&row.axioms).is_empty()
+        || decl_kind_reason(&row.constant, &row.kind, &row.safety).is_some()
+}
+
+/// A directory that is not the build directory. Elaboration can leave a
+/// process watching the build directory for `pcg_check.lean`. The checker
+/// source is not written there.
+fn private_checker_dir() -> Result<PathBuf, NoVerdictReason> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| NoVerdictReason::Error)?
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("pcg-checker-{}-{nanos}", std::process::id()));
+    fs::create_dir_all(&dir).map_err(|_| NoVerdictReason::Error)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    }
+    Ok(dir)
+}
+
+fn parse_override_output(stdout: &str) -> Result<Vec<String>, NoVerdictReason> {
+    let mut lines = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    if lines.next() != Some("PCG_OVR") {
+        return Err(NoVerdictReason::Malformed);
+    }
+    let mut names = Vec::new();
+    let mut saw_end = false;
+    for line in lines {
+        if line == "PCG_OVR_END" {
+            saw_end = true;
+            continue;
+        }
+        if saw_end {
+            return Err(NoVerdictReason::Malformed);
+        }
+        names.push(line.to_string());
+    }
+    if !saw_end {
+        Err(NoVerdictReason::Malformed)
+    } else {
+        Ok(names)
     }
 }
 
@@ -1299,7 +1450,20 @@ fn parse_checker_output(stdout: &str, spec: &Spec) -> Result<Vec<EnvRow>, NoVerd
         for item in overrides_v {
             compiled_overrides.push(item.as_str().ok_or(NoVerdictReason::Malformed)?.to_string());
         }
+        let kind = value
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .ok_or(NoVerdictReason::Malformed)?
+            .to_string();
+        let safety = value
+            .get("safety")
+            .and_then(|v| v.as_str())
+            .ok_or(NoVerdictReason::Malformed)?
+            .to_string();
         if missing && (!axioms.is_empty() || !statement.is_empty() || !definitions.is_empty()) {
+            return Err(NoVerdictReason::Malformed);
+        }
+        if missing && kind != "missing" {
             return Err(NoVerdictReason::Malformed);
         }
         rows.push(EnvRow {
@@ -1316,6 +1480,8 @@ fn parse_checker_output(stdout: &str, spec: &Spec) -> Result<Vec<EnvRow>, NoVerd
             },
             axioms,
             compiled_overrides,
+            kind,
+            safety,
             missing,
         });
     }
@@ -1542,11 +1708,15 @@ fn run_tool(
     timeout: Duration,
     network: BuildNetwork,
     path_prefix: Option<&Path>,
+    checker_task: Option<&str>,
 ) -> Result<RunResult, NoVerdictReason> {
     let mut cmd = wrap_command(bin, network);
     cmd.args(args);
     cmd.current_dir(build);
     cmd.env("LEAN_PATH", build);
+    if let Some(task) = checker_task {
+        cmd.env("PCG_TASK", task);
+    }
     if let Some(prefix) = path_prefix {
         let mut path = std::ffi::OsString::from(prefix);
         path.push(":");
@@ -1636,6 +1806,10 @@ fn spawn_wait(cmd: &mut Command, timeout: Duration) -> Result<RunResult, ()> {
     };
     let stdout = out_handle.join().unwrap_or_else(|_| String::new());
     let _stderr = err_handle.join().unwrap_or_else(|_| String::new());
+    // `lean -o` can spawn a grandchild (`run_cmd`, `initialize`) that outlives
+    // the compiler. The child was started in its own process group. Kill that
+    // group so a watcher does not stay up to rewrite the checker.
+    kill_child(child.id());
     match status {
         None => Ok(RunResult::Timeout),
         Some(status) if status.success() => Ok(RunResult::Ok(Captured {
@@ -1853,6 +2027,34 @@ mod tests {
     }
 
     #[test]
+    fn decl_kind_and_toolchain_roots() {
+        assert!(decl_kind_reason("T", "thm", "safe").is_none());
+        assert!(decl_kind_reason("T", "def", "safe").is_none());
+        assert_eq!(
+            decl_kind_reason("T", "def", "unsafe").as_deref(),
+            Some("decl_kind:unsafe:T")
+        );
+        assert_eq!(
+            decl_kind_reason("T", "def", "partial").as_deref(),
+            Some("decl_kind:partial:T")
+        );
+        assert_eq!(
+            decl_kind_reason("T", "opaque", "safe").as_deref(),
+            Some("decl_kind:opaque:T")
+        );
+        assert_eq!(
+            decl_kind_reason("T", "axiom", "safe").as_deref(),
+            Some("decl_kind:axiom:T")
+        );
+        assert_eq!(toolchain_shadow_root("Init.Prelude"), Some("Init"));
+        assert_eq!(toolchain_shadow_root("Lean.Elab.Command"), Some("Lean"));
+        assert_eq!(toolchain_shadow_root("Lake.Main"), Some("Lake"));
+        assert_eq!(toolchain_shadow_root("Std.Data"), Some("Std"));
+        assert!(toolchain_shadow_root("MplusChain").is_none());
+        assert!(toolchain_shadow_root("Initial").is_none());
+    }
+
+    #[test]
     fn axiom_closure_rejects_native_and_sorry_without_a_source_scan() {
         assert!(extra_axioms(&[
             "propext".into(),
@@ -1970,7 +2172,11 @@ if [ -n "$out" ]; then
   : > "$out"
   exit 0
 fi
-printf '%s\n' 'PCG1' '{"theorem":"Clean.target","missing":false,"axioms":[],"statement":"stmt-v1","definitions":"","compiled_overrides":[]}' 'PCG_END'
+if [ "$PCG_TASK" = "overrides" ]; then
+  printf '%s\n' 'PCG_OVR' 'PCG_OVR_END'
+  exit 0
+fi
+printf '%s\n' 'PCG1' '{"theorem":"Clean.target","missing":false,"axioms":[],"statement":"stmt-v1","definitions":"","compiled_overrides":[],"kind":"thm","safety":"safe"}' 'PCG_END'
 "#
         .to_string()
     }

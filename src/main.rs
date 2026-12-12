@@ -37,8 +37,11 @@
 //!       [--timeout-ms N] [--max-judge-threads N] [--log L] [--key-file K]
 //!       [--lean-bin PATH] [--elan-bin PATH] [--replay-bin PATH] [--second-kernel PATH]
 //!       Admit a Lean patch, or hold it. Exit 0 admits, 1 refuses, 3 is no verdict.
-//!       `--replay-bin` replaces the pinned `leanchecker`. The verdict then says
-//!       `olean_replay_source` is `override`.
+//!       `--public-key`, `--lean-bin`, `--replay-bin`, `--elan-bin`, and
+//!       `--second-kernel` are chosen by the caller. The patch does not set them.
+//!       `--public-key` is the trust root for the spec signature.
+//!       `--replay-bin` or `--lean-bin` replaces the pinned toolchain. The verdict
+//!       then says `olean_replay_source` is `override`.
 //!
 //! Key file: 64+ hex chars (32+ bytes). Without --key-file, eval uses a fresh
 //! random key from /dev/urandom, so tokens are valid only for that process.
