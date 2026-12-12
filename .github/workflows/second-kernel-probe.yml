@@ -23,6 +23,7 @@ jobs:
           "$BIN/leanexport" --help 2>&1 | head -30 || true
           "$BIN/nanoda_bin" --help 2>&1 | head -5 || true
           ls "$BIN" | grep -E 'nanoda|lean4lean|leanexport|leanchecker|con-' || true
+          export PATH="$BIN:$PATH"
           mkdir p && cd p
           printf 'theorem target : 2 + 2 = 4 := by decide\ntheorem bad : 1 = 2 := sorry\ntheorem usesBad : 1 = 2 := bad\n' > T.lean
           LEAN_PATH=. "$BIN/lean" -o T.olean T.lean || true
@@ -37,4 +38,17 @@ jobs:
           printf '{"use_stdin":false,"export_file_path":"trunc.ndjson","permitted_axioms":["propext","Classical.choice","Quot.sound"],"unpermitted_axiom_hard_error":false,"num_threads":1,"nat_extension":true,"string_extension":true,"print_success_message":true}' > trunc.json
           "$BIN/nanoda_bin" trunc.json; echo "nanoda trunc exit=$?"
           "$BIN/nanoda_bin" /nonexistent.json; echo "nanoda noconfig exit=$?"
-          time "$BIN/lean4lean" --help 2>&1 | head -5 || true
+          printf '{"use_stdin":false,"export_file_path":"bad.ndjson","permitted_axioms":["propext","Classical.choice","Quot.sound","sorryAx"],"unpermitted_axiom_hard_error":false,"num_threads":1,"nat_extension":true,"string_extension":true,"print_success_message":true}' > bad2.json; "$BIN/nanoda_bin" bad2.json; echo "nanoda bad-permitted exit=$?"
+          python3 - <<'PY'
+import json
+lines=open("good.ndjson").read().splitlines()
+out=[]
+for l in lines:
+    if '"natVal"' in l and '"4"' in l:
+        l=l.replace('"4"','"5"')
+    out.append(l)
+open("tamp.ndjson","w").write("\n".join(out)+"\n")
+print("tampered lines changed:", sum(a!=b for a,b in zip(lines,out)))
+PY
+          printf '{"use_stdin":false,"export_file_path":"tamp.ndjson","permitted_axioms":["propext","Classical.choice","Quot.sound"],"unpermitted_axiom_hard_error":false,"num_threads":1,"nat_extension":true,"string_extension":true,"print_success_message":true}' > tamp.json; "$BIN/nanoda_bin" tamp.json; echo "nanoda tampered exit=$?"
+          grep -n natVal good.ndjson | head -5; tail -n 3 good.ndjson | cut -c1-300
