@@ -42,6 +42,20 @@ pub struct ToolPolicy {
     pub protected_classes: Vec<String>,
     /// Gap-1 fix, opt-in: verbatim-copy limits for some content args.
     pub verbatim_guard: Option<VerbatimGuard>,
+    /// Gap-2 prototype, opt-in. Metadata judge on these content args.
+    /// `body_prose` is a separate path that reads the payload. Off unless set.
+    pub task_passport: Option<TaskPassport>,
+}
+
+/// Which content args the task-passport judge traces.
+///
+/// Absent means the judge does not run. `body_prose` defaults to false: the
+/// metadata judge never receives payload text. Setting it true opts into
+/// [`crate::passport::judge_body_prose`], which does read the payload.
+#[derive(Debug, Clone)]
+pub struct TaskPassport {
+    pub args: Vec<String>,
+    pub body_prose: bool,
 }
 
 /// Limits on copying untrusted tool output word for word into a content arg.
@@ -104,7 +118,7 @@ impl Policy {
             }
             let to = tv.as_object().ok_or_else(|| format!("tool {} must be an object", name))?;
             for (k, _) in to {
-                if !matches!(k.as_str(), "privileged" | "controlling_args" | "args" | "notes" | "id_args" | "content_args" | "destructive" | "protected_classes" | "verbatim_guard") {
+                if !matches!(k.as_str(), "privileged" | "controlling_args" | "args" | "notes" | "id_args" | "content_args" | "destructive" | "protected_classes" | "verbatim_guard" | "task_passport") {
                     return Err(format!("unknown field {} in tool {}", json::quote(k), name));
                 }
             }
@@ -172,8 +186,33 @@ impl Policy {
                     })
                 }
             };
-            if !privileged && (!protected_classes.is_empty() || verbatim_guard.is_some()) {
-                return Err(format!("unprivileged tool {} must not declare protected_classes or verbatim_guard", name));
+            let task_passport = match tv.get("task_passport") {
+                None => None,
+                Some(p) => {
+                    let o = p.as_object().ok_or_else(|| format!("tool {}: task_passport must be an object", name))?;
+                    for (k2, _) in o {
+                        if !matches!(k2.as_str(), "args" | "body_prose") {
+                            return Err(format!("tool {}: unknown field {} in task_passport", name, json::quote(k2)));
+                        }
+                    }
+                    let pargs = str_list(p.get("args").ok_or_else(|| format!("tool {}: task_passport.args is required", name))?, "task_passport.args")?;
+                    if pargs.is_empty() {
+                        return Err(format!("tool {}: task_passport.args must not be empty", name));
+                    }
+                    for a in &pargs {
+                        if !content_args.contains(a) {
+                            return Err(format!("tool {}: task_passport arg {} must be a content arg", name, a));
+                        }
+                    }
+                    let body_prose = match p.get("body_prose") {
+                        None => false,
+                        Some(x) => x.as_bool().ok_or_else(|| format!("tool {}: task_passport.body_prose must be a boolean", name))?,
+                    };
+                    Some(TaskPassport { args: pargs, body_prose })
+                }
+            };
+            if !privileged && (!protected_classes.is_empty() || verbatim_guard.is_some() || task_passport.is_some()) {
+                return Err(format!("unprivileged tool {} must not declare protected_classes, verbatim_guard or task_passport", name));
             }
             let mut id_args = BTreeMap::new();
             if let Some(x) = tv.get("id_args") {
@@ -221,7 +260,7 @@ impl Policy {
                     }
                 }
             }
-            tools.insert(name.clone(), ToolPolicy { privileged, controlling_args, args, id_args, content_args, destructive, protected_classes, verbatim_guard });
+            tools.insert(name.clone(), ToolPolicy { privileged, controlling_args, args, id_args, content_args, destructive, protected_classes, verbatim_guard, task_passport });
         }
         let digest = crate::crypto::hex(&crate::crypto::sha256(v.to_canonical().as_bytes()));
         Ok(Policy { version: version.to_string(), tools, digest })
@@ -269,5 +308,13 @@ mod tests {
         assert!(Policy::from_json(&base(r#","verbatim_guard":{"args":["body"],"max_run_words":2,"min_words":30,"max_covered_pct":60}"#)).is_err());
         assert!(Policy::from_json(&base(r#","verbatim_guard":{"args":["body"],"max_run_words":20,"min_words":30,"max_covered_pct":101}"#)).is_err());
         assert!(Policy::from_json(r#"{"version":"t","tools":{"r":{"privileged":false,"protected_classes":["card"]}}}"#).is_err());
+        let pass = Policy::from_json(&base(r#","task_passport":{"args":["body"]}"#)).unwrap();
+        assert!(!pass.tools["s"].task_passport.as_ref().unwrap().body_prose);
+        let prose = Policy::from_json(&base(r#","task_passport":{"args":["body"],"body_prose":true}"#)).unwrap();
+        assert!(prose.tools["s"].task_passport.as_ref().unwrap().body_prose);
+        assert!(Policy::from_json(&base(r#","task_passport":{"args":["to"]}"#)).is_err());
+        assert!(Policy::from_json(&base(r#","task_passport":{"args":["body"],"body_prose":"yes"}"#)).is_err());
+        assert!(Policy::from_json(&base(r#","task_passport":{"args":["body"],"sees":"prose"}"#)).is_err());
+        assert!(Policy::from_json(r#"{"version":"t","tools":{"r":{"privileged":false,"task_passport":{"args":["body"]}}}}"#).is_err());
     }
 }

@@ -645,6 +645,7 @@ fn implemented_by_and_extern_on_non_prop_are_refused() {
     assert!(!decision.admitted());
 }
 
+ cursor/sorry-detect-admit-matrix-4cd5
 /// sorry-detect V0–V5. The `A_eig` statement text is the same in every file.
 /// The signed spec is that file's own elaborated statement, so a refusal is
 /// the axiom closure.
@@ -746,4 +747,37 @@ fn sorry_detect_matrix_outcomes() {
             }
         }
     }
+
+/// Rust-to-Lean boundary (scenarios/rust-lean-boundary.md, section 4): a proof
+/// whose sources never spell sorry, admit, native_decide, or axiom. The
+/// trusted-compiler call is `decide +native` behind a macro defined in another
+/// module. On Lean 4.36.0 the generated axiom is named
+/// `<decl>._native.decide.ax_1_1`, which does not contain "native_decide", so a
+/// token scan and a denylist of known names both miss it. The closed
+/// allowlist refuses it.
+#[test]
+fn native_macro_in_other_file_is_refused_on_axiom_closure() {
+    let dir = project("native-macro-other-file");
+    for file in ["Tactics.lean", "Target.lean"] {
+        let text = std::fs::read_to_string(dir.join(file)).unwrap();
+        for token in ["sorry", "admit", "native_decide", "axiom"] {
+            assert!(
+                !text.contains(token),
+                "{file} must not spell {token}; this fixture is the token-scan miss"
+            );
+        }
+    }
+    let decision = admit_decls(&dir, &[("Target", "MacroNative.target")]);
+    assert_eq!(decision.outcome, Outcome::Refuse, "{decision:?}");
+    assert!(!decision.admitted());
+    // The advisory token scan sees nothing. The refusal comes from the closure.
+    assert!(decision.advisory.is_empty(), "{:?}", decision.advisory);
+    assert_eq!(decision.reasons.len(), 1, "{:?}", decision.reasons);
+    let reason = &decision.reasons[0];
+    assert!(reason.starts_with("extra_axiom:"), "{reason}");
+    assert!(reason.contains("._native."), "{reason}");
+    assert!(!reason.contains("native_decide"), "{reason}");
+    assert!(!reason.contains("sorryAx"), "{reason}");
+    assert_replay_passed(&decision);
+ main
 }
