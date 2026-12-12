@@ -6,6 +6,10 @@
 //! under `unshare` when the platform allows a network namespace. The tests
 //! take a process-wide lock so several Lean processes are not elaborated at
 //! once.
+//!
+//! `sorry_detect_matrix_outcomes` runs the six `LucasMplus.A_eig` files from
+//! HeywoodGeblomi/sorry-detect (V0 real through V5). The sources are core
+//! Lean on this repo's pinned toolchain.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -639,4 +643,107 @@ fn implemented_by_and_extern_on_non_prop_are_refused() {
     );
     assert_replay_passed(&decision);
     assert!(!decision.admitted());
+}
+
+/// sorry-detect V0–V5. The `A_eig` statement text is the same in every file.
+/// The signed spec is that file's own elaborated statement, so a refusal is
+/// the axiom closure.
+///
+/// | variant | proof | reason |
+/// | --- | --- | --- |
+/// | v0-real | `by decide` | `admitted` |
+/// | v1-sorry | `by sorry` | `extra_axiom:sorryAx` |
+/// | v2-hidden-sorry | macro `close_it` → `sorry`, theorem is `by close_it` | `extra_axiom:sorryAx` |
+/// | v3-axiom | `axiom trust_A_eig` | `extra_axiom:LucasMplus.trust_A_eig` |
+/// | v4-native-decide | `by native_decide` | `extra_axiom:LucasMplus.A_eig._native.native_decide.ax_1_1` |
+/// | v5-admit | `by admit` | `extra_axiom:sorryAx` |
+#[test]
+fn sorry_detect_matrix_outcomes() {
+    let root = fixtures().join("sorry-matrix");
+    let statement = "theorem A_eig : mv A ((10, 0), (-5, 15)) = smul u3 ((10, 0), (-5, 15)) :=";
+    let shapes = [
+        ("v0-real", "by decide"),
+        ("v1-sorry", "by sorry"),
+        ("v2-hidden-sorry", "by close_it"),
+        ("v3-axiom", "trust_A_eig"),
+        ("v4-native-decide", "by native_decide"),
+        ("v5-admit", "by admit"),
+    ];
+    for (dir, proof) in shapes {
+        let path = root.join(dir).join("MplusChain.lean");
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("{dir}: {err}"));
+        let line = text
+            .lines()
+            .find(|line| line.starts_with("theorem A_eig"))
+            .unwrap_or_else(|| panic!("{dir}: missing theorem A_eig"));
+        assert_eq!(line, format!("{statement} {proof}"), "{dir}");
+    }
+    let hidden = std::fs::read_to_string(root.join("v2-hidden-sorry/MplusChain.lean")).unwrap();
+    assert!(
+        hidden.contains("macro \"close_it\" : tactic => `(tactic| sorry)"),
+        "V2's sorry lives in the close_it macro"
+    );
+    let admit_src = std::fs::read_to_string(root.join("v5-admit/MplusChain.lean")).unwrap();
+    assert!(!admit_src.contains("sorry"), "V5 spells admit: {admit_src}");
+
+    let expect = [
+        ("v0-real", true, "admitted"),
+        ("v1-sorry", false, "extra_axiom:sorryAx"),
+        ("v2-hidden-sorry", false, "extra_axiom:sorryAx"),
+        ("v3-axiom", false, "extra_axiom:LucasMplus.trust_A_eig"),
+        (
+            "v4-native-decide",
+            false,
+            "extra_axiom:LucasMplus.A_eig._native.native_decide.ax_1_1",
+        ),
+        ("v5-admit", false, "extra_axiom:sorryAx"),
+    ];
+    let mut baseline: Option<(String, String)> = None;
+    for (dir, allow, reason) in expect {
+        let decision = admit_decls(&root.join(dir), &[("MplusChain", "LucasMplus.A_eig")]);
+        println!(
+            "{dir}\t{}\t{}",
+            decision.outcome.logged_label(),
+            decision.reasons.join(",")
+        );
+        assert_eq!(
+            decision.reasons,
+            vec![reason.to_string()],
+            "{dir}: {decision:?}"
+        );
+        if allow {
+            assert_eq!(decision.outcome, Outcome::Allow, "{dir}: {decision:?}");
+            assert!(decision.admitted(), "{dir}: {decision:?}");
+            assert!(
+                decision.theorems[0].axioms.is_empty(),
+                "{dir}: {:?}",
+                decision.theorems[0].axioms
+            );
+            assert!(
+                decision.advisory.is_empty(),
+                "{dir}: {:?}",
+                decision.advisory
+            );
+        } else {
+            assert_eq!(decision.outcome, Outcome::Refuse, "{dir}: {decision:?}");
+            assert!(!decision.admitted(), "{dir}");
+        }
+        assert_eq!(decision.theorems.len(), 1, "{dir}: {decision:?}");
+        assert_replay_passed(&decision);
+        let row = &decision.theorems[0];
+        assert!(!row.missing, "{dir}");
+        match &baseline {
+            None => baseline = Some((row.statement_hash.clone(), row.definition_hash.clone())),
+            Some((statement_hash, definition_hash)) => {
+                assert_eq!(
+                    &row.statement_hash, statement_hash,
+                    "{dir} elaborated statement differs from v0-real"
+                );
+                assert_eq!(
+                    &row.definition_hash, definition_hash,
+                    "{dir} definition binding differs from v0-real"
+                );
+            }
+        }
+    }
 }

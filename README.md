@@ -922,6 +922,19 @@ the Lean check accepted. A fixture script that prints `passed` is logged as
 `passed`. A script that reports an unsupported toolchain or unsupported
 imports is logged as `not_reached` and does not refuse a clean Lean check.
 
+The sorry-detect matrix is six copies of `LucasMplus.A_eig` under
+`fixtures/proof-carrying/sorry-matrix/`, taken from
+HeywoodGeblomi/sorry-detect and checked on this repo's Lean 4.36.0 pin.
+The theorem statement is the same text in each file. V0 (`by decide`) is
+admitted, with an empty axiom list. V1 (`by sorry`), V2 (a macro `close_it`
+whose body is `sorry`, used as `by close_it`), and V5 (`by admit`) are
+refused with `extra_axiom:sorryAx`. V3 (`axiom trust_A_eig`) is refused with
+`extra_axiom:LucasMplus.trust_A_eig`. V4 (`by native_decide`) is refused with
+`extra_axiom:LucasMplus.A_eig._native.native_decide.ax_1_1`. On each of the
+six, `olean_replay` is `passed`: the kernel accepts those axioms, and the
+allowlist is what refuses the five cheats. The elaborated statement hash
+matches across the six files.
+
 A fixture that inserts `Unchecked.bad : False := True.intro` through
 `Kernel.Environment.add` (no kernel check) still has a `trivial` proof of
 `True`. The statement checker reports that theorem with an empty axiom
