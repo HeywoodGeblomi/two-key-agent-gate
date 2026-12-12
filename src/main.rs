@@ -36,6 +36,10 @@
 //!   two-key-gate admit --project DIR --spec SPEC --signature SIG --public-key PUB
 //!       [--timeout-ms N] [--max-judge-threads N] [--log L] [--key-file K]
 //!       [--lean-bin PATH] [--elan-bin PATH] [--replay-bin PATH] [--second-kernel PATH]
+//!       [--second-kernel-bundled] [--nanoda-bin PATH] [--require-second-kernel]
+//!       --second-kernel-bundled also checks the replayed .olean files with the
+//!       toolchain's leanexport + nanoda_bin; --require-second-kernel holds any
+//!       admission that no second kernel passed.
 //!       Admit a Lean patch, or hold it. Exit 0 admits, 1 refuses, 3 is no verdict.
 //!       `--public-key`, `--lean-bin`, `--replay-bin`, `--elan-bin`, and
 //!       `--second-kernel` are chosen by the caller. The patch does not set them.
@@ -536,6 +540,16 @@ fn cmd_admit(args: &[String]) {
     }
     if let Some(bin) = arg_value(args, "--second-kernel") {
         input.second_kernel = Some(std::path::PathBuf::from(bin));
+    }
+    if args.iter().any(|a| a == "--second-kernel-bundled") {
+        input.bundled_second_kernel = true;
+    }
+    if let Some(bin) = arg_value(args, "--nanoda-bin") {
+        input.bundled_second_kernel = true;
+        input.nanoda_bin = Some(std::path::PathBuf::from(bin));
+    }
+    if args.iter().any(|a| a == "--require-second-kernel") {
+        input.require_second_kernel = true;
     }
     let decision = session.admit(input);
     let key = match arg_value(args, "--key-file") {
