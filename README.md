@@ -843,8 +843,11 @@ at runtime. Declarations from the toolchain prelude are not flagged, even
 when they carry `extern`.
 On Lean 4.36.0, `sorry` and `admit` appear as `sorryAx`. `native_decide`
 does not use `Lean.ofReduceBool` or `Lean.ofReduceNat` on that toolchain.
-It adds a fresh axiom whose name contains `native_decide`. That name is
-outside the allowlist. `Lean.ofReduceBool` and `Lean.ofReduceNat` are
+It adds a fresh axiom named like `<decl>._native.native_decide.ax_1_1`;
+`decide +native` adds one named like `<decl>._native.decide.ax_1_1`, which
+does not contain `native_decide`. Either name is outside the closed
+allowlist, and the refusal comes from that allowlist, not from the axiom
+name ([boundary spec section 4](scenarios/rust-lean-boundary.md#4-evidence-sorry-detect-pr-25)). `Lean.ofReduceBool` and `Lean.ofReduceNat` are
 outside it too, so a proof that referenced them would also be refused.
 
 A scan of the sources for `sorry`, `admit`, `native_decide`, and `axiom` is
