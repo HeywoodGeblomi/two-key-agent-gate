@@ -15,10 +15,9 @@ jobs:
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
       - name: Probe bundled kernels
         run: |
-          set -x
+          set -x; set +e
           elan toolchain install leanprover/lean4:v4.36.0
-          BIN=$(dirname "$(elan which --toolchain leanprover/lean4:v4.36.0 lean 2>/dev/null || ~/.elan/bin/elan run leanprover/lean4:v4.36.0 which lean)")
-          [ -x "$BIN/lean" ] || BIN="$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin"
+          BIN="$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin"
           ls -la "$BIN"
           "$BIN/lean" --version
           "$BIN/leanexport" --help 2>&1 | head -30 || true
