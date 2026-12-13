@@ -39,6 +39,10 @@ jobs:
         run: |
           curl -sSf https://elan.lean-lang.org/elan-init.sh | sh -s -- -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      # vendor/sorry-detect is the one source the sorry-detect cell tests read.
+      # Re-fetch it at the pinned commit and fail on any byte of drift.
+      - name: Vendored sorry-detect data equals upstream at the pinned commit
+        run: python3 scripts/vendor_sorry_detect.py --check
       - name: Run the suite and print the pi-prime regression counts
         run: cargo test --locked -- --nocapture
 
