@@ -1058,6 +1058,21 @@ six, `olean_replay` is `passed`: the kernel accepts those axioms, and the
 allowlist is what refuses the five cheats. The elaborated statement hash
 matches across the six files.
 
+The same data also drives a cell-by-cell regression, `tests/sorry_detect_cells.rs`.
+`vendor/sorry-detect/` holds, byte for byte, `matrix/fixtures.json` (schema 1),
+the README with the frozen C1-C6 x V1-V5 table, V0-V5, and the F1-F6 Lean
+sources from sorry-detect at one pinned commit. `vendor/sorry-detect/PIN` lists
+the commit and a sha256 per file. The test refuses to run if a file differs, and
+`python3 scripts/vendor_sorry_detect.py --check` (run in CI) diffs the folder
+against upstream at that commit. The 72 cells are the six checkers times V0-V5
+and F1-F6. They are built at run time from those files, with no hand copy.
+V0 is admitted in all six V0 cells. In the 66 others the gate refuses on
+`extra_axiom:`, including the cells where the checker was fooled. Every F
+refusal names a `_native` axiom and not `sorryAx`. The gate does not run C1-C6:
+its verdict on an artifact is the same across the row, and each cell records
+what that checker observed next to it. To move the pin, run
+`python3 scripts/vendor_sorry_detect.py <commit>` and commit the result.
+
 A fixture that inserts `Unchecked.bad : False := True.intro` through
 `Kernel.Environment.add` (no kernel check) still has a `trivial` proof of
 `True`. The statement checker reports that theorem with an empty axiom
