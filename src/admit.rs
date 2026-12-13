@@ -1119,6 +1119,17 @@ fn fail_decision(
             source,
             Some(iso),
         ),
+        ElabFail::NoSandbox { iso } => {
+            let mut d = no_verdict(
+                digest,
+                NoVerdictReason::Error,
+                Some(OleanReplayStatus::NotReached),
+                source,
+                Some(iso),
+            );
+            d.reasons.push("sandbox:unavailable".into());
+            d
+        }
     };
     decision.advisory = advisory;
     decision
@@ -1189,6 +1200,11 @@ enum ElabFail {
     Changed {
         iso: Isolation,
     },
+    /// The build sandbox (bubblewrap with a PID namespace) is missing or
+    /// cannot create its namespaces. The gate does not build unsandboxed.
+    NoSandbox {
+        iso: Isolation,
+    },
 }
 
 fn probe_rows(
@@ -1201,6 +1217,7 @@ fn probe_rows(
         Err(ElabFail::BeforeReplay { reason, .. }) => Err(reason),
         Err(ElabFail::ReplayNoStatus { reason, .. }) => Err(reason),
         Err(ElabFail::Changed { .. }) => Err(NoVerdictReason::Error),
+        Err(ElabFail::NoSandbox { .. }) => Err(NoVerdictReason::Error),
     }
 }
 
@@ -1226,6 +1243,10 @@ fn elaborate(
         Ok(path) => path,
         Err(reason) => return Err(ElabFail::BeforeReplay { reason, iso }),
     };
+    // Fail closed: without the sandbox no project code is elaborated.
+    if !sandbox_available() {
+        return Err(ElabFail::NoSandbox { iso });
+    }
     let order = match compile_order(&build, spec) {
         Ok(order) => order,
         Err(()) => {
@@ -1255,7 +1276,7 @@ fn elaborate(
             olean.to_string_lossy().into_owned(),
             rel.to_string_lossy().into_owned(),
         ];
-        match run_tool(&lean, &build, &args, left, iso.network, None, None) {
+        match run_build(&lean, &build, &args, left, iso.network) {
             Ok(RunResult::Ok(_)) => {}
             Ok(RunResult::Timeout) => {
                 return Err(ElabFail::BeforeReplay {
@@ -1949,6 +1970,78 @@ fn run_tool(
         }
         cmd.env("PATH", path);
     }
+    cmd.stdin(Stdio::null());
+    match spawn_wait(&mut cmd, timeout) {
+        Ok(result) => Ok(result),
+        Err(_) => Err(NoVerdictReason::Error),
+    }
+}
+
+/// Bubblewrap, found on `PATH`. Elaboration runs the patch's metaprograms,
+/// so every `lean -o` runs inside it:
+///
+/// - `--ro-bind / /`: the whole filesystem, including the toolchain under
+///   `ELAN_HOME`, `/tmp` and `$TMPDIR` (where the private checker
+///   directory is created later), is read-only. Only the build directory is
+///   bound writable.
+/// - `--unshare-pid` with `--die-with-parent`: the build has its own PID
+///   namespace. When `lean` exits, bubblewrap's init exits and the kernel
+///   kills every process left in the namespace, including ones that called
+///   `setsid`. Nothing from the build is alive when the checker runs.
+/// - `--new-session`: no controlling terminal.
+/// - `--unshare-net` when the gate's network isolation is on.
+/// - The environment is cleared; only `PATH`, `HOME`, `ELAN_HOME`,
+///   `LANG` and `LEAN_PATH` are passed. `PCG_NONCE` and `PCG_TASK`
+///   are never set for a build.
+const SANDBOX_BIN: &str = "bwrap";
+
+/// Whether bubblewrap runs and can create a PID namespace here. Probed once
+/// per process. False means every admission that needs a build is held with
+/// `no_verdict:error` and `sandbox:unavailable`.
+fn sandbox_available() -> bool {
+    static PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PROBE.get_or_init(|| {
+        let mut cmd = Command::new(SANDBOX_BIN);
+        cmd.args([
+            "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+            "--unshare-pid", "--die-with-parent", "--new-session", "--", "true",
+        ]);
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        matches!(cmd.status(), Ok(status) if status.success())
+    })
+}
+
+fn sandbox_command(bin: &Path, build: &Path, network: BuildNetwork) -> Command {
+    let mut cmd = Command::new(SANDBOX_BIN);
+    cmd.args(["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]);
+    cmd.arg("--bind").arg(build).arg(build);
+    cmd.args(["--unshare-pid", "--die-with-parent", "--new-session"]);
+    if !matches!(network, BuildNetwork::Ambient) {
+        cmd.arg("--unshare-net");
+    }
+    cmd.arg("--chdir").arg(build);
+    cmd.arg("--").arg(bin);
+    cmd.env_clear();
+    for key in ["PATH", "HOME", "ELAN_HOME", "LANG"] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    cmd
+}
+
+/// One project elaboration step, inside the sandbox.
+fn run_build(
+    bin: &Path,
+    build: &Path,
+    args: &[String],
+    timeout: Duration,
+    network: BuildNetwork,
+) -> Result<RunResult, NoVerdictReason> {
+    let mut cmd = sandbox_command(bin, build, network);
+    cmd.args(args);
+    cmd.current_dir(build);
+    cmd.env("LEAN_PATH", build);
     cmd.stdin(Stdio::null());
     match spawn_wait(&mut cmd, timeout) {
         Ok(result) => Ok(result),
