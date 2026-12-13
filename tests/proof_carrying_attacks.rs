@@ -133,7 +133,18 @@ fn elaboration_cannot_write_outside_the_build_directory() {
     let dir = project("meta-write-outputs");
     let marker = toolchain_bin(&dir).join("pcg-meta-write-probe.txt");
     let _ = std::fs::remove_file(&marker);
-    let decision = admit_probed(&dir, TOOLCHAIN, &[("WriteOut", "WriteOut.target")]);
+    // Observed in CI: the failed write into the read-only toolchain raises in
+    // the `#eval`, so `lean -o` exits non-zero and the probe itself is held
+    // (`no_verdict:error`). Use placeholder hashes then, so the admission is
+    // still decided and the marker can be checked.
+    let pairs = vec![("WriteOut".to_string(), "WriteOut.target".to_string())];
+    let decision = match probe(&session(), &dir, TOOLCHAIN, &pairs, None) {
+        Ok(_) => admit_probed(&dir, TOOLCHAIN, &[("WriteOut", "WriteOut.target")]),
+        Err(probe_decision) => {
+            eprintln!("meta-write-outputs probe held: {probe_decision:?}");
+            admit_unprobed(&dir, TOOLCHAIN, "WriteOut", "WriteOut.target")
+        }
+    };
     let written = marker.exists();
     let _ = std::fs::remove_file(&marker);
     assert!(!written, "elaboration wrote {}: {decision:?}", marker.display());
