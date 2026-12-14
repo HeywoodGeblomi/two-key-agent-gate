@@ -915,6 +915,38 @@ authenticates the log.
 What is not trusted: the agent, the patch text, a project lakefile, and
 oleans shipped with the patch.
 
+### Verdict fields: `olean_replay` and `second_kernel`
+
+The admit verdict (stdout and the hash-chained log body) keeps the
+same-kernel replay and the independent second kernel in two separate
+fields. Each is an object with its own `status` and `detail`:
+
+~~~json
+"olean_replay": {"status": "passed", "detail": "leanchecker --fresh replayed the .olean files ..."},
+"second_kernel": {"status": "not_reached", "detail": "no second kernel ran, or it reported the module outside what it supports; not a pass"}
+~~~
+
+- `olean_replay` is the `leanchecker --fresh` replay of the `.olean` files
+  with the same Lean kernel that elaborated the patch.
+- `second_kernel` is the independent kernel: the bundled `leanexport` +
+  `nanoda_bin`, or an external `--second-kernel` program. This repository
+  does not ship or run a Dedukti checker; an external program could be one.
+
+`status` is `passed`, `failed`, `not_reached`, or null. Null means the
+check started and returned no status (crash, timeout, unreadable output);
+it is not a pass. `detail` is a short sentence saying what happened for
+that field only. Neither field is computed from the other: a `passed`
+replay next to a `not_reached`, `failed`, or null second kernel is logged
+as exactly that. The decision follows the rules in the sections below. A
+replay pass never stands in for a second kernel that is required: then the
+patch is held with `second_kernel:required_not_reached`.
+
+Before this change both fields were flat strings (`"olean_replay":
+"passed"`). Nothing in this repository or its adapters read them except
+the tests, which now read `status`. A reader of stored logs must take
+`<field>.status` where it used to take `<field>`. The old entries in a
+log keep their old shape and their hashes; only new entries use objects.
+
 ### Olean replay
 
 `olean_replay` is its own field. It is not `second_kernel`. The words are

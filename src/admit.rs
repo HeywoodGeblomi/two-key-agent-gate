@@ -154,6 +154,20 @@ pub struct CheckedTheorem {
     pub missing: bool,
 }
 
+/// One verdict field: `{"status": word or null, "detail": text}`.
+fn verdict_field(status: Option<&str>, detail: &str) -> Value {
+    Value::Object(vec![
+        (
+            "status".into(),
+            match status {
+                Some(word) => Value::String(word.into()),
+                None => Value::Null,
+            },
+        ),
+        ("detail".into(), Value::String(detail.into())),
+    ])
+}
+
 /// The admission decision. `second_kernel` is `Some` only when the status is
 /// one of the three words. `None` means a configured checker did not return a
 /// status (timeout, crash, or unreadable output). That is not `passed`.
@@ -209,17 +223,11 @@ impl AdmitDecision {
                 Value::String(reason.as_str().into()),
             ));
         }
-        match self.second_kernel {
-            Some(status) => kv.push((
-                "second_kernel".into(),
-                Value::String(status.as_str().into()),
-            )),
-            None => kv.push(("second_kernel".into(), Value::Null)),
-        }
-        match self.olean_replay {
-            Some(status) => kv.push(("olean_replay".into(), Value::String(status.as_str().into()))),
-            None => kv.push(("olean_replay".into(), Value::Null)),
-        }
+        // Same-kernel replay and independent-kernel verification are two
+        // fields, each an object with its own `status` and `detail`. Neither
+        // is derived from the other.
+        kv.push(("olean_replay".into(), self.olean_replay_value()));
+        kv.push(("second_kernel".into(), self.second_kernel_value()));
         kv.push((
             "olean_replay_pin".into(),
             Value::String(self.olean_replay_pin.clone()),
@@ -244,6 +252,71 @@ impl AdmitDecision {
 
     pub fn to_value(&self) -> Value {
         self.log_body()
+    }
+
+    fn has_reason(&self, reason: &str) -> bool {
+        self.reasons.iter().any(|r| r == reason)
+    }
+
+    /// `{"status": ..., "detail": ...}` for the `leanchecker --fresh`
+    /// replay. The status keeps the earlier words (`passed`, `failed`,
+    /// `not_reached`); null means replay started and returned no status.
+    fn olean_replay_value(&self) -> Value {
+        let changed = self.has_reason("olean_replay:changed");
+        let (status, detail) = match self.olean_replay {
+            Some(OleanReplayStatus::Passed) => (
+                "passed",
+                "leanchecker --fresh replayed the .olean files with the same Lean kernel that elaborated the patch; not an independent kernel",
+            ),
+            Some(OleanReplayStatus::Failed) if changed => (
+                "failed",
+                "the .olean bytes changed between hashing and a checker run",
+            ),
+            Some(OleanReplayStatus::Failed) => {
+                ("failed", "leanchecker --fresh rejected a declaration in the .olean files")
+            }
+            Some(OleanReplayStatus::NotReached) => (
+                "not_reached",
+                "replay did not run: the patch was refused or held before replay, or the build failed first",
+            ),
+            None => (
+                "",
+                "replay started and returned no status (crash, timeout, or unreadable output); not a pass",
+            ),
+        };
+        verdict_field(self.olean_replay.map(|_| status), detail)
+    }
+
+    /// `{"status": ..., "detail": ...}` for the independent second kernel
+    /// (the bundled `leanexport` + `nanoda_bin`, or an external
+    /// `--second-kernel` program). Computed only from `second_kernel` and
+    /// the `second_kernel:*` reasons, never from `olean_replay`.
+    fn second_kernel_value(&self) -> Value {
+        let required = self.has_reason("second_kernel:required_not_reached");
+        let detail = match self.second_kernel {
+            Some(SecondKernelStatus::Passed) => {
+                "an independent second kernel checked the patch and accepted it"
+            }
+            Some(SecondKernelStatus::Failed) => {
+                "an independent second kernel checked the patch and rejected it"
+            }
+            Some(SecondKernelStatus::NotReached) if required => {
+                "no second kernel reported passed, and one is required; the patch is held, not admitted on the replay alone"
+            }
+            Some(SecondKernelStatus::NotReached) => {
+                "no second kernel ran, or it reported the module outside what it supports; not a pass"
+            }
+            None if self.has_reason("second_kernel:nanoda_no_verdict") => {
+                "the bundled second kernel (nanoda_bin) returned no verdict; not a pass"
+            }
+            None => match self.outcome {
+                Outcome::NoVerdict(_) => {
+                    "no second-kernel status was recorded for this held patch; not a pass"
+                }
+                _ => "the second kernel did not run, because the patch was refused earlier",
+            },
+        };
+        verdict_field(self.second_kernel.map(|s| s.as_str()), detail)
     }
 }
 
@@ -3181,5 +3254,97 @@ echo 'not a record'
             Some("not_reached")
         );
         assert!(!decision.admitted());
+    }
+
+    fn verdict_part<'a>(body: &'a Value, key: &str) -> (Option<&'a str>, &'a str) {
+        let part = body
+            .get(key)
+            .unwrap_or_else(|| panic!("{key} missing: {}", body.to_compact()));
+        assert!(
+            part.as_object().is_some(),
+            "{key} must be an object with status and detail, got {}",
+            part.to_compact()
+        );
+        let status = part.get("status").expect("status");
+        let status = if matches!(status, Value::Null) {
+            None
+        } else {
+            Some(status.as_str().expect("status word"))
+        };
+        let detail = part
+            .get("detail")
+            .and_then(|d| d.as_str())
+            .expect("detail text");
+        assert!(!detail.is_empty(), "{key} detail is empty");
+        (status, detail)
+    }
+
+    /// Replay passes, and the second kernel is not_reached, fails, or gives
+    /// no verdict. `olean_replay` stays `passed` in every case and
+    /// `second_kernel` carries its own status; the decision follows the
+    /// second kernel alone.
+    #[test]
+    fn verdict_split_replay_passed_second_kernel_independent() {
+        // (a) no second kernel configured: not_reached, still admitted,
+        // because a second kernel is optional unless required.
+        let (project, lean) = second_kernel_script("#!/bin/sh\nexit 0\n");
+        let session = AdmitSession::new(Duration::from_secs(2), 1).unwrap();
+        let none = session.admit(signed_input(&project, "stmt-v1", lean));
+        assert_eq!(none.outcome, Outcome::Allow, "{none:?}");
+        let body = none.to_value();
+        assert_eq!(verdict_part(&body, "olean_replay").0, Some("passed"));
+        assert_eq!(verdict_part(&body, "second_kernel").0, Some("not_reached"));
+
+        // (b) no second kernel configured and one is required: held.
+        let (project, lean) = second_kernel_script("#!/bin/sh\nexit 0\n");
+        let mut input = signed_input(&project, "stmt-v1", lean);
+        input.require_second_kernel = true;
+        let required = session.admit(input);
+        assert_eq!(
+            required.outcome,
+            Outcome::NoVerdict(NoVerdictReason::Error),
+            "{required:?}"
+        );
+        assert!(required
+            .reasons
+            .contains(&"second_kernel:required_not_reached".to_string()));
+        let body = required.to_value();
+        assert_eq!(verdict_part(&body, "olean_replay").0, Some("passed"));
+        assert_eq!(verdict_part(&body, "second_kernel").0, Some("not_reached"));
+
+        // (c) the second kernel rejects: refused, replay still passed.
+        let (project, lean) = second_kernel_script(
+            "#!/bin/sh\nprintf '%s\\n' '{\"status\":\"failed\"}'\n",
+        );
+        let mut input = signed_input(&project, "stmt-v1", lean);
+        input.second_kernel = Some(project.join("gate.sh"));
+        let failed = session.admit(input);
+        assert_eq!(failed.outcome, Outcome::Refuse, "{failed:?}");
+        assert_eq!(failed.reasons, vec!["second_kernel:failed".to_string()]);
+        let body = failed.to_value();
+        let (replay_status, replay_detail) = verdict_part(&body, "olean_replay");
+        let (second_status, second_detail) = verdict_part(&body, "second_kernel");
+        assert_eq!(replay_status, Some("passed"));
+        assert_eq!(second_status, Some("failed"));
+        assert_ne!(replay_detail, second_detail);
+
+        // (d) the second kernel prints nothing readable: held, replay passed.
+        let (project, lean) =
+            second_kernel_script("#!/bin/sh\nprintf '%s\\n' '{\"foo\":1}'\n");
+        let mut input = signed_input(&project, "stmt-v1", lean);
+        input.second_kernel = Some(project.join("gate.sh"));
+        let unreadable = session.admit(input);
+        assert!(
+            matches!(unreadable.outcome, Outcome::NoVerdict(_)),
+            "{unreadable:?}"
+        );
+        let body = unreadable.to_value();
+        assert_eq!(verdict_part(&body, "olean_replay").0, Some("passed"));
+        assert_eq!(verdict_part(&body, "second_kernel").0, None);
+
+        // The old flat string shape is gone from both fields.
+        for key in ["olean_replay", "second_kernel"] {
+            assert!(body.get(key).and_then(|v| v.as_str()).is_none());
+        }
     }
 }
