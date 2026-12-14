@@ -26,6 +26,15 @@ use two_key_gate::second_kernel::SecondKernelStatus;
 const TOOLCHAIN: &str = "leanprover/lean4:v4.36.0";
 const SEED: [u8; 32] = [11u8; 32];
 
+/// Status word inside an `olean_replay` / `second_kernel` verdict object
+/// (`{"status": ..., "detail": ...}`). `None` when the status is null.
+fn verdict_status<'a>(body: &'a json::Value, key: &str) -> Option<&'a str> {
+    body.get(key)
+        .unwrap_or_else(|| panic!("{key} missing"))
+        .get("status")
+        .and_then(|v| v.as_str())
+}
+
 static LEAN: Mutex<()> = Mutex::new(());
 
 fn fixtures() -> PathBuf {
@@ -454,14 +463,8 @@ fn cli_admit_clean_project() {
     )
     .unwrap();
     assert_eq!(body.get("decision").and_then(|v| v.as_str()), Some("allow"));
-    assert_eq!(
-        body.get("second_kernel").and_then(|v| v.as_str()),
-        Some("not_reached")
-    );
-    assert_eq!(
-        body.get("olean_replay").and_then(|v| v.as_str()),
-        Some("passed")
-    );
+    assert_eq!(verdict_status(&body, "second_kernel"), Some("not_reached"));
+    assert_eq!(verdict_status(&body, "olean_replay"), Some("passed"));
     assert_eq!(
         body.get("olean_replay_pin").and_then(|v| v.as_str()),
         Some(PIN)
@@ -471,9 +474,19 @@ fn cli_admit_clean_project() {
         Some("toolchain")
     );
     assert_ne!(
-        body.get("olean_replay").and_then(|v| v.as_str()),
-        body.get("second_kernel").and_then(|v| v.as_str())
+        verdict_status(&body, "olean_replay"),
+        verdict_status(&body, "second_kernel")
     );
+    // Each field is its own object with a status and a detail.
+    for key in ["olean_replay", "second_kernel"] {
+        assert!(body.get(key).and_then(|v| v.as_str()).is_none(), "{key}");
+        let detail = body
+            .get(key)
+            .and_then(|v| v.get("detail"))
+            .and_then(|d| d.as_str())
+            .unwrap_or("");
+        assert!(!detail.is_empty(), "{key} has no detail");
+    }
     let logged = std::fs::read_to_string(&log_path).unwrap();
     let entry = json::parse(logged.lines().next().unwrap()).unwrap();
     let logged_body = entry.get("body").unwrap();
@@ -482,13 +495,10 @@ fn cli_admit_clean_project() {
         Some("allow")
     );
     assert_eq!(
-        logged_body.get("second_kernel").and_then(|v| v.as_str()),
+        verdict_status(logged_body, "second_kernel"),
         Some("not_reached")
     );
-    assert_eq!(
-        logged_body.get("olean_replay").and_then(|v| v.as_str()),
-        Some("passed")
-    );
+    assert_eq!(verdict_status(logged_body, "olean_replay"), Some("passed"));
     assert_eq!(
         logged_body
             .get("spec_hash")
