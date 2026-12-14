@@ -63,6 +63,10 @@
 //! kernel. The statement checker then reads those same `.olean` files. Their
 //! hash is taken before replay and again before and after the statement
 //! checker. A mismatch refuses the patch. No `lake` build runs in between.
+//! The files are `chmod -w` after the build, and both `leanchecker --fresh`
+//! and the statement checker run in bubblewrap with the build directory
+//! mounted read-only, so neither process can re-enable writes and rewrite an
+//! `.olean` between replay and axiom extraction.
 //!
 //! An optional external checker may run after the Lean check, including
 //! replay, would have admitted the patch. Its status is `passed`, `failed`,
@@ -1474,7 +1478,7 @@ fn replay_modules(
             Err(reason) => return Err(ElabFail::ReplayNoStatus { reason, iso }),
         };
         let args = vec!["--fresh".into(), module.clone()];
-        let ran = run_tool(
+        let ran = run_tool_readonly(
             replay_bin,
             build,
             &args,
@@ -1565,7 +1569,7 @@ fn run_statement_checker(
     }
     let nonce = checker_nonce()?;
     let left = time_left(started, timeout)?;
-    let mut rows = match run_tool(
+    let mut rows = match run_tool_readonly(
         lean,
         build,
         &args,
@@ -1579,7 +1583,7 @@ fn run_statement_checker(
         RunResult::Ok(captured) => parse_checker_output(&captured.stdout, spec, &nonce)?,
     };
     let left = time_left(started, timeout)?;
-    let overrides = match run_tool(
+    let overrides = match run_tool_readonly(
         lean,
         build,
         &args,
@@ -2027,7 +2031,51 @@ fn run_tool(
     path_prefix: Option<&Path>,
     checker_task: Option<(&str, &str)>,
 ) -> Result<RunResult, NoVerdictReason> {
-    let mut cmd = wrap_command(bin, network);
+    let cmd = wrap_command(bin, network);
+    run_tool_with(cmd, build, args, timeout, path_prefix, checker_task)
+}
+
+/// [`run_tool`] for `leanchecker --fresh` and the statement checker (the
+/// axiom extraction). The process runs in bubblewrap with the whole
+/// filesystem, the build directory and its `.olean` files included, mounted
+/// read-only, in its own PID namespace. `chmod -w` alone does not stop the
+/// owner: a process of the gate's uid can `chmod u+w` and rewrite the file
+/// between replay and extraction. On a read-only mount it cannot, whatever
+/// the mode bits say. No `lake` build runs between the build and these two.
+/// The caller has already required [`sandbox_available`].
+fn run_tool_readonly(
+    bin: &Path,
+    build: &Path,
+    args: &[String],
+    timeout: Duration,
+    network: BuildNetwork,
+    path_prefix: Option<&Path>,
+    checker_task: Option<(&str, &str)>,
+) -> Result<RunResult, NoVerdictReason> {
+    let cmd = readonly_command(bin, build, network);
+    run_tool_with(cmd, build, args, timeout, path_prefix, checker_task)
+}
+
+fn readonly_command(bin: &Path, build: &Path, network: BuildNetwork) -> Command {
+    let mut cmd = Command::new(SANDBOX_BIN);
+    cmd.args(["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]);
+    cmd.args(["--unshare-pid", "--die-with-parent", "--new-session"]);
+    if !matches!(network, BuildNetwork::Ambient) {
+        cmd.arg("--unshare-net");
+    }
+    cmd.arg("--chdir").arg(build);
+    cmd.arg("--").arg(bin);
+    cmd
+}
+
+fn run_tool_with(
+    mut cmd: Command,
+    build: &Path,
+    args: &[String],
+    timeout: Duration,
+    path_prefix: Option<&Path>,
+    checker_task: Option<(&str, &str)>,
+) -> Result<RunResult, NoVerdictReason> {
     cmd.args(args);
     cmd.current_dir(build);
     cmd.env("LEAN_PATH", build);
@@ -2543,6 +2591,35 @@ pub fn sign_spec_file(private_hex: &str, spec: &[u8]) -> Result<[u8; 64], String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The replay and statement-checker runner mounts the build read-only:
+    /// a process that `chmod u+w`s a read-only `.olean` and appends to it
+    /// fails, and the bytes are unchanged. The plain runner, by contrast, lets
+    /// the owner do exactly that (the gap `chmod -w` alone leaves open).
+    #[test]
+    fn readonly_runner_stops_owner_rewriting_an_olean() {
+        if !sandbox_available() {
+            assert!(std::env::var_os("CI").is_none(), "bubblewrap is required in CI");
+            eprintln!("skipped: bubblewrap unavailable here");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("pcg-test-ro-olean-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let olean = dir.join("M.olean");
+        fs::write(&olean, b"olean-bytes").unwrap();
+        set_readonly(&[olean.clone()]).unwrap();
+        let script = vec!["-c".to_string(), "chmod u+w M.olean && printf x >> M.olean".to_string()];
+        let sh = Path::new("/bin/sh");
+        let net = BuildNetwork::Ambient;
+        let ro = run_tool_readonly(sh, &dir, &script, Duration::from_secs(30), net, None, None);
+        assert!(matches!(ro, Ok(RunResult::Exit(_))), "read-only run must fail to write");
+        assert_eq!(fs::read(&olean).unwrap(), b"olean-bytes");
+        let plain = run_tool(sh, &dir, &script, Duration::from_secs(30), net, None, None);
+        assert!(matches!(plain, Ok(RunResult::Ok(_))), "owner can re-enable writes outside the mount");
+        assert_eq!(fs::read(&olean).unwrap(), b"olean-bytesx");
+        let _ = fs::remove_dir_all(&dir);
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
@@ -3238,22 +3315,24 @@ echo 'not a record'
         assert!(!decision.admitted());
     }
 
+    /// Was `olean_changed_after_replay_is_refused`: a replay program that
+    /// `chmod u+w`s the .olean and appends to it used to succeed, and the
+    /// rehash caught it as `olean_replay:changed`. Replay now runs on a
+    /// read-only mount, so the write fails and the bytes stay as hashed. The
+    /// before/after rehash is still in place, so an admission here also shows
+    /// the write did not land (a landed write would be refused as changed).
     #[test]
-    fn olean_changed_after_replay_is_refused() {
+    fn replay_program_cannot_rewrite_the_olean() {
         let (project, lean) = replay_project(
             "replay-changed",
             "#!/bin/sh\nchmod u+w Clean.olean\nprintf x >> Clean.olean\nexit 0\n",
         );
         let session = AdmitSession::new(Duration::from_secs(2), 1).unwrap();
         let decision = session.admit(signed_input(&project, "stmt-v1", lean));
-        assert_eq!(decision.outcome, Outcome::Refuse, "{decision:?}");
-        assert_eq!(decision.reasons, vec!["olean_replay:changed".to_string()]);
-        assert_eq!(decision.olean_replay.map(|s| s.as_str()), Some("failed"));
-        assert_eq!(
-            decision.second_kernel.map(|s| s.as_str()),
-            Some("not_reached")
-        );
-        assert!(!decision.admitted());
+        assert_eq!(decision.outcome, Outcome::Allow, "{decision:?}");
+        assert_eq!(decision.reasons, vec!["admitted".to_string()]);
+        assert_eq!(decision.olean_replay.map(|s| s.as_str()), Some("passed"));
+        assert!(decision.admitted());
     }
 
     fn verdict_part<'a>(body: &'a Value, key: &str) -> (Option<&'a str>, &'a str) {
