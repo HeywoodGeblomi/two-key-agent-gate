@@ -1079,8 +1079,10 @@ A fixture that inserts `Unchecked.bad : False := True.intro` through
 list. `leanchecker --fresh` rejects `Unchecked.bad`, and the gate refuses
 with `olean_replay:failed`. A replay program that exits 2 with text that is
 not a kernel rejection, or that sleeps past the timeout, is `no_verdict`
-and `olean_replay` is null. A replay program that rewrites an `.olean` and
-exits 0 is refused with `olean_replay:changed`.
+and `olean_replay` is null. A replay program that tries to rewrite an `.olean`
+cannot: replay and the statement checker run in bubblewrap with the build
+directory mounted read-only, so the write fails even after `chmod u+w`. Any
+change the before/after hashes still see is refused with `olean_replay:changed`.
 
 `InType.helper` occurs in the type of `InType.target` (`helper = helper`).
 Changing the value from `1` to `2` leaves the statement hash the same and

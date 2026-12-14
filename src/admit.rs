@@ -3242,21 +3242,23 @@ echo 'not a record'
         assert!(!decision.admitted());
     }
 
+    /// Was `olean_changed_after_replay_is_refused`: a replay program that
+    /// `chmod u+w`s the .olean and appends to it used to succeed, and the
+    /// rehash caught it as `olean_replay:changed`. Replay now runs on a
+    /// read-only mount, so the write fails and the bytes stay as hashed. The
+    /// before/after rehash is still in place, so an admission here also shows
+    /// the write did not land (a landed write would be refused as changed).
     #[test]
-    fn olean_changed_after_replay_is_refused() {
+    fn replay_program_cannot_rewrite_the_olean() {
         let (project, lean) = replay_project(
             "replay-changed",
             "#!/bin/sh\nchmod u+w Clean.olean\nprintf x >> Clean.olean\nexit 0\n",
         );
         let session = AdmitSession::new(Duration::from_secs(2), 1).unwrap();
         let decision = session.admit(signed_input(&project, "stmt-v1", lean));
-        assert_eq!(decision.outcome, Outcome::Refuse, "{decision:?}");
-        assert_eq!(decision.reasons, vec!["olean_replay:changed".to_string()]);
-        assert_eq!(decision.olean_replay.map(|s| s.as_str()), Some("failed"));
-        assert_eq!(
-            decision.second_kernel.map(|s| s.as_str()),
-            Some("not_reached")
-        );
-        assert!(!decision.admitted());
+        assert_eq!(decision.outcome, Outcome::Allow, "{decision:?}");
+        assert_eq!(decision.reasons, vec!["admitted".to_string()]);
+        assert_eq!(decision.olean_replay.map(|s| s.as_str()), Some("passed"));
+        assert!(decision.admitted());
     }
 }
