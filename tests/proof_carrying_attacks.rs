@@ -1,9 +1,10 @@
 //! Probes of two open spec items (scenarios/rust-lean-boundary.md, section 8):
 //! metaprograms that run while the patch is elaborated, and toolchain skew
-//! between Lean 4.35 and the 4.36.0 pin. Every non-ignored expectation is
-//! the gate's observed behavior in CI. An #[ignore] test asserts the outcome
-//! the gate should give where it does not today ("known gap"). Gap 3 (spec
-//! toolchain other than the replay pin) is closed and its test is enforced.
+//! between Lean 4.35 and the 4.36.0 pin. Every expectation is the gate's
+//! observed behavior in CI. The three known gaps from #49/#50 are closed and
+//! their tests are enforced: gap 3 (spec toolchain other than the replay pin)
+//! by #51, gaps 1 and 2 (writes outside the build, a forger left running) by
+//! the build sandbox in #52. No test here is ignored.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -207,8 +208,7 @@ fn planted_build_toolchain_file_is_held_not_admitted() {
 /// `PCG_NONCE`, so this fixture's forged program (which prints unframed
 /// records) should now end in a refusal or a hold, not an admission. Not
 /// re-run after #48, and a forger that reads `PCG_NONCE` or leaves its
-/// process group (`setsid`) is not covered, so the gap is not treated as
-/// closed: kept ignored; the assertion is the correct outcome.
+/// process group (`setsid`) was not covered by #48 alone.
 /// Gap 2, closed by the build sandbox: the build has its own PID namespace,
 /// so the forger dies with `lean` (`setsid` does not help it), `$TMPDIR` is
 /// read-only inside the sandbox, the checker directory is created only after
