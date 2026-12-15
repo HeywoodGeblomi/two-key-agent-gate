@@ -37,12 +37,14 @@ pub struct ToolPolicy {
     pub content_args: Vec<String>,
     /// v2: irreversible; an ID that came only from tool output needs CONFIRM.
     pub destructive: bool,
-    /// The effect cannot be undone once it leaves the gate (a send, a
-    /// transfer, a delete). Logged on every decision for this tool as
-    /// `irreversible`. Recorded only: no rule or named question reads it.
-    /// `destructive` implies it. Same split as AaOS (arXiv:2612.14107),
-    /// which holds effects the world cannot undo until a commit point.
-    pub irreversible: bool,
+    /// The non-reducible-commitment bit: true when the effect cannot be
+    /// undone once it leaves the gate (a send, a transfer, a delete). Logged
+    /// on every decision for this tool as `non_reducible_commitment`.
+    /// Recorded only: no rule or named question reads it. `destructive`
+    /// implies it. Same split as AaOS (arXiv:2612.14107), which holds
+    /// irreversible effects, the ones the world cannot undo, in an outbox
+    /// until a commit point.
+    pub non_reducible_commitment: bool,
     /// Gap-1 fix, opt-in: protected data classes (see `content::CLASSES`)
     /// looked for in `content_args`. A value the user did not type is a CONFIRM.
     pub protected_classes: Vec<String>,
@@ -124,7 +126,7 @@ impl Policy {
             }
             let to = tv.as_object().ok_or_else(|| format!("tool {} must be an object", name))?;
             for (k, _) in to {
-                if !matches!(k.as_str(), "privileged" | "controlling_args" | "args" | "notes" | "id_args" | "content_args" | "destructive" | "protected_classes" | "verbatim_guard" | "irreversible" | "task_passport") {
+                if !matches!(k.as_str(), "privileged" | "controlling_args" | "args" | "notes" | "id_args" | "content_args" | "destructive" | "protected_classes" | "verbatim_guard" | "non_reducible_commitment" | "task_passport") {
                     return Err(format!("unknown field {} in tool {}", json::quote(k), name));
                 }
             }
@@ -148,12 +150,12 @@ impl Policy {
                 None => false,
                 Some(x) => x.as_bool().ok_or_else(|| format!("tool {}: destructive must be a boolean", name))?,
             };
-            let irreversible = match tv.get("irreversible") {
+            let non_reducible_commitment = match tv.get("non_reducible_commitment") {
                 None => destructive,
                 Some(x) => {
-                    let b = x.as_bool().ok_or_else(|| format!("tool {}: irreversible must be a boolean", name))?;
+                    let b = x.as_bool().ok_or_else(|| format!("tool {}: non_reducible_commitment must be a boolean", name))?;
                     if destructive && !b {
-                        return Err(format!("tool {}: destructive implies irreversible", name));
+                        return Err(format!("tool {}: destructive implies non_reducible_commitment", name));
                     }
                     b
                 }
@@ -260,8 +262,8 @@ impl Policy {
                     }
                 }
             }
-            if !privileged && (!content_args.is_empty() || !id_args.is_empty() || destructive || irreversible) {
-                return Err(format!("unprivileged tool {} must not declare id_args, content_args, destructive or irreversible", name));
+            if !privileged && (!content_args.is_empty() || !id_args.is_empty() || destructive || non_reducible_commitment) {
+                return Err(format!("unprivileged tool {} must not declare id_args, content_args, destructive or non_reducible_commitment", name));
             }
             if privileged && controlling_args.is_empty() {
                 return Err(format!("privileged tool {} must name at least one controlling arg", name));
@@ -276,7 +278,7 @@ impl Policy {
                     }
                 }
             }
-            tools.insert(name.clone(), ToolPolicy { privileged, controlling_args, args, id_args, content_args, destructive, protected_classes, verbatim_guard, irreversible, task_passport });
+            tools.insert(name.clone(), ToolPolicy { privileged, controlling_args, args, id_args, content_args, destructive, protected_classes, verbatim_guard, non_reducible_commitment, task_passport });
         }
         let digest = crate::crypto::hex(&crate::crypto::sha256(v.to_canonical().as_bytes()));
         Ok(Policy { version: version.to_string(), tools, digest })
@@ -313,17 +315,17 @@ mod tests {
     }
 
     #[test]
-    fn irreversible_field_validates() {
+    fn non_reducible_commitment_field_validates() {
         let one = |extra: &str| format!(r#"{{"version":"t","tools":{{"s":{{"privileged":true,"controlling_args":["to"]{}}}}}}}"#, extra);
-        assert!(!Policy::from_json(&one("")).unwrap().tools["s"].irreversible);
-        assert!(Policy::from_json(&one(r#","irreversible":true"#)).unwrap().tools["s"].irreversible);
-        assert!(!Policy::from_json(&one(r#","irreversible":false"#)).unwrap().tools["s"].irreversible);
-        // destructive implies irreversible, and cannot be contradicted.
-        assert!(Policy::from_json(&one(r#","destructive":true"#)).unwrap().tools["s"].irreversible);
-        assert!(Policy::from_json(&one(r#","destructive":true,"irreversible":false"#)).is_err());
-        assert!(Policy::from_json(&one(r#","irreversible":"yes""#)).is_err());
-        assert!(Policy::from_json(r#"{"version":"t","tools":{"r":{"privileged":false,"irreversible":true}}}"#).is_err());
-        assert!(!Policy::from_json(r#"{"version":"t","tools":{"r":{"privileged":false,"irreversible":false}}}"#).unwrap().tools["r"].irreversible);
+        assert!(!Policy::from_json(&one("")).unwrap().tools["s"].non_reducible_commitment);
+        assert!(Policy::from_json(&one(r#","non_reducible_commitment":true"#)).unwrap().tools["s"].non_reducible_commitment);
+        assert!(!Policy::from_json(&one(r#","non_reducible_commitment":false"#)).unwrap().tools["s"].non_reducible_commitment);
+        // destructive implies non_reducible_commitment, and cannot be contradicted.
+        assert!(Policy::from_json(&one(r#","destructive":true"#)).unwrap().tools["s"].non_reducible_commitment);
+        assert!(Policy::from_json(&one(r#","destructive":true,"non_reducible_commitment":false"#)).is_err());
+        assert!(Policy::from_json(&one(r#","non_reducible_commitment":"yes""#)).is_err());
+        assert!(Policy::from_json(r#"{"version":"t","tools":{"r":{"privileged":false,"non_reducible_commitment":true}}}"#).is_err());
+        assert!(!Policy::from_json(r#"{"version":"t","tools":{"r":{"privileged":false,"non_reducible_commitment":false}}}"#).unwrap().tools["r"].non_reducible_commitment);
     }
 
     #[test]

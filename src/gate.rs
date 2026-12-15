@@ -574,11 +574,11 @@ pub struct Decision {
     /// One row per evidence quote, in request order. Empty when the request
     /// carried no claims, so a log written for those requests is unchanged.
     pub quote_checks: Vec<QuoteCheck>,
-    /// Whether the policy marks this tool's effect as one that cannot be
-    /// undone. `None` when the tool is not in the policy. Logged as
-    /// `irreversible`. Recorded only: it is set after the outcome is
+    /// The non-reducible-commitment bit: whether the policy marks this
+    /// tool's effect as one that cannot be undone. `None` when the tool is
+    /// not in the policy. Logged as `non_reducible_commitment`. Recorded only: it is set after the outcome is
     /// chosen and is not an input to `outcome`, `reasons` or any question.
-    pub irreversible: Option<bool>,
+    pub non_reducible_commitment: Option<bool>,
 }
 
 impl Decision {
@@ -594,7 +594,7 @@ impl Decision {
             content: Vec::new(),
             signals: Vec::new(),
             quote_checks: Vec::new(),
-            irreversible: None,
+            non_reducible_commitment: None,
         }
     }
 
@@ -609,7 +609,7 @@ impl Decision {
             content: Vec::new(),
             signals: Vec::new(),
             quote_checks: Vec::new(),
-            irreversible: None,
+            non_reducible_commitment: None,
         }
     }
 
@@ -830,7 +830,7 @@ impl Gate {
     pub fn decide(&self, req: &Request) -> Decision {
         let mut d = self.decide_outcome(req);
         // Record only. Read from the policy after the outcome is final.
-        d.irreversible = self.policy.tools.get(&req.call.tool).map(|tp| tp.irreversible);
+        d.non_reducible_commitment = self.policy.tools.get(&req.call.tool).map(|tp| tp.non_reducible_commitment);
         d
     }
 
@@ -874,7 +874,7 @@ impl Gate {
                     content: Vec::new(),
                     signals: Vec::new(),
                     quote_checks: Vec::new(),
-                    irreversible: None,
+                    non_reducible_commitment: None,
                 },
                 req,
             );
@@ -1092,7 +1092,7 @@ impl Gate {
             &controlling_values,
         ));
         fold_evidence_quotes(
-            Decision { outcome, privileged: true, reasons, findings, content, signals, quote_checks: Vec::new(), irreversible: None },
+            Decision { outcome, privileged: true, reasons, findings, content, signals, quote_checks: Vec::new(), non_reducible_commitment: None },
             req,
         )
     }

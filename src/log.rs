@@ -56,9 +56,9 @@
 //! gate was already at its judge-thread cap.
 //! The call is held: the output line has no capability and no pending token.
 //! The chain algorithm is still `rust_gate/log/v1`.
-//! `body.irreversible` is `true` when the policy marks the called tool's
-//! effect as one that cannot be undone (`irreversible`, or `destructive`,
-//! which implies it). The key is omitted otherwise, including for a tool
+//! `body.non_reducible_commitment` is the non-reducible-commitment bit. It is
+//! `true` when the policy marks the called tool's effect as one that cannot
+//! be undone (`non_reducible_commitment`, or `destructive`, which implies it). The key is omitted otherwise, including for a tool
 //! the policy does not list, so a log for a policy that marks none hashes
 //! as it did before the field existed. It is recorded after the outcome is
 //! final and is not an input to any rule or named question. Same split as

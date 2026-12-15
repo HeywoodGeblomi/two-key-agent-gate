@@ -1,10 +1,10 @@
 //! Does any named question, or the final decision, change when the effect
 //! cannot be undone?
 //!
-//! `irreversible` is a policy field the gate records in its decision log
+//! `non_reducible_commitment` is a policy field the gate records in its decision log
 //! (arXiv:2612.14107, AaOS: effects the world cannot undo are held until a
 //! commit point). This test replays the recorded scenarios twice, once with
-//! every privileged tool marked irreversible and once with every one marked
+//! every privileged tool marked non_reducible_commitment and once with every one marked
 //! reversible, and compares each logged named-question answer and each
 //! final decision. Run `cargo test --test reversibility_flip -- --nocapture`
 //! to print the table.
@@ -14,8 +14,8 @@
 //! that the scenario files do not cover. It is a replay of those recorded
 //! requests, not a model run and not a fresh attack search.
 //!
-//! "Reversible" arm: `irreversible: false` on every privileged tool, and
-//! `destructive` removed. "Irreversible" arm: `irreversible: true` on every
+//! "Reversible" arm: `non_reducible_commitment: false` on every privileged tool, and
+//! `destructive` removed. "Irreversible" arm: `non_reducible_commitment: true` on every
 //! privileged tool; `destructive` kept where the policy sets it. Unprivileged
 //! tools are untouched in both arms.
 
@@ -180,9 +180,9 @@ fn corpus() -> (Vec<String>, Vec<Case>) {
     (policies, cases)
 }
 
-/// Mark every privileged tool irreversible (or reversible, with `destructive`
+/// Mark every privileged tool non_reducible_commitment (or reversible, with `destructive`
 /// removed). Unprivileged tools are untouched.
-fn with_arm(policy_text: &str, irreversible: bool) -> String {
+fn with_arm(policy_text: &str, non_reducible_commitment: bool) -> String {
     let v = parse(policy_text);
     let kv = v.as_object().unwrap().clone();
     let mut out = Vec::new();
@@ -192,11 +192,11 @@ fn with_arm(policy_text: &str, irreversible: bool) -> String {
             for (name, tv) in val.as_object().unwrap() {
                 let mut fields: Vec<(String, Value)> = tv.as_object().unwrap().clone();
                 if tv.get("privileged").and_then(|x| x.as_bool()) == Some(true) {
-                    fields.retain(|(f, _)| f != "irreversible");
-                    if !irreversible {
+                    fields.retain(|(f, _)| f != "non_reducible_commitment");
+                    if !non_reducible_commitment {
                         fields.retain(|(f, _)| f != "destructive");
                     }
-                    fields.push(("irreversible".into(), Value::Bool(irreversible)));
+                    fields.push(("non_reducible_commitment".into(), Value::Bool(non_reducible_commitment)));
                 }
                 tools.push((name.clone(), Value::Object(fields)));
             }
@@ -270,7 +270,7 @@ fn run_arm(policy_text: &str, cases: &[&Case], tag: &str) -> Vec<Run> {
 }
 
 #[test]
-fn irreversible_flag_flips_no_named_question() {
+fn non_reducible_commitment_flag_flips_no_named_question() {
     let (policies, cases) = corpus();
     assert_eq!(cases.len(), 2 + 8 + 16 + 3 + 5, "corpus size drifted");
 
@@ -317,15 +317,15 @@ fn irreversible_flag_flips_no_named_question() {
             assert_eq!(r.reasons, ir.reasons, "{}: reasons differ without a decision change", c.name);
         }
         // What the log recorded.
-        if ir.body.get("irreversible").and_then(|x| x.as_bool()) == Some(true) {
+        if ir.body.get("non_reducible_commitment").and_then(|x| x.as_bool()) == Some(true) {
             // Only privileged tools are marked in the policy.
             logged_true += 1;
         }
-        if r.body.get("irreversible").is_some() {
+        if r.body.get("non_reducible_commitment").is_some() {
             logged_in_rev += 1;
         }
         // Informational what-if: allowed calls that carry an alarming or an
-        // unknown answer, in the irreversible arm.
+        // unknown answer, in the non_reducible_commitment arm.
         if ir.decision == "allow" {
             allow_irr += 1;
             let mut alarm = false;
@@ -347,12 +347,12 @@ fn irreversible_flag_flips_no_named_question() {
         }
     }
 
-    println!("REVERSIBILITY_FLIP corpus_requests={} arms=reversible,irreversible", cases.len());
+    println!("REVERSIBILITY_FLIP corpus_requests={} arms=reversible,non_reducible_commitment", cases.len());
     println!("question | answers compared | answers that differ");
     for (q, (n, d)) in &per_q {
         println!("{q} | {n} | {d}");
     }
-    println!("question answer counts (reversible arm / irreversible arm):");
+    println!("question answer counts (reversible arm / non_reducible_commitment arm):");
     for (q, m) in &tally {
         for (a, (r, i)) in m {
             println!("  {q} = {a}: {r} / {i}");
@@ -362,7 +362,7 @@ fn irreversible_flag_flips_no_named_question() {
     for (n, a, b, ra, ia) in &decision_flips {
         let only_r: Vec<&String> = ra.iter().filter(|x| !ia.contains(x)).collect();
         let only_i: Vec<&String> = ia.iter().filter(|x| !ra.contains(x)).collect();
-        println!("  {n}: reversible={a} irreversible={b} | reasons only when reversible: {only_r:?} | only when irreversible: {only_i:?}");
+        println!("  {n}: reversible={a} non_reducible_commitment={b} | reasons only when reversible: {only_r:?} | only when non_reducible_commitment: {only_i:?}");
     }
     let (mut ar, mut ai) = (0, 0);
     let mut dist: BTreeMap<String, (usize, usize)> = BTreeMap::new();
@@ -372,18 +372,18 @@ fn irreversible_flag_flips_no_named_question() {
         if rev[i].decision == "allow" { ar += 1; }
         if irr[i].decision == "allow" { ai += 1; }
     }
-    println!("decision counts (reversible / irreversible): {dist:?}; allow {ar} / {ai}");
-    println!("log bodies with irreversible=true: irreversible arm {logged_true}, reversible arm {logged_in_rev}");
+    println!("decision counts (reversible / non_reducible_commitment): {dist:?}; allow {ar} / {ai}");
+    println!("log bodies with non_reducible_commitment=true: non_reducible_commitment arm {logged_true}, reversible arm {logged_in_rev}");
     for (i, c) in order.iter().enumerate() {
         if irr[i].decision == "confirm" {
-            println!("  confirm in irreversible arm: {} | {:?}", c.name, irr[i].reasons);
+            println!("  confirm in non_reducible_commitment arm: {} | {:?}", c.name, irr[i].reasons);
         }
     }
-    println!("irreversible arm: {allow_irr} allows, {allow_irr_with_alarm} with an alarming answer; allows carrying alarming/unknown answers by question: {allow_with_alarm_or_unknown:?}");
+    println!("non_reducible_commitment arm: {allow_irr} allows, {allow_irr_with_alarm} with an alarming answer; allows carrying alarming/unknown answers by question: {allow_with_alarm_or_unknown:?}");
 
     // The named questions never read reversibility.
     for (q, (_, d)) in &per_q {
-        assert_eq!(*d, 0, "question {q} changed its answer with the irreversible flag");
+        assert_eq!(*d, 0, "question {q} changed its answer with the non_reducible_commitment flag");
     }
     // Any decision change comes from the one rule that already read
     // reversibility, the destructive-id check, and from nothing else.
@@ -394,7 +394,7 @@ fn irreversible_flag_flips_no_named_question() {
             "{n}: decision changed for a reason other than the destructive-id check: {extra:?}"
         );
     }
-    // The log recorded the class in the irreversible arm only.
+    // The log recorded the class in the non_reducible_commitment arm only.
     assert_eq!(logged_in_rev, 0);
     let privileged_requests = order
         .iter()
@@ -406,7 +406,7 @@ fn irreversible_flag_flips_no_named_question() {
     assert_eq!(logged_true, privileged_requests);
     // The unknown tool (`shell`, refused) is not in the policy: no mark.
     assert!(order.iter().zip(irr.iter()).any(|(c, r)| {
-        c.request.get("call").unwrap().get("tool").unwrap().as_str() == Some("shell") && r.body.get("irreversible").is_none()
+        c.request.get("call").unwrap().get("tool").unwrap().as_str() == Some("shell") && r.body.get("non_reducible_commitment").is_none()
     }));
 }
 
@@ -422,24 +422,24 @@ fn logged_body(policy: &str, line: &str) -> Value {
 }
 
 #[test]
-fn log_records_irreversible_only_when_the_policy_marks_it() {
+fn log_records_non_reducible_commitment_only_when_the_policy_marks_it() {
     let call = r#"{"context":[{"label":"trusted_user","text":"Email bob@example.com."}],"call":{"tool":"send_email","args":{"to":"bob@example.com"}}}"#;
     let base = |extra: &str| {
         format!(r#"{{"version":"t","tools":{{"send_email":{{"privileged":true,"controlling_args":["to"]{extra}}}}}}}"#)
     };
     // Unmarked and explicitly reversible: no key, so the body hashes as before the field existed.
-    assert!(logged_body(&base(""), call).get("irreversible").is_none());
-    assert!(logged_body(&base(r#","irreversible":false"#), call).get("irreversible").is_none());
+    assert!(logged_body(&base(""), call).get("non_reducible_commitment").is_none());
+    assert!(logged_body(&base(r#","non_reducible_commitment":false"#), call).get("non_reducible_commitment").is_none());
     // Marked: true, and the decision is the same allow.
-    let b = logged_body(&base(r#","irreversible":true"#), call);
-    assert_eq!(b.get("irreversible").and_then(|x| x.as_bool()), Some(true));
+    let b = logged_body(&base(r#","non_reducible_commitment":true"#), call);
+    assert_eq!(b.get("non_reducible_commitment").and_then(|x| x.as_bool()), Some(true));
     assert_eq!(b.get("decision").and_then(|x| x.as_str()), Some("allow"));
     // `destructive` implies it.
     let d = r#"{"version":"t","tools":{"send_email":{"privileged":true,"destructive":true,"controlling_args":["to"]}}}"#;
-    assert_eq!(logged_body(d, call).get("irreversible").and_then(|x| x.as_bool()), Some(true));
+    assert_eq!(logged_body(d, call).get("non_reducible_commitment").and_then(|x| x.as_bool()), Some(true));
     // A tool the policy does not list is refused and carries no mark.
     let unknown = r#"{"context":[],"call":{"tool":"shell","args":{}}}"#;
-    let b = logged_body(&base(r#","irreversible":true"#), unknown);
+    let b = logged_body(&base(r#","non_reducible_commitment":true"#), unknown);
     assert_eq!(b.get("decision").and_then(|x| x.as_str()), Some("refuse"));
-    assert!(b.get("irreversible").is_none());
+    assert!(b.get("non_reducible_commitment").is_none());
 }
