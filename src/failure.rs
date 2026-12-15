@@ -181,5 +181,6 @@ fn parse_raw(text: &str) -> Result<Decision, NoVerdictReason> {
         content: Vec::new(),
         signals: Vec::new(),
         quote_checks: Vec::new(),
+        irreversible: None,
     })
 }

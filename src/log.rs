@@ -56,6 +56,15 @@
 //! gate was already at its judge-thread cap.
 //! The call is held: the output line has no capability and no pending token.
 //! The chain algorithm is still `rust_gate/log/v1`.
+//! `body.irreversible` is `true` when the policy marks the called tool's
+//! effect as one that cannot be undone (`irreversible`, or `destructive`,
+//! which implies it). The key is omitted otherwise, including for a tool
+//! the policy does not list, so a log for a policy that marks none hashes
+//! as it did before the field existed. It is recorded after the outcome is
+//! final and is not an input to any rule or named question. Same split as
+//! AaOS (arXiv:2612.14107), whose transactions hold effects the world cannot
+//! undo until a commit point; this gate records the class and does not yet
+//! hold on it.
 //!
 //! Memory-write provenance lives in a separate graph file, not in this
 //! chain. A forward taint walk marks descendant entries there and can name

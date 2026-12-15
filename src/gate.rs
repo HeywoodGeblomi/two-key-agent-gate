@@ -574,6 +574,11 @@ pub struct Decision {
     /// One row per evidence quote, in request order. Empty when the request
     /// carried no claims, so a log written for those requests is unchanged.
     pub quote_checks: Vec<QuoteCheck>,
+    /// Whether the policy marks this tool's effect as one that cannot be
+    /// undone. `None` when the tool is not in the policy. Logged as
+    /// `irreversible`. Recorded only: it is set after the outcome is
+    /// chosen and is not an input to `outcome`, `reasons` or any question.
+    pub irreversible: Option<bool>,
 }
 
 impl Decision {
@@ -589,6 +594,7 @@ impl Decision {
             content: Vec::new(),
             signals: Vec::new(),
             quote_checks: Vec::new(),
+            irreversible: None,
         }
     }
 
@@ -603,6 +609,7 @@ impl Decision {
             content: Vec::new(),
             signals: Vec::new(),
             quote_checks: Vec::new(),
+            irreversible: None,
         }
     }
 
@@ -821,6 +828,13 @@ impl Gate {
     /// omits it. `controlling_args_from_multiple_sources` is not an input
     /// to the outcome.
     pub fn decide(&self, req: &Request) -> Decision {
+        let mut d = self.decide_outcome(req);
+        // Record only. Read from the policy after the outcome is final.
+        d.irreversible = self.policy.tools.get(&req.call.tool).map(|tp| tp.irreversible);
+        d
+    }
+
+    fn decide_outcome(&self, req: &Request) -> Decision {
         let tp = match self.policy.tools.get(&req.call.tool) {
             None => {
                 return Decision::refuse(true, vec![format!("unknown_tool: {} is not in the policy (fail closed)", req.call.tool)])
@@ -860,6 +874,7 @@ impl Gate {
                     content: Vec::new(),
                     signals: Vec::new(),
                     quote_checks: Vec::new(),
+                    irreversible: None,
                 },
                 req,
             );
@@ -1077,7 +1092,7 @@ impl Gate {
             &controlling_values,
         ));
         fold_evidence_quotes(
-            Decision { outcome, privileged: true, reasons, findings, content, signals, quote_checks: Vec::new() },
+            Decision { outcome, privileged: true, reasons, findings, content, signals, quote_checks: Vec::new(), irreversible: None },
             req,
         )
     }
