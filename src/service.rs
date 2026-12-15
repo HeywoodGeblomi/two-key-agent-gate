@@ -165,6 +165,15 @@ pub fn commit_verdict(
             if let Outcome::NoVerdict(reason) = d.outcome {
                 body_kv.push(("no_verdict_reason".into(), s(reason.as_str())));
             }
+            // The non-reducible-commitment bit: the effect cannot be undone.
+            // Present only when the policy sets it, so a log for a policy
+            // that sets none hashes as it did before this field existed.
+            // Absent means "not marked", which is all a policy can say
+            // (`non_reducible_commitment` defaults to false).
+            // Recorded after the outcome is final; no rule reads it.
+            if d.non_reducible_commitment == Some(true) {
+                body_kv.insert(4, ("non_reducible_commitment".into(), Value::Bool(true)));
+            }
             // Every non-allow decision. An allow omits the key, so that
             // body still hashes as it did before this field existed. Both
             // arrays are always present; one of them may be empty. Ids are

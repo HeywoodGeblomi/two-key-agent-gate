@@ -958,6 +958,7 @@ fn to_gate_decision(decision: &AdmitDecision) -> Decision {
         content: Vec::new(),
         signals: Vec::new(),
         quote_checks: Vec::new(),
+        non_reducible_commitment: None,
     }
 }
 

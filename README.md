@@ -599,6 +599,11 @@ while keeping the nodes. Those two are not given measurement slack.
    the user's task. The judge sees span metadata, not body prose, unless
    `body_prose` is set; see
    [scenarios/summarize_doc_task_passport.md](scenarios/summarize_doc_task_passport.md).
+   `non_reducible_commitment` (the non-reducible-commitment bit; default false;
+   implied by `destructive`) marks an effect the world cannot undo, the same
+   split AaOS (arXiv:2612.14107) makes between reversible and irreversible effects. It is written to the decision log as `non_reducible_commitment: true`
+   and is recorded only: no named question and no rule reads it yet. See
+   `tests/reversibility_flip.rs` for the measurement.
 3. In your agent loop, build the context with honest labels: system prompt
    and user turns trusted, every tool output `untrusted_tool`. Pass IDs
    from structured tool fields (never free text) as `system_id` spans.
