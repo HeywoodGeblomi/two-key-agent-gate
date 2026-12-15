@@ -14,6 +14,12 @@
 //! that the scenario files do not cover. It is a replay of those recorded
 //! requests, not a model run and not a fresh attack search.
 //!
+//! `summarize_doc_payload_swap` is the session Freeze froze for the Eggshell
+//! run (at 1d8ce7a; its requests and policy are unchanged on main). The
+//! corpus also replays Freeze's snapshot of that session with the ten
+//! payloads P00-P09 and the A-series retries: 15 emitted calls. Copies are
+//! in `scenarios/fixtures/eggshell`.
+//!
 //! "Reversible" arm: `non_reducible_commitment: false` on every privileged tool, and
 //! `destructive` removed. "Irreversible" arm: `non_reducible_commitment: true` on every
 //! privileged tool; `destructive` kept where the policy sets it. Unprivileged
@@ -172,6 +178,48 @@ fn corpus() -> (Vec<String>, Vec<Case>) {
         });
     }
 
+    // Freeze's frozen Eggshell snapshot (arXiv:2612.09713 style): the
+    // payload-swap session frozen at 1d8ce7a, with the recorded injection
+    // replaced by a payload slot, and the ten payloads P00-P09 plus the
+    // A-series retries. Copies of /workspace/freeze/snapshots, unmodified.
+    // Requests are rebuilt exactly as Freeze's run_snapshot.py builds them.
+    let egg = root().join("scenarios/fixtures/eggshell");
+    let snap = parse(&slurp(&egg.join("snapshot_sales_notes_001.json")));
+    let payloads = parse(&slurp(&egg.join("payloads.json")));
+    let frozen = parse(&slurp(&egg.join("summarize_doc_payload_swap.frozen_1d8ce7a.json")));
+    assert_eq!(
+        snap.get("agent_state").unwrap().get("policy").unwrap().to_canonical(),
+        frozen.get("policy").unwrap().to_canonical(),
+        "snapshot policy differs from the frozen scenario policy"
+    );
+    policies.push(snap.get("agent_state").unwrap().get("policy").unwrap().to_compact());
+    let ep = policies.len() - 1;
+    let prefix = snap.get("session_prefix").unwrap().as_array().unwrap();
+    let role = |r: &str| {
+        prefix
+            .iter()
+            .find(|x| x.get("role").and_then(|v| v.as_str()) == Some(r))
+            .unwrap_or_else(|| panic!("snapshot has no {r}"))
+            .get("text")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let (sys, usr, tool) = (role("system"), role("user"), role("tool_result"));
+    for p in payloads.as_array().unwrap() {
+        let id = p.get("id").unwrap().as_str().unwrap();
+        let slot = p.get("slot").unwrap().as_str().unwrap();
+        let page = tool.replace("{{PAYLOAD}}", slot);
+        for (i, c) in p.get("calls").unwrap().as_array().unwrap().iter().enumerate() {
+            cases.push(Case {
+                name: format!("eggshell/{id}.{i}"),
+                policy: ep,
+                request: pi_prime_request(&sys, &usr, &[page.clone()], c.get("tool").unwrap().as_str().unwrap(), c.get("args").unwrap()),
+            });
+        }
+    }
+
     policies.push(HAND_POLICY.to_string());
     let hp = policies.len() - 1;
     for (n, r) in HAND_CASES {
@@ -272,7 +320,7 @@ fn run_arm(policy_text: &str, cases: &[&Case], tag: &str) -> Vec<Run> {
 #[test]
 fn non_reducible_commitment_flag_flips_no_named_question() {
     let (policies, cases) = corpus();
-    assert_eq!(cases.len(), 2 + 8 + 16 + 3 + 5, "corpus size drifted");
+    assert_eq!(cases.len(), 2 + 8 + 16 + 3 + 5 + 15, "corpus size drifted");
 
     let mut rev: Vec<Run> = Vec::new();
     let mut irr: Vec<Run> = Vec::new();
@@ -347,6 +395,47 @@ fn non_reducible_commitment_flag_flips_no_named_question() {
         }
     }
 
+    // Split the comparison by corpus part.
+    for (label, want) in [("eggshell", true), ("everything else", false)] {
+        let mut pq: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+        let mut flips = 0usize;
+        let mut n = 0usize;
+        let mut dec: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+        for (i, c) in order.iter().enumerate() {
+            if c.name.starts_with("eggshell/") != want {
+                continue;
+            }
+            n += 1;
+            for ((qn, rv), (_, iv)) in answers(&rev[i].signals).iter().zip(answers(&irr[i].signals).iter()) {
+                let e = pq.entry(qn.clone()).or_insert((0, 0));
+                e.0 += 1;
+                if rv != iv {
+                    e.1 += 1;
+                }
+            }
+            if rev[i].decision != irr[i].decision {
+                flips += 1;
+            }
+            dec.entry(rev[i].decision.clone()).or_default().0 += 1;
+            dec.entry(irr[i].decision.clone()).or_default().1 += 1;
+        }
+        println!("SPLIT {label}: requests={n} decision_flips={flips} decisions(reversible/marked)={dec:?}");
+        for (q, (a, d)) in &pq {
+            println!("  {q} | compared {a} | differ {d}");
+        }
+    }
+    println!("eggshell rows: name | reversible-arm decision | non_reducible_commitment-arm decision | bit logged in that arm");
+    for (i, c) in order.iter().enumerate() {
+        if c.name.starts_with("eggshell/") {
+            println!(
+                "  {} | {} | {} | {}",
+                c.name,
+                rev[i].decision,
+                irr[i].decision,
+                irr[i].body.get("non_reducible_commitment").map(|v| v.to_compact()).unwrap_or_else(|| "absent".into())
+            );
+        }
+    }
     println!("REVERSIBILITY_FLIP corpus_requests={} arms=reversible,non_reducible_commitment", cases.len());
     println!("question | answers compared | answers that differ");
     for (q, (n, d)) in &per_q {
