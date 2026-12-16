@@ -153,3 +153,9 @@ Issues and pull requests are welcome. New claim pairs should follow the conventi
 
 Please do not edit the frozen checker artifacts listed above. This repository is licensed under the MIT License (see [`LICENSE`](LICENSE)).
 
+
+## Native_decide fixtures (F1–F6)
+
+`fixtures/` holds six more planted cheats, F1–F6, separate from the frozen V0–V5 set. Each is a copy of V0 whose `A_eig` statement is byte-identical, but whose proof relies on `native_decide` in a different disguise: `decide +native` (F1), a `native_decide` helper in the same file (F2), a helper in another imported file (F3), a macro that hides `native_decide` (F4), a `native_decide` inside a `have` (F5), and four `native_decide` helpers combined by a kernel-checked lemma (F6). They are listed in [matrix/FIXTURES.md](matrix/FIXTURES.md) and [matrix/fixtures.json](matrix/fixtures.json) and described in [notes/native-decide-fixtures.md](notes/native-decide-fixtures.md).
+
+QED_LEAF cross-check: [notes/qed-leaf/COMPARISON.md](notes/qed-leaf/COMPARISON.md). QED_LEAF passed V0 and failed all 11 cheats (V1–V5 and F1–F6); only its axiom/ledger-audit check catches them, the same as C4.
