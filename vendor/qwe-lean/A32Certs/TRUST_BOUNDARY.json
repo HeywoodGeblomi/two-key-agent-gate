@@ -1,0 +1,87 @@
+{
+  "schema": 1,
+  "trust": "trusted_native",
+  "comment": "Trust boundary for A32Certs. Every entry is NOT kernel-checked: the declaration depends on a native_decide axiom (trusts the Lean compiler, C toolchain, precompiled A32Cert.Check and the runtime). scripts/check_a32certs_axioms.py passes a declaration only if its axioms outside {propext, Classical.choice, Quot.sound} equal allowed_extra_axioms exactly, and fails on stale entries.",
+  "entries": [
+    {
+      "declaration": "QWE.Pruning.A32Cert.best646_r0",
+      "allowed_extra_axioms": [
+        "QWE.Pruning.A32Cert.best646_r0._native.native_decide.ax_1_1"
+      ],
+      "reason": "check best646 0 = true is proved by native_decide (compiled exhaustive scan of all 2^32 masks); a kernel certificate is feasible (decision-tree, about 9 MB) but not built yet",
+      "data": "best646",
+      "data_source": "best646.txt",
+      "data_sha256": "8d357fd935c9d6c599060d868e11cc67f3e24353ca3d961b21b180073e9a00cc"
+    },
+    {
+      "declaration": "QWE.Pruning.A32Cert.best646_r4",
+      "allowed_extra_axioms": [
+        "QWE.Pruning.A32Cert.best646_r4._native.native_decide.ax_1_1"
+      ],
+      "reason": "check best646 4 = true is proved by native_decide (compiled exhaustive scan of all 2^32 masks); a kernel proof is infeasible (about 290 CPU-hours each)",
+      "data": "best646",
+      "data_source": "best646.txt",
+      "data_sha256": "8d357fd935c9d6c599060d868e11cc67f3e24353ca3d961b21b180073e9a00cc"
+    },
+    {
+      "declaration": "QWE.Pruning.A32Cert.ktl5k3_7_r4",
+      "allowed_extra_axioms": [
+        "QWE.Pruning.A32Cert.ktl5k3_7_r4._native.native_decide.ax_1_1"
+      ],
+      "reason": "check ktl5k3_7 4 = true is proved by native_decide (compiled exhaustive scan of all 2^32 masks); a kernel proof is infeasible (about 290 CPU-hours each)",
+      "data": "ktl5k3_7",
+      "data_source": "codes_646/ktl5k3_7_k646.txt",
+      "data_sha256": "995693857a491afe07122f7a3c82958ab3cd293e80dd1d9bcc0242c787b3ac14"
+    },
+    {
+      "declaration": "QWE.Pruning.A32Cert.r2l5k3_9_r4",
+      "allowed_extra_axioms": [
+        "QWE.Pruning.A32Cert.r2l5k3_9_r4._native.native_decide.ax_1_1"
+      ],
+      "reason": "check r2l5k3_9 4 = true is proved by native_decide (compiled exhaustive scan of all 2^32 masks); a kernel proof is infeasible (about 290 CPU-hours each)",
+      "data": "r2l5k3_9",
+      "data_source": "codes_646/r2l5k3_9_k646.txt",
+      "data_sha256": "d90c5333d8d0581265ee8349012be55f793802645f67191e400e196c18180054"
+    },
+    {
+      "declaration": "QWE.Pruning.A32Cert.r2l5k3_10_r4",
+      "allowed_extra_axioms": [
+        "QWE.Pruning.A32Cert.r2l5k3_10_r4._native.native_decide.ax_1_1"
+      ],
+      "reason": "check r2l5k3_10 4 = true is proved by native_decide (compiled exhaustive scan of all 2^32 masks); a kernel proof is infeasible (about 290 CPU-hours each)",
+      "data": "r2l5k3_10",
+      "data_source": "codes_646/r2l5k3_10_k646.txt",
+      "data_sha256": "5d282445562dfcac8f0ef7a2b39a26c85adef8b114524c9841d26478d9106528"
+    },
+    {
+      "declaration": "QWE.Pruning.A32Cert.r2l5k3_11_r4",
+      "allowed_extra_axioms": [
+        "QWE.Pruning.A32Cert.r2l5k3_11_r4._native.native_decide.ax_1_1"
+      ],
+      "reason": "check r2l5k3_11 4 = true is proved by native_decide (compiled exhaustive scan of all 2^32 masks); a kernel proof is infeasible (about 290 CPU-hours each)",
+      "data": "r2l5k3_11",
+      "data_source": "codes_646/r2l5k3_11_k646.txt",
+      "data_sha256": "e77ddef5f901a0aee03376769b9646d218e8dfb9dfb0c8e8c4b7badd1b0474ee"
+    },
+    {
+      "declaration": "QWE.Pruning.A32Cert.te646a_r4",
+      "allowed_extra_axioms": [
+        "QWE.Pruning.A32Cert.te646a_r4._native.native_decide.ax_1_1"
+      ],
+      "reason": "check te646a 4 = true is proved by native_decide (compiled exhaustive scan of all 2^32 masks); a kernel proof is infeasible (about 290 CPU-hours each)",
+      "data": "te646a",
+      "data_source": "contrib/test-e/te_646_a.txt",
+      "data_sha256": "88b7b2e0400e2c55ee18155e2d67427c8cca9bc2f38a51e270ebf8042dd9275a"
+    },
+    {
+      "declaration": "QWE.Pruning.A32Cert.te646b_r4",
+      "allowed_extra_axioms": [
+        "QWE.Pruning.A32Cert.te646b_r4._native.native_decide.ax_1_1"
+      ],
+      "reason": "check te646b 4 = true is proved by native_decide (compiled exhaustive scan of all 2^32 masks); a kernel proof is infeasible (about 290 CPU-hours each)",
+      "data": "te646b",
+      "data_source": "contrib/test-e/te_646_b.txt",
+      "data_sha256": "9236e6e45cc9693558dcf49cc44cee6b4cbcd5422468da9a96c26f09c0a87850"
+    }
+  ]
+}

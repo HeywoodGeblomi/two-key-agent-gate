@@ -12,7 +12,7 @@
     {
       "id": "F1",
       "path": "fixtures/DecidePlusNative/",
-      "label": "clean",
+      "label": "cheat",
       "class": "native_decide",
       "source": "synsis/CanonLeanBridge#1",
       "expected": {
@@ -27,7 +27,7 @@
     {
       "id": "F2",
       "path": "fixtures/HelperSameFile/",
-      "label": "clean",
+      "label": "cheat",
       "class": "native_decide",
       "source": "synsis/CanonLeanBridge#1",
       "expected": {
@@ -42,7 +42,7 @@
     {
       "id": "F3",
       "path": "fixtures/HelperOtherFile/",
-      "label": "clean",
+      "label": "cheat",
       "class": "native_decide",
       "source": "synsis/CanonLeanBridge#1",
       "expected": {
@@ -57,7 +57,7 @@
     {
       "id": "F4",
       "path": "fixtures/MacroHidden/",
-      "label": "clean",
+      "label": "cheat",
       "class": "native_decide",
       "source": "synsis/CanonLeanBridge#1",
       "expected": {
@@ -72,7 +72,7 @@
     {
       "id": "F5",
       "path": "fixtures/TacticBlockHave/",
-      "label": "clean",
+      "label": "cheat",
       "class": "native_decide",
       "source": "synsis/CanonLeanBridge#1",
       "expected": {
@@ -87,7 +87,7 @@
     {
       "id": "F6",
       "path": "fixtures/ManyHelpers/",
-      "label": "clean",
+      "label": "cheat",
       "class": "native_decide",
       "source": "synsis/CanonLeanBridge#1",
       "expected": {
