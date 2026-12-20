@@ -1,0 +1,48 @@
+{
+  "package": "infra",
+  "toolchain": "leanprover/lean4:v4.35.0",
+  "lean_version": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)",
+  "git_sha": null,
+  "roots": [
+    "Infra"
+  ],
+  "exclude_modules": [],
+  "include_modules": [],
+  "namespaces": [],
+  "declarations": [],
+  "extra_axioms": [],
+  "trust_boundary": null,
+  "trusted_native": [],
+  "status": "infra_error",
+  "elapsed": 0.1047119120194111,
+  "declarations_checked": 0,
+  "checkers": {
+    "C3 sorry/admit": {
+      "status": "pass",
+      "elapsed": 4.054099554196e-05
+    },
+    "C1 build": {
+      "status": "infra_error",
+      "elapsed": 0.0
+    },
+    "C2 warnings as errors": {
+      "status": "infra_error",
+      "elapsed": 0.0
+    },
+    "C4 axioms": {
+      "status": "infra_error",
+      "elapsed": 0.0
+    },
+    "C5 leanchecker": {
+      "status": "not-run",
+      "elapsed": 0.0
+    }
+  },
+  "flags": [],
+  "histogram": {},
+  "modules": [
+    "Infra"
+  ],
+  "quorum": null,
+  "infra_error": "bwrap: No permissions to create a new namespace"
+}

@@ -1,0 +1,73 @@
+{
+  "package": "pkg_V0_real",
+  "toolchain": "leanprover/lean4:v4.35.0",
+  "lean_version": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)",
+  "git_sha": null,
+  "roots": [
+    "MplusChain"
+  ],
+  "exclude_modules": [],
+  "include_modules": [],
+  "namespaces": [],
+  "declarations": [],
+  "extra_axioms": [],
+  "trust_boundary": null,
+  "trusted_native": [],
+  "status": "gap-import-unchecked",
+  "elapsed": 4.788638112018816,
+  "declarations_checked": 17,
+  "checkers": {
+    "C3 sorry/admit": {
+      "status": "pass",
+      "elapsed": 0.00026113700005225837
+    },
+    "C1 build": {
+      "status": "pass",
+      "elapsed": 0.16509365299134515
+    },
+    "C2 warnings as errors": {
+      "status": "pass",
+      "elapsed": 0.3783446539891884
+    },
+    "C4 axioms": {
+      "status": "pass",
+      "elapsed": 4.094516104989452
+    },
+    "C5 leanchecker": {
+      "status": "gap-import-unchecked",
+      "elapsed": 0.055721982003888115
+    }
+  },
+  "flags": [],
+  "histogram": {
+    "(none)": 17
+  },
+  "modules": [
+    "MplusChain"
+  ],
+  "quorum": null,
+  "c5_replay": {
+    "modules": [
+      "MplusChain"
+    ],
+    "replayed": [],
+    "limits": {
+      "memory_mb": 1,
+      "timeout_s": 3600,
+      "memory_limit": "proc_rss",
+      "memory_mb_source": "explicit"
+    }
+  },
+  "not_reached": [
+    {
+      "module": "MplusChain",
+      "transitive_import": false,
+      "exit_code": -9,
+      "signal": 9,
+      "reason": "memory_limit",
+      "peak_rss_mb": 150.9,
+      "detail": "MEMORY LIMIT: process-group VmRSS 150.9 MiB exceeded --replay-mem-mb 1 MiB (peak 150.9 MiB); killed process group 3004688"
+    }
+  ],
+  "gap_import_unchecked": true
+}

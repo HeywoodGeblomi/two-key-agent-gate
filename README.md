@@ -1110,6 +1110,51 @@ its verdict on an artifact is the same across the row, and each cell records
 what that checker observed next to it. To move the pin, run
 `python3 scripts/vendor_sorry_detect.py <commit>` and commit the result.
 
+### sorry-detect result verdict
+
+The vendored pin is `0477ccc723d74e7de989f0561eabe9b8700f9efd` (sorry-detect
+PR #53). Between `944a770` and that commit the vendored data changed only in
+`README.md`; `matrix/fixtures.json`, V0-V5 and F1-F6 are byte-identical.
+
+`two-key-gate sorry-detect-verdict --json FILE --exit-code N` judges the
+`--json` output of sorry-detect `scripts/lean_integrity.py`, with that run's
+exit code (`-1` when it was killed by a signal). It exits 0 only for a clean
+pass: exit 0, `status` `pass`, no flags, and none of the refusals below.
+`two-key-gate admit` takes the same pair as `--sorry-detect-json FILE
+--sorry-detect-exit-code N`. When both are given and the result is not a
+clean pass, an admission becomes a refusal and the `sorry_detect:*` reasons
+are added to the decision and its log line. Giving only one of the two
+refuses with `sorry_detect:incomplete_arguments`. Without either, `admit`
+behaves as before. The gate does not run sorry-detect itself; the caller
+supplies its result.
+
+Exit 2 from sorry-detect is shared by `infra_error` and
+`gap-import-unchecked`, so the gate tells them apart by the JSON `status`.
+It refuses, fail-closed, on:
+
+- `sorry_detect:sorryAx`: `sorryAx` in an axiom closure, in `extra_axioms`,
+  or in `trusted_native`.
+- `sorry_detect:lean_of_reduce_bool`: `Lean.ofReduceBool` in the same places.
+  `--extra-axioms Lean.ofReduceBool` makes sorry-detect report `pass`; the
+  gate still refuses.
+- `sorry_detect:infra_error`: `status` `infra_error`, an `infra_error`
+  message, or a checker reporting `infra_error`.
+- `sorry_detect:c4b_incompatible_allowed_axioms`: C4b found the
+  `--extra-axioms` jointly incompatible, or could not run that check.
+  `sorry_detect:c4b_missing`: extra axioms were named, the status is `pass`,
+  and there is no `c4b` result.
+- `sorry_detect:gap_import_unchecked`: `status` `gap-import-unchecked`,
+  `gap_import_unchecked` true, or a non-empty `not_reached`.
+- `sorry_detect:flag` and `sorry_detect:flags_present`: any other flag.
+- `sorry_detect:exit_status_mismatch`: the exit code is not the one
+  sorry-detect returns for that `status`.
+- `sorry_detect:unknown_exit`, `sorry_detect:unknown_status:<status>`,
+  `sorry_detect:missing_json`, `sorry_detect:malformed_json`.
+
+`tests/sorry_detect_verdict.rs` covers each rule and the clean passes, on
+real `lean_integrity.py --json` outputs from sorry-detect `0477ccc` saved in
+`tests/fixtures/sorry_detect_results/`.
+
 A fixture that inserts `Unchecked.bad : False := True.intro` through
 `Kernel.Environment.add` (no kernel check) still has a `trivial` proof of
 `True`. The statement checker reports that theorem with an empty axiom

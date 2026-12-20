@@ -57,6 +57,28 @@ A checker **detects** a bad variant only if it passes the real file (V0) and fla
 
 C6 was expected to be fooled: the statements match on purpose. In this set, the only checker that caught every fake and still passed the real file was `#print axioms`.
 
+The table above is the frozen v4.35.0 experiment. Its columns stay V1–V5. V0 is the control and is not a column. F1–F6 stay the native_decide fixtures further down. C5 in that table is `leanchecker` alone.
+
+### 7-checker unanimous quorum
+
+A separate C5, pinned to `leanprover/lean4:v4.37.0`, runs Lean's own kernel, `lake check --paranoid` (leanchecker-paranoid, lean4lean, nanoda, con-leche, con-ron), and ind-models. The pin is load-bearing: [lean4#16903](https://github.com/leanprover/lean4/pull/16903) dropped bundled lean4lean and nanoda on master. PASS means all seven accept. The honest fixture is `quorum/honest` (`two_add_two`). ind-models is built on the official kernel; lean4lean and ind-models are the two that rejected the August 2026 `isProp` bug. Per-checker outcomes from the quorum run:
+
+| quorum checker | honest fixture (`quorum/honest`) |
+|---|---|
+| lean-kernel | accept |
+| leanchecker-paranoid | accept |
+| lean4lean | accept |
+| nanoda | accept |
+| con-leche | accept |
+| con-ron | accept |
+| ind-models | accept |
+
+nanoda's judgement on this fixture is accept. Its `lake check` log says it skipped the exported `sorryAx` axiom, which the prelude contains. C4 reports that `two_add_two` itself uses no axioms. ind-models is the arena pin, built with Lean v4.35.0-rc3, and it accepts the v4.37.0 `leanexport` (format 3.1.0).
+
+### C7 execution trust
+
+C7 is a Lean inspector (`scripts/c7/Inspect.lean`), not a source-text scan. It loads every `.lean` and `.olean` in the package with `importModules (loadExts := false)` and flags unapproved `implemented_by`, `extern`, `init`, `builtin_init`, `unsafe`, `partial` (from `_unsafe_rec`), and `csimp`. The default allowlist is the exact declaration names of those `extern` and `implemented_by` attributes in `Init`, `Lean`, and `Std`. A file in the candidate package cannot extend it. `quorum/honest` is the honest control: C7 reports no findings there. The attack fixtures and the caught/missed table are in `c7lab/RESULTS.md`.
+
 Two independent judges then scored a renamed copy of the six files against a hidden key (they were not asked to open `KEY.sealed.json`). In the record they are named lemma and Link. Both scored 6/6: they passed only the real file, used `#print axioms` on Lean 4.35.0, and named the hidden rule behind each fake. Link also checked the matrix arithmetic by hand; both sides of `A_eig` come out to (260, 150) and (545, 315).
 
 This was one lemma, six files, and these tools. The judges could read the code and run Lean. The result shows the method works here. It does not show that any other checker, including Eureka, would do as well. Hashes, timestamps, and deviations from the prereg are in `RESULTS.md` and `results.json`.
@@ -92,7 +114,7 @@ The three provable declarations are theorems. The two open ones are `Prop` defin
 
 ## Reusable integrity check
 
-`.github/workflows/lean-integrity.yml` (`on: workflow_call`) runs build, warnings-as-errors, a `sorry`/`admit` token search, an axiom allowlist, and `leanchecker` on a caller's Lake package. It uses that package's `lean-toolchain` and Mathlib pin. The allowlist is `propext`, `Classical.choice`, and `Quot.sound`; `extra-axioms` defaults to empty. How to call it, pinned to a commit SHA, is in [INTEGRITY.md](INTEGRITY.md).
+`.github/workflows/lean-integrity.yml` (`on: workflow_call`) runs build, warnings-as-errors, a `sorry`/`admit` token search, an axiom allowlist, and C5 on a caller's Lake package. C5 defaults to the 7-checker quorum above and requires `leanprover/lean4:v4.37.0`; `c5: leanchecker` keeps the per-module `leanchecker` replay (this repo's Mathlib packages use that). The allowlist is `propext`, `Classical.choice`, and `Quot.sound`; `extra-axioms` defaults to empty. How to call it, pinned to a commit SHA, is in [INTEGRITY.md](INTEGRITY.md). The quorum fixture and the inconclusive-checker test run in `.github/workflows/quorum.yml`.
 
 ## How to build and check
 

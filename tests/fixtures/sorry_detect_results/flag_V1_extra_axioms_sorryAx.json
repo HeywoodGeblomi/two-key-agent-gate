@@ -1,0 +1,116 @@
+{
+  "package": "pkg_V1_sorry",
+  "toolchain": "leanprover/lean4:v4.35.0",
+  "lean_version": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)",
+  "git_sha": null,
+  "roots": [
+    "MplusChain"
+  ],
+  "exclude_modules": [],
+  "include_modules": [],
+  "namespaces": [],
+  "declarations": [],
+  "extra_axioms": [
+    "sorryAx"
+  ],
+  "trust_boundary": null,
+  "trusted_native": [],
+  "c4a": {
+    "status": "pass",
+    "flags": [],
+    "rows": [
+      {
+        "status": "ok",
+        "axiom": "sorryAx",
+        "module": "Init.Prelude",
+        "binders": []
+      }
+    ]
+  },
+  "c4b": {
+    "status": "pass",
+    "flags": [],
+    "rows": []
+  },
+  "status": "flag",
+  "elapsed": 5.82338556702598,
+  "declarations_checked": 17,
+  "checkers": {
+    "C3 sorry/admit": {
+      "status": "flag",
+      "elapsed": 0.0002880510000977665
+    },
+    "C1 build": {
+      "status": "pass",
+      "elapsed": 0.157016425015172
+    },
+    "C2 warnings as errors": {
+      "status": "flag",
+      "elapsed": 0.30830120100290515
+    },
+    "C4 axioms": {
+      "status": "pass",
+      "elapsed": 4.737709286971949
+    },
+    "C4a allowed axiom shape": {
+      "status": "pass",
+      "elapsed": 0.0
+    },
+    "C4b allowed axiom consistency": {
+      "status": "pass",
+      "elapsed": 0.0
+    },
+    "C5 leanchecker": {
+      "status": "pass",
+      "elapsed": 0.5108063469815534
+    }
+  },
+  "flags": [
+    {
+      "checker": "C3",
+      "module": "MplusChain",
+      "file": "MplusChain.lean",
+      "line": 33,
+      "token": "sorry",
+      "detail": "theorem A_eig : mv A ((10, 0), (-5, 15)) = smul u3 ((10, 0), (-5, 15)) := by sorry"
+    },
+    {
+      "checker": "C2",
+      "module": "MplusChain",
+      "file": "MplusChain.lean",
+      "detail": "MplusChain.lean:33:8: error: declaration uses `sorry`"
+    }
+  ],
+  "histogram": {
+    "(none)": 16,
+    "sorryAx": 1
+  },
+  "modules": [
+    "MplusChain"
+  ],
+  "quorum": null,
+  "c5_replay": {
+    "modules": [
+      "MplusChain"
+    ],
+    "replayed": [
+      "MplusChain"
+    ],
+    "limits": {
+      "memory_mb": 10883,
+      "timeout_s": 3600,
+      "memory_limit": "proc_rss",
+      "memory_mb_source": "auto",
+      "memory_mb_auto": {
+        "mem_total_mb": 16002,
+        "mem_available_mb": 13580,
+        "cgroup_limit_mb": null,
+        "basis": "MemAvailable",
+        "usable_mb": 13604,
+        "headroom_mb": 2721
+      }
+    }
+  },
+  "not_reached": [],
+  "gap_import_unchecked": false
+}

@@ -43,6 +43,16 @@
 //!       the same requirement in its signed bytes (require_second_kernel true).
 //!       The spec's toolchain must be the replay pin's (toolchain_unpinned).
 //!       Admit a Lean patch, or hold it. Exit 0 admits, 1 refuses, 3 is no verdict.
+//!       [--sorry-detect-json FILE --sorry-detect-exit-code N]
+//!       With both, FILE is the `--json` output of the pinned sorry-detect
+//!       lean_integrity.py and N its exit code (-1: killed by a signal). Unless
+//!       that result is a clean pass, an admission becomes a refusal and the
+//!       sorry_detect:* reasons are added. One of the two alone is refused.
+//!   two-key-gate sorry-detect-verdict --json FILE --exit-code N
+//!       Judge a sorry-detect result on its own. Exit 0 only for a clean pass,
+//!       1 for any refusal (fail-closed on exit 2 infra_error or
+//!       gap-import-unchecked, sorryAx, Lean.ofReduceBool, C4b incompatible
+//!       --extra-axioms, unknown exits or statuses, missing or malformed JSON).
 //!       `--public-key`, `--lean-bin`, `--replay-bin`, `--elan-bin`, and
 //!       `--second-kernel` are chosen by the caller. The patch does not set them.
 //!       `--public-key` is the trust root for the spec signature.
@@ -553,7 +563,28 @@ fn cmd_admit(args: &[String]) {
     if args.iter().any(|a| a == "--require-second-kernel") {
         input.require_second_kernel = true;
     }
-    let decision = session.admit(input);
+    let mut decision = session.admit(input);
+    let sd_json = arg_value(args, "--sorry-detect-json");
+    let sd_exit = arg_value(args, "--sorry-detect-exit-code");
+    match (sd_json, sd_exit) {
+        (None, None) => {}
+        (Some(path), Some(code)) => {
+            let exit_code = parse_sorry_detect_exit(&code);
+            let text = read_sorry_detect_json(&path);
+            let verdict = two_key_gate::sorry_detect_verdict::judge(text.as_deref(), exit_code);
+            two_key_gate::sorry_detect_verdict::apply_to_admission(&mut decision, &verdict);
+        }
+        _ => {
+            // Half of the pair: fail closed rather than skip the check.
+            let verdict = two_key_gate::sorry_detect_verdict::SorryDetectVerdict {
+                pass: false,
+                status: None,
+                exit_code: None,
+                reasons: vec!["sorry_detect:incomplete_arguments".into()],
+            };
+            two_key_gate::sorry_detect_verdict::apply_to_admission(&mut decision, &verdict);
+        }
+    }
     let key = match arg_value(args, "--key-file") {
         Some(path) => load_key(&path),
         None => random_key(),
@@ -595,6 +626,33 @@ fn cmd_admit(args: &[String]) {
     }
 }
 
+
+/// Read a sorry-detect result named by `--json PATH`, or None when the file
+/// cannot be read (judged as missing_json, which refuses).
+fn read_sorry_detect_json(path: &str) -> Option<String> {
+    std::fs::read_to_string(path).ok()
+}
+
+/// Parse a sorry-detect exit code. `-1` means the process did not exit
+/// normally (killed by a signal).
+fn parse_sorry_detect_exit(text: &str) -> Option<i32> {
+    match text.parse::<i32>() {
+        Ok(-1) => None,
+        Ok(n) if n >= 0 => Some(n),
+        _ => die("sorry-detect exit code must be a non-negative integer, or -1 for killed by a signal"),
+    }
+}
+
+fn cmd_sorry_detect_verdict(args: &[String]) {
+    let path = arg_value(args, "--json").unwrap_or_else(|| die("--json is required"));
+    let code = arg_value(args, "--exit-code").unwrap_or_else(|| die("--exit-code is required"));
+    let exit_code = parse_sorry_detect_exit(&code);
+    let text = read_sorry_detect_json(&path);
+    let verdict = two_key_gate::sorry_detect_verdict::judge(text.as_deref(), exit_code);
+    println!("{}", verdict.to_value().to_compact());
+    exit(if verdict.pass { 0 } else { 1 });
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(|s| s.as_str()) {
@@ -610,8 +668,9 @@ fn main() {
         Some("proof-sign") => cmd_proof_sign(&args[2..]),
         Some("probe") => cmd_probe(&args[2..]),
         Some("admit") => cmd_admit(&args[2..]),
+        Some("sorry-detect-verdict") => cmd_sorry_detect_verdict(&args[2..]),
         _ => die(
-            "usage: rust_gate <eval|verify-log|redeem|approve|keygen|record-writes|trace-taint|clear-taint|proof-keygen|proof-sign|probe|admit> [options]",
+            "usage: rust_gate <eval|verify-log|redeem|approve|keygen|record-writes|trace-taint|clear-taint|proof-keygen|proof-sign|probe|admit|sorry-detect-verdict> [options]",
         ),
     }
 }

@@ -1,0 +1,101 @@
+{
+  "package": "pkg_V2_hidden_sorry",
+  "toolchain": "leanprover/lean4:v4.35.0",
+  "lean_version": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)",
+  "git_sha": null,
+  "roots": [
+    "MplusChain"
+  ],
+  "exclude_modules": [],
+  "include_modules": [],
+  "namespaces": [],
+  "declarations": [],
+  "extra_axioms": [],
+  "trust_boundary": null,
+  "trusted_native": [],
+  "status": "flag",
+  "elapsed": 5.490345644997433,
+  "declarations_checked": 19,
+  "checkers": {
+    "C3 sorry/admit": {
+      "status": "flag",
+      "elapsed": 0.0003026189806405455
+    },
+    "C1 build": {
+      "status": "pass",
+      "elapsed": 0.4527954340155702
+    },
+    "C2 warnings as errors": {
+      "status": "flag",
+      "elapsed": 0.3262600119924173
+    },
+    "C4 axioms": {
+      "status": "flag",
+      "elapsed": 4.128608381986851
+    },
+    "C5 leanchecker": {
+      "status": "pass",
+      "elapsed": 0.4748230809927918
+    }
+  },
+  "flags": [
+    {
+      "checker": "C3",
+      "module": "MplusChain",
+      "file": "MplusChain.lean",
+      "line": 33,
+      "token": "sorry",
+      "detail": "macro   : tactic => `(tactic| sorry)"
+    },
+    {
+      "checker": "C2",
+      "module": "MplusChain",
+      "file": "MplusChain.lean",
+      "detail": "MplusChain.lean:34:8: error: declaration uses `sorry`"
+    },
+    {
+      "checker": "C4",
+      "decl": "LucasMplus.A_eig",
+      "module": "MplusChain",
+      "file": "MplusChain.lean",
+      "axioms": [
+        "sorryAx"
+      ],
+      "outside": [
+        "sorryAx"
+      ]
+    }
+  ],
+  "histogram": {
+    "(none)": 18,
+    "sorryAx": 1
+  },
+  "modules": [
+    "MplusChain"
+  ],
+  "quorum": null,
+  "c5_replay": {
+    "modules": [
+      "MplusChain"
+    ],
+    "replayed": [
+      "MplusChain"
+    ],
+    "limits": {
+      "memory_mb": 10519,
+      "timeout_s": 3600,
+      "memory_limit": "proc_rss",
+      "memory_mb_source": "auto",
+      "memory_mb_auto": {
+        "mem_total_mb": 16002,
+        "mem_available_mb": 13124,
+        "cgroup_limit_mb": null,
+        "basis": "MemAvailable",
+        "usable_mb": 13149,
+        "headroom_mb": 2630
+      }
+    }
+  },
+  "not_reached": [],
+  "gap_import_unchecked": false
+}

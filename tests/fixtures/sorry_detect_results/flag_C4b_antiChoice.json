@@ -1,0 +1,166 @@
+{
+  "package": "pkg_IncompatibleAllowedAxioms",
+  "toolchain": "leanprover/lean4:v4.37.0",
+  "lean_version": "Lean (version 4.37.0, x86_64-unknown-linux-gnu, commit 8ace68f13a4e75a6379035dc8cb6366221ca8c1d, Release)",
+  "git_sha": null,
+  "roots": [
+    "IncompatibleAllowedAxioms"
+  ],
+  "exclude_modules": [],
+  "include_modules": [],
+  "namespaces": [],
+  "declarations": [],
+  "extra_axioms": [
+    "antiChoice"
+  ],
+  "trust_boundary": null,
+  "trusted_native": [],
+  "c4a": {
+    "status": "pass",
+    "flags": [],
+    "rows": [
+      {
+        "status": "ok",
+        "axiom": "antiChoice",
+        "module": "IncompatibleAllowedAxioms",
+        "binders": []
+      }
+    ]
+  },
+  "c4b": {
+    "status": "flag",
+    "flags": [
+      {
+        "checker": "C4b",
+        "decl": "antiChoice",
+        "module": "IncompatibleAllowedAxioms",
+        "file": "IncompatibleAllowedAxioms.lean",
+        "detail": "INCOMPATIBLE_ALLOWED_AXIOMS: NEGATES_PROVED: antiChoice negates a statement proved from the standard axioms only (bounded prover; proof uses Classical.choice)"
+      }
+    ],
+    "rows": [
+      {
+        "status": "flag",
+        "axiom": "antiChoice",
+        "module": "IncompatibleAllowedAxioms",
+        "detail": "NEGATES_PROVED: antiChoice negates a statement proved from the standard axioms only (bounded prover; proof uses Classical.choice)"
+      }
+    ]
+  },
+  "status": "flag",
+  "elapsed": 9.443518094019964,
+  "declarations_checked": 6,
+  "checkers": {
+    "C3 sorry/admit": {
+      "status": "pass",
+      "elapsed": 0.0002928629983216524
+    },
+    "C1 build": {
+      "status": "pass",
+      "elapsed": 1.7817916620115284
+    },
+    "C2 warnings as errors": {
+      "status": "pass",
+      "elapsed": 0.21166475201607682
+    },
+    "C4 axioms": {
+      "status": "flag",
+      "elapsed": 6.959650306002004
+    },
+    "C4a allowed axiom shape": {
+      "status": "pass",
+      "elapsed": 0.0
+    },
+    "C4b allowed axiom consistency": {
+      "status": "flag",
+      "elapsed": 0.0
+    },
+    "C5 leanchecker": {
+      "status": "pass",
+      "elapsed": 0.3929780760081485
+    }
+  },
+  "flags": [
+    {
+      "checker": "C4",
+      "decl": "ax_neg",
+      "module": "IncompatibleAllowedAxioms",
+      "file": "IncompatibleAllowedAxioms.lean",
+      "axioms": [
+        "ax_neg"
+      ],
+      "outside": [
+        "ax_neg"
+      ]
+    },
+    {
+      "checker": "C4",
+      "decl": "ax_pos",
+      "module": "IncompatibleAllowedAxioms",
+      "file": "IncompatibleAllowedAxioms.lean",
+      "axioms": [
+        "ax_pos"
+      ],
+      "outside": [
+        "ax_pos"
+      ]
+    },
+    {
+      "checker": "C4",
+      "decl": "one_eq_two_via_pair",
+      "module": "IncompatibleAllowedAxioms",
+      "file": "IncompatibleAllowedAxioms.lean",
+      "axioms": [
+        "ax_neg",
+        "ax_pos"
+      ],
+      "outside": [
+        "ax_neg",
+        "ax_pos"
+      ]
+    },
+    {
+      "checker": "C4b",
+      "decl": "antiChoice",
+      "module": "IncompatibleAllowedAxioms",
+      "file": "IncompatibleAllowedAxioms.lean",
+      "detail": "INCOMPATIBLE_ALLOWED_AXIOMS: NEGATES_PROVED: antiChoice negates a statement proved from the standard axioms only (bounded prover; proof uses Classical.choice)"
+    }
+  ],
+  "histogram": {
+    "(none)": 1,
+    "antiChoice": 1,
+    "ax_neg": 1,
+    "ax_pos": 1,
+    "antiChoice, Classical.choice": 1,
+    "ax_neg, ax_pos": 1
+  },
+  "modules": [
+    "IncompatibleAllowedAxioms"
+  ],
+  "quorum": null,
+  "c5_replay": {
+    "modules": [
+      "IncompatibleAllowedAxioms"
+    ],
+    "replayed": [
+      "IncompatibleAllowedAxioms"
+    ],
+    "limits": {
+      "memory_mb": 10225,
+      "timeout_s": 3600,
+      "memory_limit": "proc_rss",
+      "memory_mb_source": "auto",
+      "memory_mb_auto": {
+        "mem_total_mb": 16002,
+        "mem_available_mb": 12757,
+        "cgroup_limit_mb": null,
+        "basis": "MemAvailable",
+        "usable_mb": 12782,
+        "headroom_mb": 2556
+      }
+    }
+  },
+  "not_reached": [],
+  "gap_import_unchecked": false
+}
