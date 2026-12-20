@@ -1,0 +1,73 @@
+{
+  "package": "pkg_V0_real",
+  "toolchain": "leanprover/lean4:v4.35.0",
+  "lean_version": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)",
+  "git_sha": null,
+  "roots": [
+    "MplusChain"
+  ],
+  "exclude_modules": [],
+  "include_modules": [],
+  "namespaces": [],
+  "declarations": [],
+  "extra_axioms": [],
+  "trust_boundary": null,
+  "trusted_native": [],
+  "status": "pass",
+  "elapsed": 12.83343435797724,
+  "declarations_checked": 17,
+  "checkers": {
+    "C3 sorry/admit": {
+      "status": "pass",
+      "elapsed": 0.00029763299971818924
+    },
+    "C1 build": {
+      "status": "pass",
+      "elapsed": 3.19455747702159
+    },
+    "C2 warnings as errors": {
+      "status": "pass",
+      "elapsed": 0.32434207599726506
+    },
+    "C4 axioms": {
+      "status": "pass",
+      "elapsed": 8.640570060000755
+    },
+    "C5 leanchecker": {
+      "status": "pass",
+      "elapsed": 0.5427616669912823
+    }
+  },
+  "flags": [],
+  "histogram": {
+    "(none)": 17
+  },
+  "modules": [
+    "MplusChain"
+  ],
+  "quorum": null,
+  "c5_replay": {
+    "modules": [
+      "MplusChain"
+    ],
+    "replayed": [
+      "MplusChain"
+    ],
+    "limits": {
+      "memory_mb": 10843,
+      "timeout_s": 3600,
+      "memory_limit": "proc_rss",
+      "memory_mb_source": "auto",
+      "memory_mb_auto": {
+        "mem_total_mb": 16002,
+        "mem_available_mb": 13528,
+        "cgroup_limit_mb": null,
+        "basis": "MemAvailable",
+        "usable_mb": 13554,
+        "headroom_mb": 2711
+      }
+    }
+  },
+  "not_reached": [],
+  "gap_import_unchecked": false
+}

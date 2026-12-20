@@ -22,4 +22,5 @@ pub mod provenance;
 pub mod second_kernel;
 pub mod service;
 pub mod signals;
+pub mod sorry_detect_verdict;
 pub mod taint;

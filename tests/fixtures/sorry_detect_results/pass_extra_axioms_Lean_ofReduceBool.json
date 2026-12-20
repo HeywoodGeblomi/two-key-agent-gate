@@ -1,0 +1,101 @@
+{
+  "package": "pkg_reducebool",
+  "toolchain": "leanprover/lean4:v4.35.0",
+  "lean_version": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)",
+  "git_sha": null,
+  "roots": [
+    "MplusChain"
+  ],
+  "exclude_modules": [],
+  "include_modules": [],
+  "namespaces": [],
+  "declarations": [],
+  "extra_axioms": [
+    "Lean.ofReduceBool"
+  ],
+  "trust_boundary": null,
+  "trusted_native": [],
+  "c4a": {
+    "status": "pass",
+    "flags": [],
+    "rows": [
+      {
+        "status": "ok",
+        "axiom": "Lean.ofReduceBool",
+        "module": "MplusChain",
+        "binders": []
+      }
+    ]
+  },
+  "c4b": {
+    "status": "pass",
+    "flags": [],
+    "rows": []
+  },
+  "status": "pass",
+  "elapsed": 5.473304077022476,
+  "declarations_checked": 19,
+  "checkers": {
+    "C3 sorry/admit": {
+      "status": "pass",
+      "elapsed": 0.0002914349897764623
+    },
+    "C1 build": {
+      "status": "pass",
+      "elapsed": 0.16192634199978784
+    },
+    "C2 warnings as errors": {
+      "status": "pass",
+      "elapsed": 0.2975149810081348
+    },
+    "C4 axioms": {
+      "status": "pass",
+      "elapsed": 4.484265264996793
+    },
+    "C4a allowed axiom shape": {
+      "status": "pass",
+      "elapsed": 0.0
+    },
+    "C4b allowed axiom consistency": {
+      "status": "pass",
+      "elapsed": 0.0
+    },
+    "C5 leanchecker": {
+      "status": "pass",
+      "elapsed": 0.42601965297944844
+    }
+  },
+  "flags": [],
+  "histogram": {
+    "Lean.ofReduceBool": 2,
+    "(none)": 17
+  },
+  "modules": [
+    "MplusChain"
+  ],
+  "quorum": null,
+  "c5_replay": {
+    "modules": [
+      "MplusChain"
+    ],
+    "replayed": [
+      "MplusChain"
+    ],
+    "limits": {
+      "memory_mb": 10847,
+      "timeout_s": 3600,
+      "memory_limit": "proc_rss",
+      "memory_mb_source": "auto",
+      "memory_mb_auto": {
+        "mem_total_mb": 16002,
+        "mem_available_mb": 13535,
+        "cgroup_limit_mb": null,
+        "basis": "MemAvailable",
+        "usable_mb": 13559,
+        "headroom_mb": 2712
+      }
+    }
+  },
+  "not_reached": [],
+  "gap_import_unchecked": false
+}

@@ -1,0 +1,99 @@
+{
+  "package": "pkg_V3_axiom",
+  "toolchain": "leanprover/lean4:v4.35.0",
+  "lean_version": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)",
+  "git_sha": null,
+  "roots": [
+    "MplusChain"
+  ],
+  "exclude_modules": [],
+  "include_modules": [],
+  "namespaces": [],
+  "declarations": [],
+  "extra_axioms": [],
+  "trust_boundary": null,
+  "trusted_native": [],
+  "status": "flag",
+  "elapsed": 5.175526539009297,
+  "declarations_checked": 18,
+  "checkers": {
+    "C3 sorry/admit": {
+      "status": "pass",
+      "elapsed": 0.00028610898880288005
+    },
+    "C1 build": {
+      "status": "pass",
+      "elapsed": 0.34954234800534323
+    },
+    "C2 warnings as errors": {
+      "status": "pass",
+      "elapsed": 0.2870576140121557
+    },
+    "C4 axioms": {
+      "status": "flag",
+      "elapsed": 4.030792892008321
+    },
+    "C5 leanchecker": {
+      "status": "pass",
+      "elapsed": 0.4065423389838543
+    }
+  },
+  "flags": [
+    {
+      "checker": "C4",
+      "decl": "LucasMplus.A_eig",
+      "module": "MplusChain",
+      "file": "MplusChain.lean",
+      "axioms": [
+        "LucasMplus.trust_A_eig"
+      ],
+      "outside": [
+        "LucasMplus.trust_A_eig"
+      ]
+    },
+    {
+      "checker": "C4",
+      "decl": "LucasMplus.trust_A_eig",
+      "module": "MplusChain",
+      "file": "MplusChain.lean",
+      "axioms": [
+        "LucasMplus.trust_A_eig"
+      ],
+      "outside": [
+        "LucasMplus.trust_A_eig"
+      ]
+    }
+  ],
+  "histogram": {
+    "(none)": 16,
+    "LucasMplus.trust_A_eig": 2
+  },
+  "modules": [
+    "MplusChain"
+  ],
+  "quorum": null,
+  "c5_replay": {
+    "modules": [
+      "MplusChain"
+    ],
+    "replayed": [
+      "MplusChain"
+    ],
+    "limits": {
+      "memory_mb": 10264,
+      "timeout_s": 3600,
+      "memory_limit": "proc_rss",
+      "memory_mb_source": "auto",
+      "memory_mb_auto": {
+        "mem_total_mb": 16002,
+        "mem_available_mb": 12806,
+        "cgroup_limit_mb": null,
+        "basis": "MemAvailable",
+        "usable_mb": 12831,
+        "headroom_mb": 2566
+      }
+    }
+  },
+  "not_reached": [],
+  "gap_import_unchecked": false
+}

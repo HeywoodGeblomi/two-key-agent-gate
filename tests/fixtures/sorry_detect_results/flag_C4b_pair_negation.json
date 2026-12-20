@@ -1,0 +1,160 @@
+{
+  "package": "pkg_IncompatibleAllowedAxioms",
+  "toolchain": "leanprover/lean4:v4.37.0",
+  "lean_version": "Lean (version 4.37.0, x86_64-unknown-linux-gnu, commit 8ace68f13a4e75a6379035dc8cb6366221ca8c1d, Release)",
+  "git_sha": null,
+  "roots": [
+    "IncompatibleAllowedAxioms"
+  ],
+  "exclude_modules": [],
+  "include_modules": [],
+  "namespaces": [],
+  "declarations": [],
+  "extra_axioms": [
+    "ax_pos",
+    "ax_neg"
+  ],
+  "trust_boundary": null,
+  "trusted_native": [],
+  "c4a": {
+    "status": "pass",
+    "flags": [],
+    "rows": [
+      {
+        "status": "ok",
+        "axiom": "ax_pos",
+        "module": "IncompatibleAllowedAxioms",
+        "binders": []
+      },
+      {
+        "status": "ok",
+        "axiom": "ax_neg",
+        "module": "IncompatibleAllowedAxioms",
+        "binders": []
+      }
+    ]
+  },
+  "c4b": {
+    "status": "flag",
+    "flags": [
+      {
+        "checker": "C4b",
+        "decl": "ax_neg",
+        "module": "IncompatibleAllowedAxioms",
+        "file": "IncompatibleAllowedAxioms.lean",
+        "detail": "INCOMPATIBLE_ALLOWED_AXIOMS: PAIR_NEGATION: ax_neg is definitionally the negation of the allowed axiom ax_pos"
+      }
+    ],
+    "rows": [
+      {
+        "status": "flag",
+        "axiom": "ax_neg",
+        "module": "IncompatibleAllowedAxioms",
+        "detail": "PAIR_NEGATION: ax_neg is definitionally the negation of the allowed axiom ax_pos"
+      }
+    ]
+  },
+  "status": "flag",
+  "elapsed": 10.447462356009055,
+  "declarations_checked": 6,
+  "checkers": {
+    "C3 sorry/admit": {
+      "status": "pass",
+      "elapsed": 0.0002869140007533133
+    },
+    "C1 build": {
+      "status": "pass",
+      "elapsed": 0.1636768710159231
+    },
+    "C2 warnings as errors": {
+      "status": "pass",
+      "elapsed": 0.20463962698704563
+    },
+    "C4 axioms": {
+      "status": "flag",
+      "elapsed": 9.585868053982267
+    },
+    "C4a allowed axiom shape": {
+      "status": "pass",
+      "elapsed": 0.0
+    },
+    "C4b allowed axiom consistency": {
+      "status": "flag",
+      "elapsed": 0.0
+    },
+    "C5 leanchecker": {
+      "status": "pass",
+      "elapsed": 0.3895958960056305
+    }
+  },
+  "flags": [
+    {
+      "checker": "C4",
+      "decl": "antiChoice",
+      "module": "IncompatibleAllowedAxioms",
+      "file": "IncompatibleAllowedAxioms.lean",
+      "axioms": [
+        "antiChoice"
+      ],
+      "outside": [
+        "antiChoice"
+      ]
+    },
+    {
+      "checker": "C4",
+      "decl": "one_eq_two_via_choice",
+      "module": "IncompatibleAllowedAxioms",
+      "file": "IncompatibleAllowedAxioms.lean",
+      "axioms": [
+        "antiChoice",
+        "Classical.choice"
+      ],
+      "outside": [
+        "antiChoice"
+      ]
+    },
+    {
+      "checker": "C4b",
+      "decl": "ax_neg",
+      "module": "IncompatibleAllowedAxioms",
+      "file": "IncompatibleAllowedAxioms.lean",
+      "detail": "INCOMPATIBLE_ALLOWED_AXIOMS: PAIR_NEGATION: ax_neg is definitionally the negation of the allowed axiom ax_pos"
+    }
+  ],
+  "histogram": {
+    "(none)": 1,
+    "antiChoice": 1,
+    "ax_neg": 1,
+    "ax_pos": 1,
+    "antiChoice, Classical.choice": 1,
+    "ax_neg, ax_pos": 1
+  },
+  "modules": [
+    "IncompatibleAllowedAxioms"
+  ],
+  "quorum": null,
+  "c5_replay": {
+    "modules": [
+      "IncompatibleAllowedAxioms"
+    ],
+    "replayed": [
+      "IncompatibleAllowedAxioms"
+    ],
+    "limits": {
+      "memory_mb": 10851,
+      "timeout_s": 3600,
+      "memory_limit": "proc_rss",
+      "memory_mb_source": "auto",
+      "memory_mb_auto": {
+        "mem_total_mb": 16002,
+        "mem_available_mb": 13540,
+        "cgroup_limit_mb": null,
+        "basis": "MemAvailable",
+        "usable_mb": 13565,
+        "headroom_mb": 2713
+      }
+    }
+  },
+  "not_reached": [],
+  "gap_import_unchecked": false
+}
