@@ -48,6 +48,11 @@
 //!       lean_integrity.py and N its exit code (-1: killed by a signal). Unless
 //!       that result is a clean pass, an admission becomes a refusal and the
 //!       sorry_detect:* reasons are added. One of the two alone is refused.
+//!       [--require-sorry-detect-verdict]
+//!       With this flag, or with `require_sorry_detect_verdict true` in the
+//!       signed spec (an optional line directly after the other header
+//!       lines of a version 2 or 3 spec), admit refuses with
+//!       sorry_detect:verdict_required when neither of the two is given.
 //!   two-key-gate sorry-detect-verdict --json FILE --exit-code N
 //!       Judge a sorry-detect result on its own. Exit 0 only for a clean pass,
 //!       1 for any refusal (fail-closed on exit 2 infra_error or
@@ -539,7 +544,7 @@ fn cmd_admit(args: &[String]) {
         std::path::PathBuf::from(project),
         spec,
         signature,
-        public_key,
+        public_key.clone(),
     );
     if let Some(bin) = arg_value(args, "--lean-bin") {
         input.lean_bin = Some(std::path::PathBuf::from(bin));
@@ -563,10 +568,28 @@ fn cmd_admit(args: &[String]) {
     if args.iter().any(|a| a == "--require-second-kernel") {
         input.require_second_kernel = true;
     }
+    // The CLI flag, or the signed spec line. Only a spec whose signature
+    // checks can add the requirement.
+    let require_sd_verdict = args.iter().any(|a| a == "--require-sorry-detect-verdict")
+        || two_key_gate::admit::spec_requires_sorry_detect_verdict(
+            &public_key,
+            &input.spec,
+            &input.signature,
+        );
     let mut decision = session.admit(input);
     let sd_json = arg_value(args, "--sorry-detect-json");
     let sd_exit = arg_value(args, "--sorry-detect-exit-code");
     match (sd_json, sd_exit) {
+        (None, None) if require_sd_verdict => {
+            // The policy asks for a verdict and none was supplied.
+            let verdict = two_key_gate::sorry_detect_verdict::SorryDetectVerdict {
+                pass: false,
+                status: None,
+                exit_code: None,
+                reasons: vec!["sorry_detect:verdict_required".into()],
+            };
+            two_key_gate::sorry_detect_verdict::apply_to_admission(&mut decision, &verdict);
+        }
         (None, None) => {}
         (Some(path), Some(code)) => {
             let exit_code = parse_sorry_detect_exit(&code);

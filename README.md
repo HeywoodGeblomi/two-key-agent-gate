@@ -1128,6 +1128,18 @@ refuses with `sorry_detect:incomplete_arguments`. Without either, `admit`
 behaves as before. The gate does not run sorry-detect itself; the caller
 supplies its result.
 
+To make that verdict mandatory, pass `admit --require-sorry-detect-verdict`,
+or put one signed line, `require_sorry_detect_verdict true` (or `false`), in
+the spec directly after the other header lines: after `toolchain ...` in a
+version 2 spec, after `require_second_kernel true|false` in a version 3
+spec. With either one, `admit` refuses with
+`sorry_detect:verdict_required` when neither `--sorry-detect-json` nor
+`--sorry-detect-exit-code` is given; half-given and non-pass results are
+still refused, and a clean pass is admitted. Specs without the line parse
+and behave as before. The line must be exactly one of those two strings and
+appear once, in that place; anything else is `bad_spec`. Because the line is
+signed, adding, removing, or flipping it after signing is `bad_signature`.
+
 Exit 2 from sorry-detect is shared by `infra_error` and
 `gap-import-unchecked`, so the gate tells them apart by the JSON `status`.
 It refuses, fail-closed, on:

@@ -489,3 +489,366 @@ fn cli_admit_fails_closed_on_missing_result_or_half_arguments() {
     assert_eq!(decision(&body), "refuse");
     assert!(body_reasons(&body).iter().any(|r| r == "sorry_detect:incomplete_arguments"));
 }
+
+// ---- --require-sorry-detect-verdict / signed `require_sorry_detect_verdict` ----
+
+/// How the spec given to `admit` is built and signed.
+#[derive(Clone, Copy)]
+enum SpecKind {
+    /// Version 2, as rendered.
+    V2,
+    /// Version 3 with `require_second_kernel false`.
+    V3,
+    /// The rendered spec with `line` inserted after `after` header lines
+    /// (2 for version 2, 3 for version 3), then signed.
+    Insert { v3: bool, after: usize, line: &'static str },
+    /// The rendered spec with `line` appended after the last entry, signed.
+    Append { line: &'static str },
+    /// Signed as rendered, then `line` inserted after the header lines:
+    /// the signature no longer covers the bytes.
+    TamperInsert { line: &'static str },
+}
+
+fn insert_after(text: &str, after: usize, line: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out: Vec<String> = lines[..after].iter().map(|s| s.to_string()).collect();
+    out.push(line.to_string());
+    out.extend(lines[after..].iter().map(|s| s.to_string()));
+    out.join("\n") + "\n"
+}
+
+/// Probe, build, and sign the clean fixture's spec as `kind` says, then
+/// admit it with `extra` appended. Returns (exit code, decision JSON).
+fn admit_clean_spec(tag: &str, kind: SpecKind, extra: &[String]) -> (i32, Value) {
+    let bin = env!("CARGO_BIN_EXE_two-key-gate");
+    let dir = std::env::temp_dir().join(format!("sdv-policy-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let project = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/proof-carrying/clean");
+    let toolchain = std::fs::read_to_string(project.join("lean-toolchain")).unwrap();
+    let toolchain = toolchain.trim().to_string();
+    let probe = Command::new(bin)
+        .args([
+            "probe",
+            "--project",
+            project.to_str().unwrap(),
+            "--toolchain",
+            &toolchain,
+            "--decl",
+            "Clean::Clean.target",
+            "--timeout-ms",
+            "600000",
+        ])
+        .output()
+        .expect("probe");
+    assert!(probe.status.success(), "{}", String::from_utf8_lossy(&probe.stderr));
+    let probed = json::parse(&String::from_utf8(probe.stdout).unwrap()).unwrap();
+    let row = probed
+        .get("theorems")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .unwrap();
+    let field = |k: &str| row.get(k).and_then(Value::as_str).unwrap().to_string();
+    let entries = [two_key_gate::admit::SpecEntry {
+        module: "Clean".into(),
+        constant: "Clean.target".into(),
+        statement_hash: field("statement_hash"),
+        definition_hash: field("definition_hash"),
+    }];
+    let v2 = String::from_utf8(two_key_gate::admit::render_spec(&toolchain, &entries)).unwrap();
+    let v3 =
+        String::from_utf8(two_key_gate::admit::render_spec_v3(&toolchain, false, &entries)).unwrap();
+    let (to_sign, to_admit) = match kind {
+        SpecKind::V2 => (v2.clone(), v2),
+        SpecKind::V3 => (v3.clone(), v3),
+        SpecKind::Insert { v3: use_v3, after, line } => {
+            let base = if use_v3 { v3 } else { v2 };
+            let edited = insert_after(&base, after, line);
+            (edited.clone(), edited)
+        }
+        SpecKind::Append { line } => {
+            let edited = format!("{v2}{line}\n");
+            (edited.clone(), edited)
+        }
+        SpecKind::TamperInsert { line } => (v2.clone(), insert_after(&v2, 2, line)),
+    };
+    let spec_path = dir.join("spec.txt");
+    std::fs::write(&spec_path, &to_sign).unwrap();
+    let ok = |out: std::process::Output, what: &str| {
+        assert!(out.status.success(), "{what}: {}", String::from_utf8_lossy(&out.stderr))
+    };
+    ok(
+        Command::new(bin)
+            .args([
+                "proof-keygen",
+                "--public",
+                dir.join("pub.hex").to_str().unwrap(),
+                "--private",
+                dir.join("priv.hex").to_str().unwrap(),
+            ])
+            .output()
+            .unwrap(),
+        "keygen",
+    );
+    ok(
+        Command::new(bin)
+            .args([
+                "proof-sign",
+                "--private",
+                dir.join("priv.hex").to_str().unwrap(),
+                "--spec",
+                spec_path.to_str().unwrap(),
+                "--out",
+                dir.join("spec.sig").to_str().unwrap(),
+            ])
+            .output()
+            .unwrap(),
+        "sign",
+    );
+    std::fs::write(&spec_path, &to_admit).unwrap();
+    let mut args: Vec<String> = [
+        "admit",
+        "--project",
+        project.to_str().unwrap(),
+        "--spec",
+        spec_path.to_str().unwrap(),
+        "--signature",
+        dir.join("spec.sig").to_str().unwrap(),
+        "--public-key",
+        dir.join("pub.hex").to_str().unwrap(),
+        "--timeout-ms",
+        "600000",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    args.extend(extra.iter().cloned());
+    let admit = Command::new(bin).args(&args).output().unwrap();
+    let stdout = String::from_utf8_lossy(&admit.stdout).to_string();
+    let body = json::parse(stdout.lines().next().unwrap_or(""))
+        .unwrap_or_else(|e| panic!("admit stdout {stdout:?}: {e:?}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    (admit.status.code().unwrap_or(-1), body)
+}
+
+fn strs(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| s.to_string()).collect()
+}
+
+fn pass_pair() -> Vec<String> {
+    vec![
+        "--sorry-detect-json".into(),
+        fixture_path("pass_V0_real.json"),
+        "--sorry-detect-exit-code".into(),
+        "0".into(),
+    ]
+}
+
+fn assert_refused(code: i32, body: &Value, reason: &str, what: &str) {
+    assert_eq!(code, 1, "{what}: {}", body.to_compact());
+    assert_eq!(decision(body), "refuse", "{what}: {}", body.to_compact());
+    assert!(
+        body_reasons(body).iter().any(|r| r == reason),
+        "{what}: {:?}",
+        body_reasons(body)
+    );
+}
+
+fn assert_admitted(code: i32, body: &Value, what: &str) {
+    assert_eq!(code, 0, "{what}: {}", body.to_compact());
+    assert_eq!(decision(body), "allow", "{what}: {}", body.to_compact());
+}
+
+const SDV_TRUE: &str = "require_sorry_detect_verdict true";
+const SDV_FALSE: &str = "require_sorry_detect_verdict false";
+
+fn v2_true() -> SpecKind {
+    SpecKind::Insert { v3: false, after: 2, line: SDV_TRUE }
+}
+
+fn v3_true() -> SpecKind {
+    SpecKind::Insert { v3: true, after: 3, line: SDV_TRUE }
+}
+
+fn dummy_entries() -> [two_key_gate::admit::SpecEntry; 1] {
+    [two_key_gate::admit::SpecEntry {
+        module: "M".into(),
+        constant: "c".into(),
+        statement_hash: "a".repeat(64),
+        definition_hash: "b".repeat(64),
+    }]
+}
+
+#[test]
+fn policy_cli_flag_without_verdict_is_refused() {
+    let (code, body) =
+        admit_clean_spec("cli-absent", SpecKind::V2, &strs(&["--require-sorry-detect-verdict"]));
+    assert_refused(code, &body, "sorry_detect:verdict_required", "cli flag, no verdict");
+}
+
+#[test]
+fn policy_signed_spec_line_without_verdict_is_refused() {
+    for (tag, kind) in [("v2-absent", v2_true()), ("v3-absent", v3_true())] {
+        let (code, body) = admit_clean_spec(tag, kind, &[]);
+        assert_refused(code, &body, "sorry_detect:verdict_required", tag);
+    }
+}
+
+#[test]
+fn policy_half_given_verdict_is_refused() {
+    let json_only = vec!["--sorry-detect-json".to_string(), fixture_path("pass_V0_real.json")];
+    let exit_only = strs(&["--sorry-detect-exit-code", "0"]);
+    let mut cli_json = strs(&["--require-sorry-detect-verdict"]);
+    cli_json.extend(json_only.clone());
+    let mut cli_exit = strs(&["--require-sorry-detect-verdict"]);
+    cli_exit.extend(exit_only.clone());
+    for (tag, kind, extra) in [
+        ("cli-half-json", SpecKind::V2, cli_json),
+        ("cli-half-exit", SpecKind::V2, cli_exit),
+        ("spec-half-json", v2_true(), json_only),
+        ("spec-half-exit", v2_true(), exit_only),
+    ] {
+        let (code, body) = admit_clean_spec(tag, kind, &extra);
+        assert_refused(code, &body, "sorry_detect:incomplete_arguments", tag);
+    }
+}
+
+#[test]
+fn policy_non_pass_verdict_is_refused() {
+    let flag = vec![
+        "--sorry-detect-json".into(),
+        fixture_path("flag_V1_sorryAx.json"),
+        "--sorry-detect-exit-code".into(),
+        "1".into(),
+    ];
+    let mut cli = strs(&["--require-sorry-detect-verdict"]);
+    cli.extend(flag.clone());
+    for (tag, kind, extra) in [
+        ("cli-nonpass", SpecKind::V2, cli),
+        ("spec-nonpass", v2_true(), flag),
+    ] {
+        let (code, body) = admit_clean_spec(tag, kind, &extra);
+        assert_refused(code, &body, "sorry_detect:sorryAx", tag);
+    }
+}
+
+#[test]
+fn policy_clean_pass_is_admitted() {
+    let cli = strs(&["--require-sorry-detect-verdict"]);
+    let mut cli_pass = cli.clone();
+    cli_pass.extend(pass_pair());
+    for (tag, kind, extra) in [
+        ("cli-pass", SpecKind::V2, cli_pass.clone()),
+        ("v2-pass", v2_true(), pass_pair()),
+        ("v3-pass", v3_true(), pass_pair()),
+    ] {
+        let (code, body) = admit_clean_spec(tag, kind, &extra);
+        assert_admitted(code, &body, tag);
+    }
+    let mut both = cli_pass.clone();
+    both.extend(pass_pair());
+    let (code, body) = admit_clean_spec("both-pass", v2_true(), &both);
+    assert_admitted(code, &body, "flag and spec line, clean pass");
+}
+
+#[test]
+fn policy_omitted_or_false_keeps_earlier_behavior() {
+    // No flag, no line: admitted without a verdict, as before.
+    for (tag, kind) in [("v2-plain", SpecKind::V2), ("v3-plain", SpecKind::V3)] {
+        let (code, body) = admit_clean_spec(tag, kind, &[]);
+        assert_admitted(code, &body, tag);
+    }
+    // A signed `false` line does not require a verdict.
+    for (tag, kind) in [
+        ("v2-false", SpecKind::Insert { v3: false, after: 2, line: SDV_FALSE }),
+        ("v3-false", SpecKind::Insert { v3: true, after: 3, line: SDV_FALSE }),
+    ] {
+        let (code, body) = admit_clean_spec(tag, kind, &[]);
+        assert_admitted(code, &body, tag);
+    }
+    // Without the policy, half-given still refuses.
+    let (code, body) = admit_clean_spec(
+        "plain-half",
+        SpecKind::V2,
+        &strs(&["--sorry-detect-exit-code", "0"]),
+    );
+    assert_refused(code, &body, "sorry_detect:incomplete_arguments", "plain half");
+}
+
+#[test]
+fn policy_signed_spec_line_parses_strictly() {
+    for bad in [
+        "require_sorry_detect_verdict True",
+        "require_sorry_detect_verdict 1",
+        "require_sorry_detect_verdict",
+        "require_sorry_detect_verdict  true",
+        "require_sorry_detect_verdict true ",
+        "require_sorry_detect_verdict true extra",
+        "require_sorry_detect_verdict=true",
+    ] {
+        let (code, body) = admit_clean_spec(
+            "malformed",
+            SpecKind::Insert { v3: false, after: 2, line: bad },
+            &pass_pair(),
+        );
+        assert_refused(code, &body, "bad_spec", bad);
+    }
+    // Repeated.
+    let (code, body) = admit_clean_spec(
+        "repeated",
+        SpecKind::Insert {
+            v3: false,
+            after: 2,
+            line: "require_sorry_detect_verdict true\nrequire_sorry_detect_verdict true",
+        },
+        &pass_pair(),
+    );
+    assert_refused(code, &body, "bad_spec", "repeated");
+    // Late: after the entries.
+    let (code, body) = admit_clean_spec("late", SpecKind::Append { line: SDV_TRUE }, &pass_pair());
+    assert_refused(code, &body, "bad_spec", "late");
+    // Before `require_second_kernel` in a version 3 spec.
+    let (code, body) = admit_clean_spec(
+        "v3-early",
+        SpecKind::Insert { v3: true, after: 2, line: SDV_TRUE },
+        &pass_pair(),
+    );
+    assert_refused(code, &body, "bad_spec", "v3 before require_second_kernel");
+}
+
+#[test]
+fn policy_tampered_spec_is_bad_signature() {
+    // Line added after signing.
+    let (code, body) = admit_clean_spec("tamper-add", SpecKind::TamperInsert { line: SDV_TRUE }, &[]);
+    assert_refused(code, &body, "bad_signature", "line added after signing");
+    // Line flipped from true to false after signing.
+    let tc = "leanprover/lean4:v4.36.0";
+    let v2 = String::from_utf8(two_key_gate::admit::render_spec(tc, &dummy_entries())).unwrap();
+    let with_true = insert_after(&v2, 2, SDV_TRUE);
+    let with_false = insert_after(&v2, 2, SDV_FALSE);
+    let (sig, pk) = two_key_gate::admit::sign_spec(&[7u8; 32], with_true.as_bytes());
+    assert!(two_key_gate::admit::spec_requires_sorry_detect_verdict(&pk, with_true.as_bytes(), &sig));
+    assert!(!two_key_gate::admit::spec_requires_sorry_detect_verdict(
+        &pk,
+        with_false.as_bytes(),
+        &sig
+    ));
+    assert!(two_key_gate::admit::parse_spec(with_false.as_bytes()).is_ok());
+}
+
+#[test]
+fn policy_parser_accepts_optional_line_and_reports_it() {
+    let tc = "leanprover/lean4:v4.36.0";
+    let entries = dummy_entries();
+    let v2 = String::from_utf8(two_key_gate::admit::render_spec(tc, &entries)).unwrap();
+    let v3 = String::from_utf8(two_key_gate::admit::render_spec_v3(tc, true, &entries)).unwrap();
+    assert!(!two_key_gate::admit::parse_spec(v2.as_bytes()).unwrap().require_sorry_detect_verdict);
+    assert!(!two_key_gate::admit::parse_spec(v3.as_bytes()).unwrap().require_sorry_detect_verdict);
+    let p = two_key_gate::admit::parse_spec(insert_after(&v2, 2, SDV_TRUE).as_bytes()).unwrap();
+    assert!(p.require_sorry_detect_verdict);
+    let p = two_key_gate::admit::parse_spec(insert_after(&v3, 3, SDV_TRUE).as_bytes()).unwrap();
+    assert!(p.require_sorry_detect_verdict && p.require_second_kernel);
+    let p = two_key_gate::admit::parse_spec(insert_after(&v3, 3, SDV_FALSE).as_bytes()).unwrap();
+    assert!(!p.require_sorry_detect_verdict && p.require_second_kernel);
+    assert!(two_key_gate::admit::parse_spec(format!("{v2}{SDV_TRUE}\n").as_bytes()).is_err());
+}

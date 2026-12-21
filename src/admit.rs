@@ -23,6 +23,14 @@
 //! Version 2 files parse and behave as before. Any other version is
 //! `bad_spec`.
 //!
+//! A version 2 or version 3 spec may carry one optional signed line,
+//! `require_sorry_detect_verdict true` or `require_sorry_detect_verdict
+//! false`, directly after the other header lines and before the first
+//! theorem. With `true`, `admit` refuses (`sorry_detect:verdict_required`)
+//! when the caller gives neither `--sorry-detect-json` nor
+//! `--sorry-detect-exit-code`. Specs without the line parse and behave as
+//! before. See [`spec_requires_sorry_detect_verdict`].
+//!
 //! The spec's toolchain must be the toolchain of the replay pin (see
 //! [`pinned_toolchain`]). A spec naming another toolchain is refused with
 //! `toolchain_unpinned` before Lean runs, so the verdict's pin label is the
@@ -107,6 +115,9 @@ const SPEC_MAGIC_V1: &str = "proof-carrying-spec 1";
 const SPEC_MAGIC_V3: &str = "proof-carrying-spec 3";
 const REQUIRE_SECOND_KERNEL_TRUE: &str = "require_second_kernel true";
 const REQUIRE_SECOND_KERNEL_FALSE: &str = "require_second_kernel false";
+const REQUIRE_SORRY_DETECT_VERDICT_KEY: &str = "require_sorry_detect_verdict";
+const REQUIRE_SORRY_DETECT_VERDICT_TRUE: &str = "require_sorry_detect_verdict true";
+const REQUIRE_SORRY_DETECT_VERDICT_FALSE: &str = "require_sorry_detect_verdict false";
 const CHECKER_SRC: &str = include_str!("../lean/pcg_check.lean");
 /// Cap on what the gate captures from one Lean-side process, and so on the
 /// `leanexport` output the second kernel checks. An export of this many bytes
@@ -144,6 +155,9 @@ pub struct Spec {
     /// Version 3 only: the signed requirement that a second kernel passed.
     /// Always `false` for a version 2 spec.
     pub require_second_kernel: bool,
+    /// The optional signed `require_sorry_detect_verdict true` line.
+    /// `false` when the line says `false` or is absent.
+    pub require_sorry_detect_verdict: bool,
     pub entries: Vec<SpecEntry>,
 }
 
@@ -427,7 +441,7 @@ pub fn parse_spec(bytes: &[u8]) -> Result<Spec, String> {
     if text.contains('\r') {
         return Err("spec must use lf line endings".into());
     }
-    let mut lines = text.lines();
+    let mut lines = text.lines().peekable();
     let magic = lines.next().ok_or("spec is empty")?;
     let version3 = match magic {
         SPEC_MAGIC_V1 => return Err("spec version 1 is rejected".into()),
@@ -459,11 +473,36 @@ pub fn parse_spec(bytes: &[u8]) -> Result<Spec, String> {
     } else {
         false
     };
+    // Optional `require_sorry_detect_verdict true|false`, directly after the
+    // header lines. Absent means false.
+    let require_sorry_detect_verdict = match lines.peek().copied() {
+        Some(REQUIRE_SORRY_DETECT_VERDICT_TRUE) => {
+            lines.next();
+            true
+        }
+        Some(REQUIRE_SORRY_DETECT_VERDICT_FALSE) => {
+            lines.next();
+            false
+        }
+        Some(line) if is_sorry_detect_verdict_line(line) => {
+            return Err(
+                "spec require_sorry_detect_verdict line must be 'require_sorry_detect_verdict true' or 'require_sorry_detect_verdict false'"
+                    .into(),
+            )
+        }
+        _ => false,
+    };
     let mut entries = Vec::new();
     let mut seen = BTreeSet::new();
     for line in lines {
         if line.is_empty() {
             return Err("spec contains a blank line".into());
+        }
+        if is_sorry_detect_verdict_line(line) {
+            return Err(
+                "spec require_sorry_detect_verdict line is repeated or not directly after the header lines"
+                    .into(),
+            );
         }
         let mut parts = line.split(' ');
         let module = parts.next().ok_or("spec entry is missing a module")?;
@@ -502,8 +541,32 @@ pub fn parse_spec(bytes: &[u8]) -> Result<Spec, String> {
     Ok(Spec {
         toolchain: toolchain.to_string(),
         require_second_kernel,
+        require_sorry_detect_verdict,
         entries,
     })
+}
+
+/// A line that names the `require_sorry_detect_verdict` flag: its first
+/// space-separated word is that key and it is not a four-field theorem
+/// entry (so a module literally named `require_sorry_detect_verdict`
+/// still parses as a theorem).
+fn is_sorry_detect_verdict_line(line: &str) -> bool {
+    let mut words = line.split(' ');
+    words.next() == Some(REQUIRE_SORRY_DETECT_VERDICT_KEY) && words.count() != 3
+}
+
+/// Whether the signed spec requires a sorry-detect verdict: its signature
+/// checks under `public_key`, it parses, and it carries
+/// `require_sorry_detect_verdict true`. A spec whose signature fails, or
+/// that does not parse, reports `false`; `admit` refuses it anyway
+/// (`bad_signature` or `bad_spec`).
+pub fn spec_requires_sorry_detect_verdict(
+    public_key: &[u8],
+    spec: &[u8],
+    signature: &[u8],
+) -> bool {
+    verify_signature(public_key, spec, signature)
+        && parse_spec(spec).is_ok_and(|parsed| parsed.require_sorry_detect_verdict)
 }
 
 fn is_hex64(token: &str) -> bool {
@@ -783,6 +846,7 @@ pub fn probe(
     let spec = Spec {
         toolchain: toolchain.to_string(),
         require_second_kernel: false,
+        require_sorry_detect_verdict: false,
         entries: entries
             .iter()
             .map(|(module, constant)| SpecEntry {
