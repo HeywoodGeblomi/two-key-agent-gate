@@ -1,5 +1,5 @@
 repo https://github.com/HeywoodGeblomi/sorry-detect
-commit 0477ccc723d74e7de989f0561eabe9b8700f9efd
+commit 35c7277506ee43d752f64a2b1c17ca8803924b78
 1ef5650afe719ba47bddad9e5e10091b8eda7c2a631b44f3fc20ab61b4d53292  matrix/fixtures.json
 4c5f258b2bad7f4b724f9ef004c539d34a8b81e778f4d82cb54a061c107124f5  README.md
 f069e2ed9771d2ec315b659518043d9784fa4f4017569441b6a55e81081704f3  variants/V0_real/MplusChain.lean

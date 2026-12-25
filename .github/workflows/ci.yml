@@ -45,6 +45,13 @@ jobs:
         run: python3 scripts/vendor_sorry_detect.py --check
       - name: Run the suite and print the pi-prime regression counts
         run: cargo test --locked -- --nocapture
+      # Live sorry-detect at the pinned commit: run lean_integrity.py --json on
+      # V0 (pass), V1 (flag) and V0 under --replay-mem-mb 1
+      # (gap-import-unchecked), then feed each fresh result to
+      # admit --require-sorry-detect-verdict. The pass is admitted; the flag
+      # and the gap are refused. Fails if the live test would skip.
+      - name: Live sorry-detect JSON through admit --require-sorry-detect-verdict
+        run: python3 scripts/live_sorry_detect_admit.py
 
   fragment-fuzzer:
     name: fragmenting fuzzer
