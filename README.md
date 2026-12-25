@@ -1112,9 +1112,12 @@ what that checker observed next to it. To move the pin, run
 
 ### sorry-detect result verdict
 
-The vendored pin is `0477ccc723d74e7de989f0561eabe9b8700f9efd` (sorry-detect
-PR #53). Between `944a770` and that commit the vendored data changed only in
-`README.md`; `matrix/fixtures.json`, V0-V5 and F1-F6 are byte-identical.
+The vendored pin is `35c7277506ee43d752f64a2b1c17ca8803924b78` (sorry-detect
+PR #58). Between `0477ccc` and that commit none of the vendored files
+changed: `matrix/fixtures.json`, `README.md`, V0-V5 and F1-F6 are
+byte-identical, and only the `commit` line in `PIN` moved. The commits in
+between changed `scripts/lean_integrity.py`, `scripts/sandbox_build.py` and
+added the Lake git pre-check.
 
 `two-key-gate sorry-detect-verdict --json FILE --exit-code N` judges the
 `--json` output of sorry-detect `scripts/lean_integrity.py`, with that run's
@@ -1166,6 +1169,17 @@ It refuses, fail-closed, on:
 `tests/sorry_detect_verdict.rs` covers each rule and the clean passes, on
 real `lean_integrity.py --json` outputs from sorry-detect `0477ccc` saved in
 `tests/fixtures/sorry_detect_results/`.
+
+`scripts/live_sorry_detect_admit.py` checks the same path on fresh results.
+It checks out sorry-detect at the pinned commit, runs `lean_integrity.py
+--json` on V0 real (pass), V1 sorry (flag) and V0 real with
+`--replay-mem-mb 1` (`gap-import-unchecked`), and runs
+`tests/sorry_detect_live.rs` on those results. That test admits the clean
+fixture with `admit --require-sorry-detect-verdict`: the live pass is
+admitted, and the live flag and gap are refused. Each live result must carry
+`git_sha` equal to the pin. CI runs the script on every push and pull
+request; a plain `cargo test` skips that one test unless
+`TWO_KEY_LIVE_SORRY_DETECT_RESULTS` is set.
 
 A fixture that inserts `Unchecked.bad : False := True.intro` through
 `Kernel.Environment.add` (no kernel check) still has a `trivial` proof of

@@ -51,7 +51,7 @@ use crate::json::{self, Value};
 
 /// The sorry-detect commit whose result format this verdict reads. Kept equal
 /// to the commit in `vendor/sorry-detect/PIN` (checked by the tests).
-pub const SORRY_DETECT_RESULT_PIN: &str = "0477ccc723d74e7de989f0561eabe9b8700f9efd";
+pub const SORRY_DETECT_RESULT_PIN: &str = "35c7277506ee43d752f64a2b1c17ca8803924b78";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SorryDetectVerdict {
