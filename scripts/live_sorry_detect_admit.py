@@ -18,10 +18,17 @@ TWO_KEY_LIVE_SORRY_DETECT_RESULTS pointing there and
 TWO_KEY_REQUIRE_LIVE_SORRY_DETECT=1, so the test cannot skip. That test admits
 the clean proof-carrying fixture with --require-sorry-detect-verdict and each
 live result: the pass is admitted, the flag and the gap are refused.
+
+The checkout is created under /var/tmp, not /tmp:
+sorry-detect's lean_integrity.py builds inside bwrap with `--tmpfs /tmp`, which
+hides a package under /tmp (including its lean-toolchain), and C1 then fails
+with "no default toolchain configured".
+
 """
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -29,6 +36,12 @@ from pathlib import Path
 
 REPO = "https://github.com/HeywoodGeblomi/sorry-detect"
 ROOT = Path(__file__).resolve().parent.parent
+
+# lean_integrity.py mounts `--tmpfs /tmp` inside its bwrap sandbox, so the
+# sorry-detect checkout must live outside /tmp for the package and its
+# lean-toolchain to stay visible to `lake build`.
+SANDBOX_HIDDEN = Path("/tmp")
+WORK_BASE = Path("/var/tmp")
 
 CASES = [
     ("pass_V0_real", "variants/V0_real", [], "pass", 0),
@@ -44,6 +57,11 @@ def pin_commit():
     raise SystemExit("PIN has no commit line")
 
 
+def under_tmp(path):
+    resolved = path.resolve()
+    return resolved == SANDBOX_HIDDEN or SANDBOX_HIDDEN in resolved.parents
+
+
 def head(path):
     return subprocess.check_output(["git", "-C", str(path), "rev-parse", "HEAD"], text=True).strip()
 
@@ -55,13 +73,19 @@ def main():
     args = ap.parse_args()
     commit = pin_commit()
 
-    with tempfile.TemporaryDirectory() as tmp:
+    WORK_BASE.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="live-sorry-detect-", dir=WORK_BASE) as tmp:
         if args.sorry_detect is None:
             src = Path(tmp) / "sorry-detect"
             subprocess.check_call(["git", "clone", "-q", REPO, str(src)])
             subprocess.check_call(["git", "-C", str(src), "checkout", "-q", commit])
         else:
             src = args.sorry_detect.resolve()
+            if under_tmp(src):
+                # Copy a checkout that sits under /tmp out of the sandbox's tmpfs.
+                copied = Path(tmp) / "sorry-detect"
+                shutil.copytree(src, copied, symlinks=True)
+                src = copied
         got = head(src)
         if got != commit:
             raise SystemExit(f"sorry-detect checkout is {got}, PIN says {commit}")

@@ -45,6 +45,13 @@ jobs:
         run: python3 scripts/vendor_sorry_detect.py --check
       - name: Run the suite and print the pi-prime regression counts
         run: cargo test --locked -- --nocapture
+      # The variants the live step checks (V0_real, V1_sorry) pin
+      # leanprover/lean4:v4.35.0 in their lean-toolchain. Install it up front so
+      # the live step never depends on an earlier test having installed it.
+      - name: Install the Lean toolchain the pinned sorry-detect variants use
+        run: |
+          elan toolchain install leanprover/lean4:v4.35.0
+          elan toolchain list
       # Live sorry-detect at the pinned commit: run lean_integrity.py --json on
       # V0 (pass), V1 (flag) and V0 under --replay-mem-mb 1
       # (gap-import-unchecked), then feed each fresh result to
