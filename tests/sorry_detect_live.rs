@@ -230,5 +230,70 @@ fn live_sorry_detect_results_through_required_admit() {
         .unwrap();
     assert_eq!(out.status.code(), Some(1), "sorry-detect-verdict on live gap");
 
+    // The verdict CLI reports the checker provenance of the live pass.
+    let verdict = |path: &str| -> (i32, Value) {
+        let out = Command::new(bin)
+            .args(["sorry-detect-verdict", "--json", path, "--exit-code", "0"])
+            .output()
+            .unwrap();
+        let body = json::parse(String::from_utf8(out.stdout).unwrap().trim()).unwrap();
+        (out.status.code().unwrap_or(-1), body)
+    };
+    let replayed = pass
+        .doc
+        .get("c5_replay")
+        .and_then(|c| c.get("replayed"))
+        .expect("live pass c5_replay.replayed");
+    let (code, body) = verdict(&pass.path);
+    assert_eq!(code, 0, "live pass verdict: {}", body.to_compact());
+    assert_eq!(
+        body.get("c5_replay").and_then(|c| c.get("replayed")),
+        Some(replayed),
+        "live pass verdict provenance"
+    );
+
+    // Tampered copies of the live pass, written by the live script.
+    let tampered_dir = PathBuf::from(&dir).join("tampered");
+    let tampered = json::parse(
+        &std::fs::read_to_string(tampered_dir.join("manifest.json"))
+            .expect("tampered provenance manifest"),
+    )
+    .unwrap();
+    let cases = tampered.as_array().expect("tampered provenance list");
+    assert!(!cases.is_empty(), "no tampered provenance cases");
+    let mut admission_case = None;
+    for case in cases {
+        let get = |key: &str| case.get(key).and_then(Value::as_str).unwrap();
+        let name = get("name");
+        let path = tampered_dir.join(get("file")).display().to_string();
+        let want = get("reason");
+        let (code, body) = verdict(&path);
+        assert_eq!(code, 1, "{name}: {}", body.to_compact());
+        assert_eq!(decision(&body), "refuse", "{name}: {}", body.to_compact());
+        assert!(
+            body_reasons(&body).iter().any(|r| r == want),
+            "{name}: expected {want}, got {}",
+            body.to_compact()
+        );
+        if name == "unknown_checker" {
+            admission_case = Some((path, want.to_string()));
+        }
+    }
+
+    // One tampered live result also goes through the full admission path.
+    let (path, want) = admission_case.expect("unknown_checker tampered case");
+    let (code, body) = admit_with_live_result("tampered-provenance", &path, "0");
+    assert_eq!(code, 1, "tampered provenance admit: {}", body.to_compact());
+    assert_eq!(decision(&body), "refuse", "tampered provenance admit");
+    assert!(
+        body_reasons(&body).contains(&want),
+        "tampered provenance admit: {}",
+        body.to_compact()
+    );
+    println!(
+        "live sorry-detect tampered provenance refused: {} verdict cases and admit",
+        cases.len()
+    );
+
     println!("live sorry-detect {pin}: pass admitted, flag refused, gap-import-unchecked refused");
 }

@@ -587,6 +587,7 @@ fn cmd_admit(args: &[String]) {
                 status: None,
                 exit_code: None,
                 reasons: vec!["sorry_detect:verdict_required".into()],
+                c5_replay: None,
             };
             two_key_gate::sorry_detect_verdict::apply_to_admission(&mut decision, &verdict);
         }
@@ -604,6 +605,7 @@ fn cmd_admit(args: &[String]) {
                 status: None,
                 exit_code: None,
                 reasons: vec!["sorry_detect:incomplete_arguments".into()],
+                c5_replay: None,
             };
             two_key_gate::sorry_detect_verdict::apply_to_admission(&mut decision, &verdict);
         }

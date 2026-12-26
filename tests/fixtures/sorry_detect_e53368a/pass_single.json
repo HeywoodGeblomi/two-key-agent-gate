@@ -1,0 +1,78 @@
+{
+  "package": "single",
+  "toolchain": "leanprover/lean4:v4.35.0",
+  "lean_version": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)",
+  "git_sha": null,
+  "roots": [
+    "Single"
+  ],
+  "exclude_modules": [],
+  "include_modules": [],
+  "namespaces": [],
+  "declarations": [],
+  "extra_axioms": [],
+  "trust_boundary": null,
+  "trusted_native": [],
+  "status": "pass",
+  "elapsed": 6.906664289999753,
+  "declarations_checked": 1,
+  "checkers": {
+    "C3 sorry/admit": {
+      "status": "pass",
+      "elapsed": 3.0099996365606785e-05
+    },
+    "C1 build": {
+      "status": "pass",
+      "elapsed": 0.15281194398994558
+    },
+    "C2 warnings as errors": {
+      "status": "pass",
+      "elapsed": 0.2738683949864935
+    },
+    "C4 axioms": {
+      "status": "pass",
+      "elapsed": 3.9635386409936473
+    },
+    "C5 leanchecker": {
+      "status": "pass",
+      "elapsed": 1.2469722410023678
+    }
+  },
+  "flags": [],
+  "histogram": {
+    "(none)": 1
+  },
+  "modules": [
+    "Single"
+  ],
+  "quorum": null,
+  "c5_replay": {
+    "modules": [
+      "Single"
+    ],
+    "replayed": [
+      {
+        "module": "Single",
+        "checker": [
+          "leanchecker"
+        ]
+      }
+    ],
+    "limits": {
+      "memory_mb": 8805,
+      "timeout_s": 3600,
+      "memory_limit": "proc_rss",
+      "memory_mb_source": "auto",
+      "memory_mb_auto": {
+        "mem_total_mb": 16002,
+        "mem_available_mb": 10980,
+        "cgroup_limit_mb": 14466,
+        "basis": "MemAvailable",
+        "usable_mb": 11007,
+        "headroom_mb": 2201
+      }
+    }
+  },
+  "not_reached": [],
+  "gap_import_unchecked": false
+}

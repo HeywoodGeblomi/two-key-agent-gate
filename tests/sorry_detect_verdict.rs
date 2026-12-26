@@ -2,8 +2,9 @@
 //!
 //! Inputs are real `scripts/lean_integrity.py --json` outputs from
 //! HeywoodGeblomi/sorry-detect at 0477ccc723d74e7de989f0561eabe9b8700f9efd
-//! (the commit in `vendor/sorry-detect/PIN`), saved byte for byte under
-//! `tests/fixtures/sorry_detect_results/`. Derived cases (a tampered status,
+//! (an earlier pin), saved under
+//! `tests/fixtures/sorry_detect_results/`. Their `c5_replay.replayed` entries
+//! were converted to the checker-labeled objects of e53368a. Derived cases (a tampered status,
 //! a missing field, a truncated file) are edits of those files made here.
 //!
 //! Rules covered: `Lean.ofReduceBool`, `sorryAx`, `infra_error`, C4b

@@ -26,6 +26,7 @@ with "no default toolchain configured".
 
 """
 import argparse
+import copy
 import json
 import os
 import shutil
@@ -64,6 +65,110 @@ def under_tmp(path):
 
 def head(path):
     return subprocess.check_output(["git", "-C", str(path), "rev-parse", "HEAD"], text=True).strip()
+
+
+def assert_replay_provenance(name, doc):
+    """Check the object-shaped c5_replay.replayed entries of a live result."""
+    def fail(detail):
+        raise SystemExit(f"{name}: invalid c5_replay provenance: {detail}")
+
+    c5 = doc.get("c5_replay")
+    if not isinstance(c5, dict):
+        fail("c5_replay is not an object")
+    modules = c5.get("modules")
+    replayed = c5.get("replayed")
+    if not isinstance(modules, list) or not all(isinstance(m, str) and m.strip() for m in modules):
+        fail("modules is not a list of non-empty module names")
+    if not isinstance(replayed, list):
+        fail("replayed is not a list")
+    names = []
+    for entry in replayed:
+        if not isinstance(entry, dict) or set(entry) != {"module", "checker"}:
+            fail(f"replayed entry is not a {{module, checker}} object: {entry!r}")
+        module = entry["module"]
+        checker = entry["checker"]
+        if not isinstance(module, str) or not module.strip():
+            fail(f"missing or empty module name: {entry!r}")
+        if not isinstance(checker, list) or not checker:
+            fail(f"{module}: checker is not a non-empty list: {checker!r}")
+        if not all(isinstance(c, str) and c in ("leanchecker", "con-leche", "con-ron") for c in checker):
+            fail(f"{module}: unknown or invalid checker: {checker!r}")
+        allowed = [["leanchecker"], ["con-leche", "con-ron"]]
+        if doc.get("status") != "pass":
+            allowed += [["con-leche"], ["con-ron"]]
+        if checker not in allowed:
+            fail(f"{module}: invalid checker combination: {checker!r}")
+        names.append(module)
+    if len(set(names)) != len(names):
+        fail("duplicate replayed module")
+    remaining = iter(modules)
+    if not all(any(m == n for m in remaining) for n in names):
+        fail("replayed modules do not match the planned modules")
+    if doc.get("status") == "pass":
+        if not replayed or names != modules:
+            fail("a pass must replay every planned module, including the selected module")
+    print(f"{name}: c5_replay.replayed={json.dumps(replayed, sort_keys=True)}")
+
+
+def tampered_provenance_cases(doc):
+    """Mutations of a live pass, each with the refusal reason the gate must give."""
+    def changed(edit):
+        d = copy.deepcopy(doc)
+        edit(d)
+        return d
+
+    def set_entry(key, value):
+        def edit(d):
+            d["c5_replay"]["replayed"][0][key] = value
+        return edit
+
+    def drop_entry_key(key):
+        def edit(d):
+            del d["c5_replay"]["replayed"][0][key]
+        return edit
+
+    def legacy(d):
+        c5 = d["c5_replay"]
+        c5["replayed"][0] = c5["replayed"][0]["module"]
+
+    def empty_replayed(d):
+        d["c5_replay"]["replayed"] = []
+
+    def set_c5(value):
+        def edit(d):
+            d["c5_replay"] = value
+        return edit
+
+    return [
+        ("missing_c5_replay", changed(lambda d: d.pop("c5_replay")), "missing"),
+        ("null_c5_replay", changed(set_c5(None)), "malformed"),
+        ("malformed_c5_replay", changed(set_c5([])), "malformed"),
+        ("legacy_string", changed(legacy), "legacy_entry"),
+        ("missing_module", changed(drop_entry_key("module")), "invalid_module"),
+        ("empty_module", changed(set_entry("module", "")), "invalid_module"),
+        ("missing_checker", changed(drop_entry_key("checker")), "invalid_checker"),
+        ("empty_checker", changed(set_entry("checker", [])), "invalid_checker"),
+        ("unknown_checker", changed(set_entry("checker", ["unknown"])), "unknown_checker"),
+        ("single_fallback_checker", changed(set_entry("checker", ["con-ron"])), "fallback_rejection"),
+        ("empty_replayed", changed(empty_replayed), "incomplete"),
+    ]
+
+
+def write_tampered_provenance(out):
+    """Write mutations of the live pass for the Rust test; no additional Lean run."""
+    doc = json.loads((out / "pass_V0_real.json").read_text())
+    tmp = out / "tampered"
+    tmp.mkdir(exist_ok=True)
+    manifest = []
+    for name, mutated, reason in tampered_provenance_cases(doc):
+        filename = f"{name}.json"
+        (tmp / filename).write_text(json.dumps(mutated))
+        manifest.append({
+            "name": name,
+            "file": filename,
+            "reason": f"sorry_detect:c5_replay_{reason}",
+        })
+    (tmp / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
 
 def main():
@@ -113,7 +218,9 @@ def main():
                 raise SystemExit(f"{name}: expected {want_status} exit {want_exit}")
             if doc.get("git_sha") != commit:
                 raise SystemExit(f"{name}: git_sha {doc.get('git_sha')} is not the pinned {commit}")
+            assert_replay_provenance(name, doc)
 
+        write_tampered_provenance(out)
         env = dict(os.environ)
         env["TWO_KEY_LIVE_SORRY_DETECT_RESULTS"] = str(out)
         env["TWO_KEY_REQUIRE_LIVE_SORRY_DETECT"] = "1"
@@ -126,6 +233,8 @@ def main():
             raise SystemExit("live sorry-detect admit test failed")
         if "skip:" in test.stdout or "live sorry-detect" not in test.stdout:
             raise SystemExit("live sorry-detect admit test did not run")
+        if "live sorry-detect tampered provenance refused" not in test.stdout:
+            raise SystemExit("live sorry-detect tampered provenance test did not run")
         print(f"live sorry-detect admit test passed at {commit}")
 
 
