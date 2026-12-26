@@ -1112,12 +1112,15 @@ what that checker observed next to it. To move the pin, run
 
 ### sorry-detect result verdict
 
-The vendored pin is `35c7277506ee43d752f64a2b1c17ca8803924b78` (sorry-detect
-PR #58). Between `0477ccc` and that commit none of the vendored files
+The vendored pin is `e53368a0bd1dd306a548bcc896d519c26bfb8973` (sorry-detect
+PR #60). Between `35c7277` and that commit none of the vendored files
 changed: `matrix/fixtures.json`, `README.md`, V0-V5 and F1-F6 are
 byte-identical, and only the `commit` line in `PIN` moved. The commits in
-between changed `scripts/lean_integrity.py`, `scripts/sandbox_build.py` and
-added the Lake git pre-check.
+between restored the recording fake-lake marker checks in the tests (#59)
+and changed `scripts/lean_integrity.py` so each `c5_replay.replayed` entry
+is an object `{"module": name, "checker": [checkers]}` instead of a bare
+module name (#60). The verdict does not read `c5_replay`, so it judges
+both shapes the same way.
 
 `two-key-gate sorry-detect-verdict --json FILE --exit-code N` judges the
 `--json` output of sorry-detect `scripts/lean_integrity.py`, with that run's
