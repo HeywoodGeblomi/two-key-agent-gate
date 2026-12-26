@@ -1,0 +1,66 @@
+{
+  "package": "single",
+  "toolchain": "leanprover/lean4:v4.35.0",
+  "lean_version": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)",
+  "git_sha": null,
+  "roots": [
+    "Single"
+  ],
+  "exclude_modules": [],
+  "include_modules": [],
+  "namespaces": [],
+  "declarations": [],
+  "extra_axioms": [],
+  "trust_boundary": null,
+  "trusted_native": [],
+  "status": "flag",
+  "elapsed": 0.20969843500643037,
+  "declarations_checked": 0,
+  "checkers": {
+    "C3 sorry/admit": {
+      "status": "pass",
+      "elapsed": 3.447697963565588e-05
+    },
+    "C1 build": {
+      "status": "flag",
+      "elapsed": 0.06652483198558912
+    },
+    "C2 warnings as errors": {
+      "status": "not-run",
+      "elapsed": 0.0
+    },
+    "C4 axioms": {
+      "status": "not-run",
+      "elapsed": 0.0
+    },
+    "C5 leanchecker": {
+      "status": "not-run",
+      "elapsed": 0.0
+    }
+  },
+  "flags": [
+    {
+      "checker": "C1",
+      "module": "Single",
+      "file": "Single.lean",
+      "detail": "info: single: no previous manifest, creating one from scratch\ninfo: toolchain not updated; already up-to-date\nerror: read-only file system (error code: 30)\n  file: lake-manifest.json"
+    },
+    {
+      "checker": "C2",
+      "detail": "not started because the build failed"
+    },
+    {
+      "checker": "C4",
+      "detail": "not started because the build failed"
+    },
+    {
+      "checker": "C5",
+      "detail": "not started because the build failed"
+    }
+  ],
+  "histogram": {},
+  "modules": [
+    "Single"
+  ],
+  "quorum": null
+}

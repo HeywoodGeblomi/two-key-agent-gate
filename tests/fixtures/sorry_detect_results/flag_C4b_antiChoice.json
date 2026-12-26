@@ -144,7 +144,12 @@
       "IncompatibleAllowedAxioms"
     ],
     "replayed": [
-      "IncompatibleAllowedAxioms"
+      {
+        "module": "IncompatibleAllowedAxioms",
+        "checker": [
+          "leanchecker"
+        ]
+      }
     ],
     "limits": {
       "memory_mb": 10225,

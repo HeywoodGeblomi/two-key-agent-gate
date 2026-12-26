@@ -79,7 +79,12 @@
       "MplusChain"
     ],
     "replayed": [
-      "MplusChain"
+      {
+        "module": "MplusChain",
+        "checker": [
+          "leanchecker"
+        ]
+      }
     ],
     "limits": {
       "memory_mb": 10682,

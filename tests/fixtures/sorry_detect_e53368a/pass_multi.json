@@ -1,0 +1,92 @@
+{
+  "package": "multi",
+  "toolchain": "leanprover/lean4:v4.35.0",
+  "lean_version": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)",
+  "git_sha": null,
+  "roots": [
+    "Top"
+  ],
+  "exclude_modules": [],
+  "include_modules": [],
+  "namespaces": [],
+  "declarations": [],
+  "extra_axioms": [],
+  "trust_boundary": null,
+  "trusted_native": [],
+  "status": "pass",
+  "elapsed": 9.220122786005959,
+  "declarations_checked": 1,
+  "checkers": {
+    "C3 sorry/admit": {
+      "status": "pass",
+      "elapsed": 3.402298898436129e-05
+    },
+    "C1 build": {
+      "status": "pass",
+      "elapsed": 0.5541324249934405
+    },
+    "C2 warnings as errors": {
+      "status": "pass",
+      "elapsed": 0.2740288100030739
+    },
+    "C4 axioms": {
+      "status": "pass",
+      "elapsed": 3.865284442988923
+    },
+    "C5 leanchecker": {
+      "status": "pass",
+      "elapsed": 3.1979760929825716
+    }
+  },
+  "flags": [],
+  "histogram": {
+    "(none)": 1
+  },
+  "modules": [
+    "Top"
+  ],
+  "quorum": null,
+  "c5_replay": {
+    "modules": [
+      "Dep",
+      "Helper",
+      "Top"
+    ],
+    "replayed": [
+      {
+        "module": "Dep",
+        "checker": [
+          "leanchecker"
+        ]
+      },
+      {
+        "module": "Helper",
+        "checker": [
+          "leanchecker"
+        ]
+      },
+      {
+        "module": "Top",
+        "checker": [
+          "leanchecker"
+        ]
+      }
+    ],
+    "limits": {
+      "memory_mb": 10574,
+      "timeout_s": 3600,
+      "memory_limit": "proc_rss",
+      "memory_mb_source": "auto",
+      "memory_mb_auto": {
+        "mem_total_mb": 16002,
+        "mem_available_mb": 13191,
+        "cgroup_limit_mb": 14466,
+        "basis": "MemAvailable",
+        "usable_mb": 13219,
+        "headroom_mb": 2644
+      }
+    }
+  },
+  "not_reached": [],
+  "gap_import_unchecked": false
+}

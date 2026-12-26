@@ -1,0 +1,100 @@
+{
+  "package": "single",
+  "toolchain": "leanprover/lean4:v4.35.0",
+  "lean_version": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)",
+  "git_sha": null,
+  "roots": [
+    "Single"
+  ],
+  "exclude_modules": [],
+  "include_modules": [],
+  "namespaces": [],
+  "declarations": [],
+  "extra_axioms": [],
+  "trust_boundary": null,
+  "trusted_native": [],
+  "status": "gap-import-unchecked",
+  "elapsed": 24.605212741997093,
+  "declarations_checked": 1,
+  "checkers": {
+    "C3 sorry/admit": {
+      "status": "pass",
+      "elapsed": 2.9329006792977452e-05
+    },
+    "C1 build": {
+      "status": "pass",
+      "elapsed": 0.35424792900448665
+    },
+    "C2 warnings as errors": {
+      "status": "pass",
+      "elapsed": 0.2603342180082109
+    },
+    "C4 axioms": {
+      "status": "pass",
+      "elapsed": 3.8854870189970825
+    },
+    "C5 leanchecker": {
+      "status": "gap-import-unchecked",
+      "elapsed": 18.79811950601288
+    }
+  },
+  "flags": [],
+  "histogram": {
+    "(none)": 1
+  },
+  "modules": [
+    "Single"
+  ],
+  "quorum": null,
+  "c5_replay": {
+    "modules": [
+      "Single"
+    ],
+    "replayed": [],
+    "fallback": [
+      {
+        "module": "Single",
+        "leanchecker_reason": "memory_limit",
+        "status": "inconclusive",
+        "kernels": {
+          "con-leche": {
+            "status": "inconclusive",
+            "exit_code": -9,
+            "peak_rss_mb": 106.2,
+            "detail": "MEMORY LIMIT: process-group VmRSS 106.2 MiB exceeded --replay-mem-mb 1 MiB (peak 106.2 MiB); killed process group 3837970"
+          },
+          "con-ron": {
+            "status": "inconclusive",
+            "exit_code": -9,
+            "peak_rss_mb": 112.9,
+            "detail": "MEMORY LIMIT: process-group VmRSS 112.9 MiB exceeded --replay-mem-mb 1 MiB (peak 112.9 MiB); killed process group 3837975"
+          }
+        },
+        "export": {
+          "exit_code": 0,
+          "bytes": 345690454
+        },
+        "detail": "a fallback kernel did not reach a verdict",
+        "elapsed": 18.5
+      }
+    ],
+    "limits": {
+      "memory_mb": 1,
+      "timeout_s": 3600,
+      "memory_limit": "proc_rss",
+      "memory_mb_source": "explicit"
+    }
+  },
+  "not_reached": [
+    {
+      "module": "Single",
+      "transitive_import": false,
+      "exit_code": -9,
+      "signal": 9,
+      "reason": "memory_limit",
+      "peak_rss_mb": 147.3,
+      "detail": "MEMORY LIMIT: process-group VmRSS 147.3 MiB exceeded --replay-mem-mb 1 MiB (peak 147.3 MiB); killed process group 3837409"
+    }
+  ],
+  "gap_import_unchecked": true
+}
