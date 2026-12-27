@@ -1112,15 +1112,34 @@ what that checker observed next to it. To move the pin, run
 
 ### sorry-detect result verdict
 
-The vendored pin is `e53368a0bd1dd306a548bcc896d519c26bfb8973` (sorry-detect
-PR #60). Between `35c7277` and that commit none of the vendored files
+The vendored pin is `2a0d4770ac1fff6ffab41c230196308e7877a799` (sorry-detect
+PR #61). Between `e53368a` and that commit none of the vendored files
 changed: `matrix/fixtures.json`, `README.md`, V0-V5 and F1-F6 are
-byte-identical, and only the `commit` line in `PIN` moved. The commits in
-between restored the recording fake-lake marker checks in the tests (#59)
-and changed `scripts/lean_integrity.py` so each `c5_replay.replayed` entry
-is an object `{"module": name, "checker": [checkers]}` instead of a bare
-module name (#60). The verdict does not read `c5_replay`, so it judges
-both shapes the same way.
+byte-identical, and only the `commit` line in `PIN` moved. The commit in
+between changed `scripts/lean_integrity.py` so C5 replays dependency
+closures above 4096 modules in bounded chunks (#61). Each
+`c5_replay.replayed` entry is an object
+`{"module": name, "checker": [checkers]}`, as since `e53368a` (#60).
+
+The verdict reads `c5_replay` and refuses tampered provenance with a
+`sorry_detect:c5_replay_*` reason. `c5_replay` must be an object whose
+keys are only `modules`, `replayed`, `fallback` and `limits`, and each
+`replayed` entry must be a `{"module", "checker"}` object: a legacy bare
+module name is `sorry_detect:c5_replay_legacy_entry`. Module names must be
+non-empty and not repeated, the replayed modules must be planned modules in
+planned order, and each `checker` must be a non-empty list drawn from
+`leanchecker`, `con-leche` and `con-ron`, in one of the combinations
+`["leanchecker"]`, `["con-leche", "con-ron"]`, `["con-leche"]` or
+`["con-ron"]`. On a `pass`, a single fallback checker
+(`["con-leche"]` or `["con-ron"]`) is
+`sorry_detect:c5_replay_fallback_rejection`, every planned module and every
+selected module must be replayed, `checkers["C5 leanchecker"]` must be
+`pass` with no seven-checker quorum present, and each fallback-quorum
+module must have a matching `fallback` record (status `accept`,
+`leanchecker_reason` `memory_limit`, both kernels `accept`). A `pass`
+with no `c5_replay` is `sorry_detect:c5_replay_missing`, unless it is the
+separate `--c5 quorum` mode carrying a unanimous, sandboxed seven-checker
+quorum.
 
 `two-key-gate sorry-detect-verdict --json FILE --exit-code N` judges the
 `--json` output of sorry-detect `scripts/lean_integrity.py`, with that run's
