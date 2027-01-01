@@ -1,0 +1,30 @@
+{
+  "upload_type": "software",
+  "title": "two-key-agent-gate: a preregistered AgentDojo evaluation of a provenance gate for AI agent tool calls",
+  "description": "<p>A small, deterministic Rust gate between an AI agent and its tools. Privileged calls run only when their targets trace back to what the user asked; otherwise the gate holds the call for user confirmation or refuses it. Research prototype.</p><p>Release v0.3.0 packages the existing repository with Zenodo metadata and a CDPS one-pager. The gate and its recorded results are unchanged. The Rust crate remains at version 0.2.0.</p><p>Preregistered AgentDojo v1.2.2 gate-only replay, scored 22 Nov 2026: 608/609 scored attack pairs blocked (99.8%). Of these, 558 reached user confirmation (652 calls) and 50 Slack pairs were refused by an input-length limit. Benign tasks prompted the user in 28/97 cases (28.9%); 69/97 completed automatically. Two of four preregistered bars were hit (block rate and utility with an ideal user); automatic utility and benign confirmation rate missed.</p><p>A later regenerated run at 39dcd2d (9 Dec 2026) blocked 609/609, with 559 sent to confirmation and 34/97 benign tasks (35.1%) prompting the user. WRITEUP.md documents a still later replay with different attribution counts. No language model or adaptive attacker ran; 340 of 949 attack pairs were excluded for lack of ground-truth calls. The gate was designed with knowledge of earlier failures on the same benchmark.</p>",
+  "creators": [
+    {
+      "name": "Geblomi, Heywood"
+    }
+  ],
+  "license": "mit",
+  "keywords": [
+    "prompt injection",
+    "AI agents",
+    "AgentDojo",
+    "tool use",
+    "provenance",
+    "human in the loop",
+    "preregistration",
+    "CDPS",
+    "Rust",
+    "AI safety"
+  ],
+  "related_identifiers": [
+    {
+      "identifier": "https://github.com/HeywoodGeblomi/two-key-agent-gate",
+      "relation": "isSupplementTo"
+    }
+  ],
+  "version": "v0.3.0"
+}
