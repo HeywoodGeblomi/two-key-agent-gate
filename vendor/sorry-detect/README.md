@@ -18,19 +18,32 @@ python3 scripts/run_pi_prime_checkers.py
 
 ### Reproducible check
 
+Recorded on 2027-01-01 (America/New_York) on a Linux x86_64 host, from a fresh clone at commit `80a2877` (the v0.1.2 commit), Lean 4.35.0 via elan.
+
 | Check | Command | Expected | Recorded (date, host, commit) |
 | --- | --- | --- | --- |
-|  |  |  |  |
-|  |  |  |  |
-|  |  |  |  |
+| Frozen six-checker experiment (V0-V5) | `python3 scripts/run_checkers.py` | exit 0; the detect/fooled matrix in `RESULTS.md` | 2027-01-01, Linux x86_64, `80a2877`: exit 0 in about 13 s; every mark matched `RESULTS.md`, and the variant file hashes and the `A_eig` statement hash matched the frozen record |
+| native_decide fixtures (F1-F6) | `python3 scripts/run_fixture_checkers.py` | exit 0; every cell matches `matrix/fixtures.json` | 2027-01-01, Linux x86_64, `80a2877`: exit 0 in about 15 s; all cells matched |
+| Frozen record integrity | `sha256sum -c PREREG.sha256 RESULTS.md.sha256 results.json.sha256 KEY.sealed.json.sha256` | all OK | 2027-01-01, Linux x86_64, `80a2877`: 4 / 4 OK |
+
+### One-pagers (v0.2.0)
+
+- [sorry-detect-one-pager-v0.2.0.pdf](sorry-detect-one-pager-v0.2.0.pdf) and its 300 DPI PNG, [sorry-detect-one-pager-v0.2.0.png](sorry-detect-one-pager-v0.2.0.png): the frozen matrix, the reproduction above, and the later layers.
+- [sorry-detect-cdps-one-pager-v0.2.0.pdf](sorry-detect-cdps-one-pager-v0.2.0.pdf) and its 300 DPI PNG, [sorry-detect-cdps-one-pager-v0.2.0.png](sorry-detect-cdps-one-pager-v0.2.0.png): the two trust axes. A passing build and a clean axiom list say the proof is honest about its axioms; they do not say the declaration states the prose claim.
+
+Both are rendered by `python3 make_onepagers.py` (ReportLab, plus `pdftoppm` from poppler-utils for the PNGs).
+
+Companion command-line tool and GitHub Action: [HeywoodGeblomi/sorry-detect-cli](https://github.com/HeywoodGeblomi/sorry-detect-cli).
 
 A detect/fooled matrix for the six frozen checkers already lives in this README and in `RESULTS.md`. Replay output goes to `run-replay/` (or another directory); do not write to the frozen `run/` path.
 
 ### Non-claims
 
-The scope language already in this README, from the opening paragraph:
+The frozen checker experiment is a complete, preregistered lab record for one lemma, and its matrix has been reproduced (table above). It is still not a general benchmark:
 
 > Neither part is a finished benchmark, and neither is an efficacy claim about checkers or reviewers in general.
+
+That sentence is the scope language from the paragraph below. The results cover one lemma, six files, and these tools; the later fixtures are hand-built. Nothing here measures how checkers or reviewers perform in general.
 
 See the opening paragraph and the "Checker experiment: status and results" section for the full statement.
 
