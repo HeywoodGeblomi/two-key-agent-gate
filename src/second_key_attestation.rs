@@ -21,8 +21,14 @@
 //! The check is a separate entry point. It does not run inside `admit`,
 //! `Gate::evaluate`, or the decision log, so existing outcomes and their log
 //! hashes are unchanged.
+//!
+//! [`check_commit_bound_attestation`] is the same check with the commit bound
+//! into the human's signature: the signature covers the spec hash and the
+//! commit SHA together. [`crate::admit::AdmitSession::admit_commit_bound`]
+//! runs it before the admission steps, so that admission needs a valid
+//! commit-bound approval and an integrity pass for the same commit.
 
-use crate::admit::spec_signature_checks;
+use crate::admit::{commit_bound_signature_checks, spec_signature_checks};
 use crate::gate::Outcome;
 use crate::json::{self, Value};
 use crate::sorry_detect_verdict::judge;
@@ -34,7 +40,9 @@ pub struct SecondKeyAttestation<'a> {
     pub commit: &'a str,
     /// The spec bytes the human signed.
     pub spec: &'a [u8],
-    /// The 64-byte ed25519 signature over the spec hash.
+    /// The 64-byte ed25519 signature: over the spec hash for
+    /// [`check_second_key_attestation`], or over the commit-bound approval
+    /// message for [`check_commit_bound_attestation`].
     pub signature: &'a [u8],
     /// The 32-byte ed25519 public key the gate holds for the human.
     pub public_key: &'a [u8],
@@ -84,14 +92,44 @@ pub fn check_second_key_attestation(
     attestation: &SecondKeyAttestation,
     integrity: Option<&IntegrityResult>,
 ) -> SecondKeyCheck {
-    let mut reasons: Vec<String> = Vec::new();
-    let mut integrity_commit = None;
-
-    if !spec_signature_checks(
+    let signature_ok = spec_signature_checks(
         attestation.public_key,
         attestation.spec,
         attestation.signature,
-    ) {
+    );
+    check_with_signature(attestation, integrity, signature_ok)
+}
+
+/// As [`check_second_key_attestation`], except the signature must be the
+/// human's commit-bound approval over the spec and the commit
+/// ([`crate::admit::sign_commit_bound_approval`]). A signature over the bare
+/// spec hash, or a commit-bound approval of the same spec for a different
+/// commit, is rejected with `second_key:bad_signature`. The integrity rules
+/// are the same: a clean sorry-detect lean-integrity pass whose `git_sha` is
+/// exactly the attestation's commit. This is the check
+/// [`crate::admit::AdmitSession::admit_commit_bound`] runs before admission.
+pub fn check_commit_bound_attestation(
+    attestation: &SecondKeyAttestation,
+    integrity: Option<&IntegrityResult>,
+) -> SecondKeyCheck {
+    let signature_ok = commit_bound_signature_checks(
+        attestation.public_key,
+        attestation.spec,
+        attestation.commit,
+        attestation.signature,
+    );
+    check_with_signature(attestation, integrity, signature_ok)
+}
+
+fn check_with_signature(
+    attestation: &SecondKeyAttestation,
+    integrity: Option<&IntegrityResult>,
+    signature_ok: bool,
+) -> SecondKeyCheck {
+    let mut reasons: Vec<String> = Vec::new();
+    let mut integrity_commit = None;
+
+    if !signature_ok {
         reasons.push("second_key:bad_signature".into());
     }
     if !is_commit_sha(attestation.commit) {

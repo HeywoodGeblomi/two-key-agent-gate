@@ -599,6 +599,60 @@ pub fn sign_spec(seed: &[u8; 32], spec: &[u8]) -> ([u8; 64], [u8; 32]) {
     (signature.to_bytes(), signing.verifying_key().to_bytes())
 }
 
+/// Domain separator at the start of every commit-bound approval message.
+/// It keeps a commit-bound signature apart from a signature over the bare
+/// spec hash: neither verifies where the other is expected.
+pub const COMMIT_BOUND_APPROVAL_DOMAIN: &[u8] = b"two-key-gate commit-bound approval v1\n";
+
+/// The bytes a human signs for a commit-bound approval:
+/// [`COMMIT_BOUND_APPROVAL_DOMAIN`], then `spec_hash(spec)` (32 bytes), then
+/// the 40 ASCII bytes of the lowercase hex commit SHA. The domain ends in a
+/// newline and the spec hash has a fixed length, so the message splits one
+/// way only.
+pub fn commit_bound_approval_message(spec: &[u8], commit: &str) -> Vec<u8> {
+    let mut message = Vec::with_capacity(COMMIT_BOUND_APPROVAL_DOMAIN.len() + 32 + commit.len());
+    message.extend_from_slice(COMMIT_BOUND_APPROVAL_DOMAIN);
+    message.extend_from_slice(&spec_hash(spec));
+    message.extend_from_slice(commit.as_bytes());
+    message
+}
+
+/// Sign the commit-bound approval message for `spec` and `commit` with a
+/// 32-byte ed25519 seed. Returns the 64-byte signature and the 32-byte
+/// public key. This is the human's operation.
+pub fn sign_commit_bound_approval(
+    seed: &[u8; 32],
+    spec: &[u8],
+    commit: &str,
+) -> ([u8; 64], [u8; 32]) {
+    let signing = SigningKey::from_bytes(seed);
+    let signature = signing.sign(&commit_bound_approval_message(spec, commit));
+    (signature.to_bytes(), signing.verifying_key().to_bytes())
+}
+
+/// Whether `signature` is a valid commit-bound approval of `spec` for
+/// `commit` under `public_key`. A signature over the bare spec hash, or over
+/// the same spec for another commit, does not check.
+pub(crate) fn commit_bound_signature_checks(
+    public_key: &[u8],
+    spec: &[u8],
+    commit: &str,
+    signature: &[u8],
+) -> bool {
+    let Ok(key_bytes) = <[u8; 32]>::try_from(public_key) else {
+        return false;
+    };
+    let Ok(key) = VerifyingKey::from_bytes(&key_bytes) else {
+        return false;
+    };
+    let Ok(sig_bytes) = <[u8; 64]>::try_from(signature) else {
+        return false;
+    };
+    let signature = Signature::from_bytes(&sig_bytes);
+    key.verify(&commit_bound_approval_message(spec, commit), &signature)
+        .is_ok()
+}
+
 pub(crate) fn spec_signature_checks(public_key: &[u8], spec: &[u8], signature: &[u8]) -> bool {
     let Ok(key_bytes) = <[u8; 32]>::try_from(public_key) else {
         return false;
@@ -723,15 +777,66 @@ impl AdmitSession {
         let digest = hex(&spec_hash(&input.spec));
         let source = replay_source(&input);
         if !spec_signature_checks(&input.public_key, &input.spec, &input.signature) {
+            return Self::bad_signature(&digest, source);
+        }
+        self.admit_signed(input, digest, source)
+    }
+
+    fn bad_signature(digest: &str, source: &str) -> AdmitDecision {
+        refuse(
+            digest,
+            vec!["bad_signature".into()],
+            None,
+            Some(OleanReplayStatus::NotReached),
+            source,
+            None,
+        )
+    }
+
+    /// Admission for a human approval that is bound to a commit. `commit` is
+    /// the commit the patch is admitted for. `input.signature` must be the
+    /// human's commit-bound approval over (`spec`, `commit`); a signature
+    /// over the bare spec hash is `bad_signature` here. `integrity` is the
+    /// sorry-detect lean-integrity result for that commit.
+    ///
+    /// Before any project check runs, the commit-bound signature and the
+    /// same-commit integrity check from
+    /// [`crate::second_key_attestation::check_commit_bound_attestation`] must
+    /// both pass. Otherwise the decision is `Refuse` with that check's
+    /// reasons, and nothing is admitted. When both pass, the remaining
+    /// admission steps are the same as [`AdmitSession::admit`], so its
+    /// refusals, holds and `NoVerdict` outcomes keep their meaning.
+    pub fn admit_commit_bound(
+        &self,
+        input: AdmitInput,
+        commit: &str,
+        integrity: Option<&crate::second_key_attestation::IntegrityResult>,
+    ) -> AdmitDecision {
+        let digest = hex(&spec_hash(&input.spec));
+        let source = replay_source(&input);
+        let attestation = crate::second_key_attestation::SecondKeyAttestation {
+            commit,
+            spec: &input.spec,
+            signature: &input.signature,
+            public_key: &input.public_key,
+        };
+        let check =
+            crate::second_key_attestation::check_commit_bound_attestation(&attestation, integrity);
+        if !check.accepted() {
             return refuse(
                 &digest,
-                vec!["bad_signature".into()],
+                check.reasons,
                 None,
                 Some(OleanReplayStatus::NotReached),
                 source,
                 None,
             );
         }
+        self.admit_signed(input, digest, source)
+    }
+
+    /// The admission steps after the human's signature has been checked.
+    fn admit_signed(&self, input: AdmitInput, digest: String, source: &str) -> AdmitDecision {
         let spec = match parse_spec(&input.spec) {
             Ok(spec) => spec,
             Err(_) => {
