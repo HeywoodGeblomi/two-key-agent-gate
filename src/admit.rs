@@ -565,7 +565,7 @@ pub fn spec_requires_sorry_detect_verdict(
     spec: &[u8],
     signature: &[u8],
 ) -> bool {
-    verify_signature(public_key, spec, signature)
+    spec_signature_checks(public_key, spec, signature)
         && parse_spec(spec).is_ok_and(|parsed| parsed.require_sorry_detect_verdict)
 }
 
@@ -599,7 +599,7 @@ pub fn sign_spec(seed: &[u8; 32], spec: &[u8]) -> ([u8; 64], [u8; 32]) {
     (signature.to_bytes(), signing.verifying_key().to_bytes())
 }
 
-fn verify_signature(public_key: &[u8], spec: &[u8], signature: &[u8]) -> bool {
+pub(crate) fn spec_signature_checks(public_key: &[u8], spec: &[u8], signature: &[u8]) -> bool {
     let Ok(key_bytes) = <[u8; 32]>::try_from(public_key) else {
         return false;
     };
@@ -722,7 +722,7 @@ impl AdmitSession {
     pub fn admit(&self, input: AdmitInput) -> AdmitDecision {
         let digest = hex(&spec_hash(&input.spec));
         let source = replay_source(&input);
-        if !verify_signature(&input.public_key, &input.spec, &input.signature) {
+        if !spec_signature_checks(&input.public_key, &input.spec, &input.signature) {
             return refuse(
                 &digest,
                 vec!["bad_signature".into()],
@@ -2732,12 +2732,12 @@ mod tests {
     fn ed25519_signature_rejects_wrong_key() {
         let spec = render_spec(TOOLCHAIN, &[entry("Clean", "Clean.target", "stmt")]);
         let (sig, pk) = sign_spec(&SEED, &spec);
-        assert!(verify_signature(&pk, &spec, &sig));
+        assert!(spec_signature_checks(&pk, &spec, &sig));
         let (other_sig, _) = sign_spec(&[9u8; 32], &spec);
-        assert!(!verify_signature(&pk, &spec, &other_sig));
+        assert!(!spec_signature_checks(&pk, &spec, &other_sig));
         let mut tampered = spec.clone();
         tampered.push(b'\n');
-        assert!(!verify_signature(&pk, &tampered, &sig));
+        assert!(!spec_signature_checks(&pk, &tampered, &sig));
     }
 
     #[test]

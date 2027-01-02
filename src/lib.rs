@@ -20,6 +20,7 @@ pub mod passport;
 pub mod policy;
 pub mod provenance;
 pub mod second_kernel;
+pub mod second_key_attestation;
 pub mod service;
 pub mod signals;
 pub mod sorry_detect_verdict;
